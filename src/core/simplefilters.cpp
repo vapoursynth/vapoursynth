@@ -1113,7 +1113,8 @@ static void reweaveSetFieldProps(VSMap *props, int tff, const VSAPI *vsapi) {
     vsapi->mapSetInt(props, "_FieldBased", tff ? VSC_FIELD_TOP : VSC_FIELD_BOTTOM, maReplace);
 }
 
-/* Leaves the frame's field order in *frameState for reweaveProcess. */
+/* Leaves the frame's field order in *frameState for reweaveProcess. The frame map that Reweave of a
+   clip with itself becomes has no frameState. */
 static int VS_CC reweaveBeginFrame([[maybe_unused]] int n, const VSMap *const *inputProps, VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const ReweaveData *d = static_cast<const ReweaveData *>(instanceData);
     const int tff = reweaveFieldOrder(d->tff, inputProps[0], vsapi);
@@ -1122,7 +1123,8 @@ static int VS_CC reweaveBeginFrame([[maybe_unused]] int n, const VSMap *const *i
         return 0;
     }
     reweaveSetFieldProps(outputProps, tff, vsapi);
-    *frameState = reinterpret_cast<void *>(static_cast<uintptr_t>(tff));
+    if (frameState)
+        *frameState = reinterpret_cast<void *>(static_cast<uintptr_t>(tff));
     return 1;
 }
 
@@ -1153,6 +1155,15 @@ static void VS_CC reweaveCreate(const VSMap *in, VSMap *out, void *userData, VSC
 
     if (d->vi.height % (1 << (d->vi.format.subSamplingH + 1)))
         RETERROR("Reweave: clip height must be mod 2 in the smallest subsampled plane");
+
+    /* Both fields of a frame weave into that frame, so a clip woven with itself is its own frames
+       with the field properties set: a frame map, which copies nothing, on either residency. */
+    if (d->node1 == d->node2) {
+        VSFilterDependency deps[] = {{d->node1, rpStrictSpatial}};
+        createFrameMap(out, "Reweave", &d->vi, deps, 1, nullptr, reweaveBeginFrame, filterFree<ReweaveData>, d.get(), core, vsapi);
+        d.release();
+        return;
+    }
 
     const ClipResidencyResult residency = residencyOfClips(d->node1, d->node2, vsapi);
     if (residency.kind == ClipResidency::Mixed)

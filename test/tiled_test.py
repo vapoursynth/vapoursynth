@@ -588,6 +588,34 @@ class TiledTest(unittest.TestCase):
         self.assertEqual([fields[0].timings, fields[1].timings], [0, 0])
         self.assertGreater(min(fields[2].timings, fields[3].timings), 0)
 
+    def test_reweave_of_a_clip_with_itself_is_its_frames(self):
+        # Both fields of a frame weave into that frame, so Reweave(c, c) hands on c's frames with
+        # the field properties set, sharing their planes instead of copying them: a retained
+        # BlankClip's planes are the same memory in every frame of it and of the woven clip.
+        blank = core.std.BlankClip(format=vs.YUV420P16, width=64, height=68, length=4, keep=True)
+        src = noise(vs.YUV420P8, 64, 68, length=4)
+        for tff, field_based in ((True, vs.FIELD_TOP), (False, vs.FIELD_BOTTOM)):
+            with self.subTest(tff=tff):
+                woven = core.std.Reweave(blank, blank, tff=tff)
+                for n in range(woven.num_frames):
+                    f, b = woven.get_frame(n), blank.get_frame(n)
+                    self.assertEqual([f.get_read_ptr(p).value for p in range(3)], [b.get_read_ptr(p).value for p in range(3)])
+                woven = core.std.Reweave(src, src, tff=tff)
+                for n in range(woven.num_frames):
+                    f = woven.get_frame(n)
+                    self.assertEqual(planes(f), planes(src.get_frame(n)))
+                    self.assertEqual(f.props['_FieldBased'], field_based)
+                    self.assertNotIn('_Field', f.props)
+        # without tff the frames' own order is used, and with neither the frame fails
+        bff = core.std.SetFieldBased(src, vs.FIELD_BOTTOM)
+        self.assertEqual(core.std.Reweave(bff, bff).get_frame(0).props['_FieldBased'], vs.FIELD_BOTTOM)
+        with self.assertRaisesRegex(vs.Error, 'Reweave: no field order'):
+            core.std.Reweave(src, src).get_frame(0)
+        if HAVE_GPU:
+            gpu = core.std.GPUUpload(src)
+            woven = core.std.GPUDownload(core.std.Reweave(gpu, gpu, tff=True))
+            self.assertEqual(planes(woven.get_frame(1)), planes(src.get_frame(1)))
+
     def test_flips(self):
         # FlipHorizontal reads the row it writes, FlipVertical and Turn180 every row of the plane,
         # which they take as a frame while what reads them still runs together with them. Both
@@ -609,9 +637,8 @@ class TiledTest(unittest.TestCase):
 
     def test_whole_plane_reader_of_a_shared_node(self):
         # A node read both by a filter reading every row of it, FlipVertical or Turn180, and by one
-        # reading a few. When the flip reaches it first, it is a frame for both readers. When the
-        # other one does, the flip reads it in the tree as well, from a ring holding the whole plane
-        # that is all produced before the flip's first band.
+        # reading a few. It is a frame for both readers, whichever reaches it first (see
+        # test_whole_plane_reader_makes_a_shared_node_a_frame_in_either_order).
         def check(src, f):
             def flip_first(keep):
                 x = keep(core.std.Invert(src))
@@ -625,6 +652,28 @@ class TiledTest(unittest.TestCase):
                 with self.subTest(graph=build.__name__):
                     self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
         self.for_each_format(check)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_whole_plane_reader_makes_a_shared_node_a_frame_in_either_order(self):
+        # In the tree a node FlipVertical reads would need a ring as large as the plane, so it is a
+        # frame for every reader, also when the planner reaches the other reader first. That shows
+        # from the outside through chroma nothing reads: x passes it through from `chroma`, which
+        # only computes it when x is made as a whole frame, and only x's luma reaches the root.
+        src = noise(vs.YUV420P8, 64, 66)
+
+        def check(flip_first):
+            chroma = core.std.Invert(noise(vs.YUV420P8, 64, 66, seed=2), planes=[1, 2])
+            x = core.std.Merge(core.std.Invert(src), chroma, weight=[0.5, 1])
+            readers = [core.std.FlipVertical(x), core.std.Median(x)]
+            if not flip_first:
+                readers.reverse()
+            out = core.std.Invert(core.std.ShufflePlanes(core.std.Merge(*readers), 0, vs.GRAY))
+            out.get_frame(0)
+            self.assertGreater(chroma.timings, 0)
+
+        for flip_first in (True, False):
+            with self.subTest(flip_first=flip_first):
+                self.with_and_without_spare_threads(lambda: check(flip_first))
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_flips_run_together_with_their_consumer(self):

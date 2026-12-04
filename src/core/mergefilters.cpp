@@ -529,9 +529,97 @@ void resampleMaskChunk(const MaskAxis &v, const uint8_t *const *rows, const Mask
     }
 }
 
-/* resampleMaskChunk with the factor of 4:2:0 and 4:2:2 made a constant. */
+/* The integer resample for the tap counts subsampling by 2 and 4 gives (and 1 for an axis that
+   isn't subsampled), with the counts constants: each output of a pass then adds all its taps in a
+   register and is stored once, where resampleMaskChunk adds a tap at a time to sums in memory.
+   Integer sums are exact, so the result is the same. VT is the vertical taps; S and HT the
+   horizontal factor and taps. */
+template<MaskSample K, typename Acc, int VT>
+void resampleMaskVertical(const MaskAxis &v, const uint8_t *const *rows, int width, int first, int columns, Acc *tmp) {
+    using T = MaskSampleType<K>;
+    const T *row[VT];
+    Acc w[VT];
+    for (int j = 0; j < VT; j++) {
+        row[j] = reinterpret_cast<const T *>(rows[j]);
+        w[j] = static_cast<Acc>(v.weight[j]);
+    }
+    const int lo = std::clamp(-first, 0, columns);
+    const int hi = std::clamp(width - first, lo, columns);
+    for (int k = lo; k < hi; k++) {
+        Acc sum = static_cast<Acc>(w[0] * row[0][first + k]);
+        for (int j = 1; j < VT; j++)
+            sum = static_cast<Acc>(sum + w[j] * row[j][first + k]);
+        tmp[k] = sum;
+    }
+    for (int k = 0; k < columns; k++) {
+        if (k == lo)
+            k = hi;
+        if (k >= columns)
+            break;
+        const int column = mirrorIndex(first + k, width);
+        Acc sum = 0;
+        for (int j = 0; j < VT; j++)
+            sum = static_cast<Acc>(sum + w[j] * row[j][column]);
+        tmp[k] = sum;
+    }
+}
+
+template<MaskSample K, typename Acc, int S, int HT>
+void resampleMaskHorizontal(const MaskAxis &h, const Acc *tmp, int count, int shift, unsigned maxval, void *dst) {
+    using T = MaskSampleType<K>;
+    Acc w[HT];
+    for (int j = 0; j < HT; j++)
+        w[j] = static_cast<Acc>(h.weight[j]);
+    const Acc init = shift ? static_cast<Acc>(Acc(1) << (shift - 1)) : Acc(0);
+    const Acc limit = static_cast<Acc>(maxval);
+    T *out = static_cast<T *>(dst);
+    for (int i = 0; i < count; i++) {
+        Acc sum = init;
+        for (int j = 0; j < HT; j++)
+            sum = static_cast<Acc>(sum + w[j] * tmp[S * i + j]);
+        out[i] = static_cast<T>(std::min<Acc>(static_cast<Acc>(sum >> shift), limit));
+    }
+}
+
+template<MaskSample K, typename Acc, int VT>
+bool resampleMaskFixedV(const MaskAxis &v, const uint8_t *const *rows, const MaskAxis &h, int width, int x0, int count, unsigned maxval, void *dst) {
+    using Horizontal = void (*)(const MaskAxis &, const Acc *, int, int, unsigned, void *);
+    Horizontal horizontal = nullptr;
+    if (h.factor == 1 && h.taps == 1)
+        horizontal = resampleMaskHorizontal<K, Acc, 1, 1>;
+    else if (h.factor == 2 && h.taps == 3)
+        horizontal = resampleMaskHorizontal<K, Acc, 2, 3>;
+    else if (h.factor == 2 && h.taps == 4)
+        horizontal = resampleMaskHorizontal<K, Acc, 2, 4>;
+    else if (h.factor == 4 && h.taps == 7)
+        horizontal = resampleMaskHorizontal<K, Acc, 4, 7>;
+    else if (h.factor == 4 && h.taps == 8)
+        horizontal = resampleMaskHorizontal<K, Acc, 4, 8>;
+    if (!horizontal)
+        return false;
+    Acc tmp[maskChunkColumns + maxChromaTaps];
+    const int first = h.factor * x0 + h.origin;
+    resampleMaskVertical<K, Acc, VT>(v, rows, width, first, h.factor * (count - 1) + h.taps, tmp);
+    horizontal(h, tmp, count, v.shift + h.shift, maxval, dst);
+    return true;
+}
+
+/* resampleMaskChunk with the factor of 4:2:0 and 4:2:2 made a constant, or for integer masks the
+   fixed tap counts above when they apply. */
 template<MaskSample K, typename Acc>
 void resampleMask(const MaskAxis &v, const uint8_t *const *rows, const MaskAxis &h, int width, int x0, int count, unsigned maxval, void *dst) {
+    if constexpr (K == MaskSample::Byte || K == MaskSample::Word) {
+        bool done = false;
+        switch (v.taps) {
+        case 1: done = resampleMaskFixedV<K, Acc, 1>(v, rows, h, width, x0, count, maxval, dst); break;
+        case 3: done = resampleMaskFixedV<K, Acc, 3>(v, rows, h, width, x0, count, maxval, dst); break;
+        case 4: done = resampleMaskFixedV<K, Acc, 4>(v, rows, h, width, x0, count, maxval, dst); break;
+        case 7: done = resampleMaskFixedV<K, Acc, 7>(v, rows, h, width, x0, count, maxval, dst); break;
+        case 8: done = resampleMaskFixedV<K, Acc, 8>(v, rows, h, width, x0, count, maxval, dst); break;
+        }
+        if (done)
+            return;
+    }
     if (h.factor == 2)
         resampleMaskChunk<K, Acc, 2>(v, rows, h, width, x0, count, maxval, dst);
     else
@@ -570,6 +658,8 @@ void forEachResampledMaskChunk(const MaskResampler &r, const VSVideoFormat &fmt,
                 resampleMask<MaskSample::Half, float>(v, rows, h, width, x0, count, maxval, maskChunk);
             else if (fmt.sampleType == stFloat)
                 resampleMask<MaskSample::Float, float>(v, rows, h, width, x0, count, maxval, maskChunk);
+            else if (fmt.bytesPerSample == 1 && 8 + v.shift + h.shift <= 16) /* 16 bit sums, twice the lanes */
+                resampleMask<MaskSample::Byte, uint16_t>(v, rows, h, width, x0, count, maxval, maskChunk);
             else if (fmt.bytesPerSample == 1)
                 resampleMask<MaskSample::Byte, uint32_t>(v, rows, h, width, x0, count, maxval, maskChunk);
             else if (!r.wide)

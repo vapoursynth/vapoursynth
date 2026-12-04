@@ -238,11 +238,13 @@ struct Plan {
     bool spareThreadsKnown = false;
     /* What earlier walks of planTree found: frames of nodes the tree cannot share, as a consumer
        outside it or at another frame reads them as well, frames of shared nodes that something
-       reads although a walk first reached them for their properties alone, and frames of nodes a
-       plane of which several planes of the root would be made from. */
+       reads although a walk first reached them for their properties alone, frames of nodes a
+       plane of which several planes of the root would be made from, and frames of shared nodes a
+       reader reaching them after the first needs whole or the rings cannot hold for it. */
     std::vector<std::pair<VSNode *, int>> unshared;
     std::vector<std::pair<VSNode *, int>> read;
     std::vector<std::pair<VSNode *, int>> repeated;
+    std::vector<std::pair<VSNode *, int>> whole;
     bool walkAgain = false;
 
     ~Plan() {
@@ -274,19 +276,46 @@ bool listed(const std::vector<std::pair<VSNode *, int>> &list, VSNode *node, int
     return std::find(list.begin(), list.end(), std::make_pair(node, frame)) != list.end();
 }
 
+/* Another reader of plan node index, which the tree holds already, needs rows of it kept as well:
+   ringBytes of them, as that reader works it out (see addInput). The tree pays for them as it did
+   for the first reader's, unless they are the whole plane or past maxTreeRingBytes, the same two
+   cases that keep a first reader from fusing it. Then the tiled node goes in plan.whole, to be an
+   external for every reader in a new walk, which is what it is when such a reader reaches it first.
+   A map passes the rows on from what it reads. */
+void addReader(Plan &plan, int index, size_t ringBytes) {
+    const PlanNode &node = plan.nodes[index];
+    if (!node.read)
+        return;
+    if (as<VSTiledFilter>(node.desc)) {
+        if (ringBytes && plan.ringBytes + ringBytes <= maxTreeRingBytes) {
+            plan.ringBytes += ringBytes;
+        } else if (!listed(plan.whole, node.node, node.frame)) {
+            plan.whole.emplace_back(node.node, node.frame);
+            plan.walkAgain = true;
+        }
+    } else if (const VSPlaneMapFilter *planes = as<VSPlaneMapFilter>(node.desc)) {
+        for (size_t i = 0; i < node.inputs.size(); i++)
+            if (node.inputs[i] >= 0 && planes->readsInput[i])
+                addReader(plan, node.inputs[i], ringBytes);
+    } else if (node.inputs[0] >= 0) {
+        addReader(plan, node.inputs[0], ringBytes);
+    }
+}
+
 /* Plans frame `frame` of source, an input of consumer, which is in the tree: source joins the tree
    when it is fusable and the limits allow, a frame or plane map along with what it takes its
    frames from, and otherwise the frame is an external. A source several consumers read can join
    as well, once: a consumer reaching it again adds an edge to the node already there, which
-   planTree checks against the edges it has in all. ringBytes is what the ring of a tiled source
-   takes, as the tiled node reading the input works it out (maps keep the planes' sizes), 0 when no
-   tiled source ever joins for that input. fuse false makes the frame an external anyway, as does a
-   plane of it that several planes of the root would be made from (plan.repeated). read false says
-   nothing reads the rows of the input, only its properties: it then joins whatever ringBytes says,
-   since it never gets a ring, and counts against the bound of such nodes. Returns what goes in
-   consumer's inputs. */
+   planTree checks against the edges it has in all, and the rows that consumer reads (addReader).
+   ringBytes is what the ring of a tiled source takes, as the tiled node reading the input works it
+   out (maps keep the planes' sizes), 0 when no tiled source ever joins for that input. fuse false
+   makes the frame an external anyway, as does a plane of it that several planes of the root would
+   be made from (plan.repeated) or a reader after the first that cannot have it in the tree
+   (plan.whole). read false says nothing reads the rows of the input, only its properties: it then
+   joins whatever ringBytes says, since it never gets a ring, and counts against the bound of such
+   nodes. Returns what goes in consumer's inputs. */
 int addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, size_t ringBytes, bool fuse, bool read) {
-    fuse = fuse && !listed(plan.repeated, source, frame);
+    fuse = fuse && !listed(plan.repeated, source, frame) && !listed(plan.whole, source, frame);
     if (fuse) {
         const int existing = findNode(plan, source, frame);
         if (existing >= 0) {
@@ -296,6 +325,8 @@ int addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, size_t rin
             if (read && !node.read && !listed(plan.read, source, frame)) {
                 plan.read.emplace_back(source, frame);
                 plan.walkAgain = true;
+            } else if (read) {
+                addReader(plan, existing, ringBytes);
             }
             return existing;
         }
@@ -548,10 +579,12 @@ bool listRepeated(Plan &plan) {
    leave others short in turn. A shared node first reached for its properties alone and then by a
    reader takes a new walk as well, to be planned as read from the start. So does a node with a
    plane several planes of the root are made from, which is an external in the new walk
-   (listRepeated); they are looked for once the walk is otherwise final. A new walk follows only from
-   a node newly listed in plan.unshared, plan.read or plan.repeated, so there are at most as many
-   as the tree has such nodes, and usually none; the spare threads are sampled once for all of
-   them. */
+   (listRepeated); they are looked for once the walk is otherwise final. So does a shared node a
+   reader after the first needs whole, or that the rings cannot hold for it as well (addReader),
+   which is an external in the new walk, as it is when that reader reaches it first. A new walk
+   follows only from a node newly listed in plan.unshared, plan.read, plan.repeated or plan.whole,
+   so there are at most as many as the tree has such nodes, and usually none; the spare threads are
+   sampled once for all of them. */
 void planTree(Plan &plan, VSNode *root, int n) {
     for (;;) {
         plan.nodes.clear();
@@ -893,10 +926,11 @@ const VSFrame *VS_CC tiledGetFrame(int n, int activationReason, void *instanceDa
         if (begins) {
             /* A map has no per frame state, see VSFilterBeginFrame. */
             void **frameState = node.desc->kind == VSFusableFilter::Kind::Tiled ? &node.frameState : nullptr;
-            if (!beginFrame(node.desc, node.node, node.frame, inputProps.data(), props, frameState, error, core, vsapi))
-                break;
+            const bool begun = beginFrame(node.desc, node.node, node.frame, inputProps.data(), props, frameState, error, core, vsapi);
             if (timing)
-                node.time += watch.lap();
+                node.time += watch.lap(); /* failing took the node's time as well */
+            if (!begun)
+                break;
         }
         node.begun = true;
     }
@@ -922,10 +956,15 @@ const VSFrame *VS_CC tiledGetFrame(int n, int activationReason, void *instanceDa
         }
     }
 
+    if (timing)
+        watch.lap(); /* the root's, since the last callback */
     for (PlanNode &node : plan->nodes) {
         const VSTiledFilter *filter = as<VSTiledFilter>(node.desc);
-        if (node.begun && filter && filter->endFrame)
+        if (node.begun && filter && filter->endFrame) {
             filter->endFrame(node.frameState, filter->instanceData);
+            if (timing)
+                node.time += watch.lap();
+        }
     }
 
     if (timing) {

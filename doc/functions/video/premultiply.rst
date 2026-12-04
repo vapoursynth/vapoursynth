@@ -22,7 +22,13 @@ PreMultiply
    The resampling also follows ``_FieldBased``, siting the chroma per field
    for interlaced frames -- except on the GPU path, which currently always
    sites progressively, so interlaced GPU output differs slightly from the
-   CPU path there. Progressive output is identical between the two.
+   CPU path there. Progressive output is identical between the two for
+   integer formats, except with chroma subsampled by four both ways (4:1:0)
+   at 16 bits, where the GPU path's single precision sums of *alpha*'s taps
+   put a few chroma samples one off. In float formats the resampled chroma
+   can differ in the last bit, as the two paths add the taps in another
+   order, and half precision output can differ in its last place in every
+   plane.
    An *alpha* with ``_Field`` set is a single field, and its chroma is sited
    the way that field's chroma is. When the chroma is subsampled vertically,
    an interlaced *alpha* needs an even number of chroma rows, so that each
