@@ -22,11 +22,14 @@
 #define RESIZESHARED_H
 
 /* Everything the scalar zimg wrapper and the GPU compute path share: the argument
-   vocabulary below, and the one entry point vsresize.cpp calls to try the GPU first.
+   vocabulary below, what a frame's formats resolve to, and the one entry point
+   vsresize.cpp calls to try the GPU first.
 
    The string spellings the resize entry points accept are shared so the two cannot drift
    apart -- a name added to one and not the other would make the same script mean different
-   things depending on where the clip lives.
+   things depending on where the clip lives. The format resolution is shared for the same
+   reason, one level up: which colorspace, range and siting each end of a frame has, and
+   whether zimg accepts that pair, is decided by the scalar path's own code for both.
 
    Values are the H.273 codes the frame properties use, which are numerically identical
    to zimg's own enums for every table here, range included: VSRange under the current
@@ -36,17 +39,92 @@
    Deliberately absent: the cpu, dither and resample filter tables, which are statements
    about the scalar implementation rather than shared vocabulary. */
 
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <zimg.h>
 #include "VSConstants4.h"
 #include "VapourSynth4.h"
 
 /* Builds a GPU resize node into out and returns true. Returns false two ways: with the
    decline reason set and out untouched, meaning the arguments name something the compute
    path does not model, or with the final message already in out, meaning the path failed
-   at something it does implement. Check out for an error before phrasing the decline. */
-bool createGPUResize(const VSMap *in, VSMap *out, const char *kernelName, bool deinterlace,
-    VSCore *core, const VSAPI *vsapi, std::string &decline);
+   at something it does implement or the arguments are wrong for any path. Check out for
+   an error before phrasing the decline. */
+bool createGPUResize(const VSMap *in, VSMap *out, const char *kernelName,
+    zimg_resample_filter_e filter, bool deinterlace, VSCore *core, const VSAPI *vsapi,
+    std::string &decline);
+
+/* One end's colour arguments: matrix, transfer, primaries, range and chromaloc, or their
+   _in forms. Unset means the frame's own value, or the format's default, stands. */
+struct ResizeColourParams {
+    std::optional<int> matrix, transfer, primaries, range, chromaloc;
+};
+
+struct ResizeColourArgs {
+    ResizeColourParams out;  /* what the output is */
+    ResizeColourParams in;   /* what an untagged source is */
+};
+
+/* Reads both sets the way the scalar path always has: the integer spelling wins, any
+   integer is taken as given for zimg to judge per frame, and a name outside the tables
+   throws std::runtime_error("bad value: <key>"). */
+void readResizeColourArgs(const VSMap *in, ResizeColourArgs *args, const VSAPI *vsapi);
+
+/* zimg's graph parameters, from the arguments the way the scalar path sets them. Throws
+   std::runtime_error for a dither, cpu or chroma filter name outside zimg's tables. */
+void readResizeGraphParams(const VSMap *in, zimg_resample_filter_e filter,
+    zimg_graph_builder_params *params, const VSAPI *vsapi);
+
+/* The scalar path's creation-time checks: both formats must have a zimg pixel type and
+   colour family, and RGB to YUV or GRAY needs an output matrix. Throws std::runtime_error. */
+void checkResizeConversion(const VSVideoFormat &src, const VSVideoFormat &dst,
+    const ResizeColourArgs &args, const VSAPI *vsapi);
+
+/* What one frame's two ends resolve to: format defaults, then the _in arguments, then the
+   frame's properties, then what the output inherits from the source, then the output
+   arguments -- the scalar path's order, decided by its code. */
+struct ResizeFrameFormats {
+    zimg_image_format src{}, dst{};
+    /* _FieldBased names a field order: the frame holds two fields, which zimg resamples
+       as two images of half the height. src's active region is already halved. */
+    bool interlaced = false;
+    /* The two ends are the same image: the scalar path copies the frame, rewrites only
+       its colour properties, and asks zimg nothing. */
+    bool passthrough = false;
+};
+
+/* window is src_left, src_top, src_width and src_height, NaN where not given. For Bob
+   the output is made a progressive frame of twice the source's height; whether the
+   source is a single field, as Bob needs, is left to the caller. Throws std::exception
+   for a property no path accepts, such as a bad _Range. */
+void resolveResizeFrameFormats(const VSVideoFormat &srcFmt, unsigned srcW, unsigned srcH,
+    const VSVideoFormat &dstFmt, unsigned dstW, unsigned dstH, const double window[4],
+    const ResizeColourArgs &args, const VSMap *props, bool deinterlace,
+    ResizeFrameFormats *out, const VSAPI *vsapi);
+
+/* The colour properties the scalar path writes for an output format: _Matrix, _Transfer,
+   _Primaries, _Range and _ChromaLocation. */
+void exportResizeFrameProps(const zimg_image_format &dst, VSMap *props, const VSAPI *vsapi);
+
+/* zimg's verdict on a frame's formats, for a path that does not run zimg's graph: it
+   builds the graphs the scalar path would, so the same frames fail with the same words.
+   Accepted pairs are remembered per field parity, as the scalar path caches its graphs,
+   so a clip whose properties do not change builds once. */
+class ResizeFormatCheck {
+    struct Accepted {
+        bool valid = false;
+        zimg_image_format src, dst;
+    };
+    std::mutex mutex;
+    zimg_graph_builder_params params;
+    Accepted accepted[3];   /* progressive, top field, bottom field */
+public:
+    explicit ResizeFormatCheck(const zimg_graph_builder_params &params) : params(params) {}
+    /* Empty when the scalar path would resize this frame, else its error message. */
+    std::string check(const ResizeFrameFormats &formats);
+};
 
 struct ResizeEnumEntry {
     std::string_view name;
