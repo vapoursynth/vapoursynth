@@ -44,6 +44,12 @@ struct VSFusableFilter {
     virtual ~VSFusableFilter() = default;
 };
 
+/* A VSTiledFilterDesc::flags bit the std filters set and the API doesn't describe: the filter's
+   rows are cheap enough that computing them again in every tree that reads them, even where other
+   frames or other consumers read them too, beats requesting its frames from a cache (see the
+   recompute rules in vstiled.cpp). Copies, point operations and 3x3 kernels set it. */
+constexpr int internalCheapRows = 1 << 30;
+
 /* createTiledVideoFilter, createFrameMapVideoFilter and createPlaneMapVideoFilter: validates the
    description and makes the node, whose getFrame is the core's own. Returns null with the reason
    in errorMessage on failure, in which case nothing of the description is freed. */

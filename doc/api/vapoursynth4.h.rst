@@ -104,6 +104,10 @@ Structs_
 
    VSTileRegion_
 
+   VSTileWindow_
+
+   VSTileInput_
+
    VSTiledFilterDesc_
 
    VSFrameMapFilterDesc_
@@ -1328,8 +1332,66 @@ enum VSTiledFilterFlags
       filters, which a filter whose output format or size varies always does:
       its inputs come as frames of any format and size, and *process* is
       called once per plane over the whole plane. For filters that can't work
-      on bands of rows, such as one whose kernels assume a whole plane, or
-      whose inputs differ in size from the output.
+      on bands of rows, such as one whose kernels assume a whole plane.
+
+
+.. _VSTileWindow:
+
+struct VSTileWindow
+-------------------
+
+   What writing rows of one output plane reads of one input, per input and
+   output plane in VSTileInput_. See `Tiled filters`_. Added in API 4.4.
+
+   Writing rows *a* to *b* - 1 of the output plane reads rows
+   ``floor(a * rateNum / rateDen) + offset - haloTop`` to
+   ``ceil(b * rateNum / rateDen) + offset + haloBottom`` - 1 of one plane of
+   the input, as far as that plane has them, which may be none. Zero
+   initialised, a window is the plane of the same number, row for row, which
+   is what most filters read.
+
+   .. c:member:: int plane
+
+      0 for the input's plane with the output plane's number, *q* + 1 for its
+      plane *q*, -1 when writing the plane reads nothing of the input.
+
+   .. c:member:: int offset
+
+      Added to the input row, counted in the input plane's rows. May be
+      negative.
+
+   .. c:member:: int rateNum
+
+   .. c:member:: int rateDen
+
+      Input rows per output row, *rateNum* / *rateDen*, both positive. Both 0
+      means 1.
+
+   .. c:member:: int haloTop
+
+      The number of rows above the mapped ones that are read as well. More
+      than the input plane's height means the whole plane.
+
+   .. c:member:: int haloBottom
+
+      The same below.
+
+
+.. _VSTileInput:
+
+struct VSTileInput
+------------------
+
+   An input of a tiled filter. Added in API 4.4.
+
+   .. c:member:: VSNode *node
+
+      A CPU resident video node.
+
+   .. c:member:: VSTileWindow windows[3]
+
+      Per output plane, what writing it reads of this input; see
+      VSTileWindow_. Ignored for a plane passed through.
 
 
 .. _VSTiledFilterDesc:
@@ -1347,58 +1409,37 @@ struct VSTiledFilterDesc
       format and size where the output's vary, or what VSFilterBeginFrame_
       chooses, and its planes are all three until a frame says otherwise.
 
-   .. c:member:: VSNode *const *inputs
+   .. c:member:: const VSTileInput *inputs
 
-      The input nodes, which must be CPU resident video nodes with a constant
-      format and the output's size. An input needs every plane that is
-      processed, and the planes passed through from it, each with the size of
-      the output's plane; it may lack the others, and its sample type and bit
-      depth may differ from the output's. Output frame *n* is computed from
-      frame *n* of each input; an input shorter than the output repeats its
-      last frame. The core takes its own references, as with the dependencies
-      of createVideoFilter_.
+      The inputs, each a node and its windows (VSTileInput_). Every input has a
+      constant format and size, which may differ from the output's, and the
+      planes its windows name; it may lack the others, and its sample type and
+      bit depth may differ from the output's. Output frame *n* is computed
+      from frame *n* of each input; an input shorter than the output repeats
+      its last frame. The core takes its own references, as with the
+      dependencies of createVideoFilter_.
 
       A filter making whole frames (see VSTiledFilterFlags_) takes inputs of
-      any format and size. Only a plane passed through must have the output
-      plane's size and storage, which is checked for every frame where a clip
-      varies, failing the frame when it doesn't.
+      any format and size, of which its windows only name the planes. Only a
+      plane passed through must have the output plane's size and storage,
+      which is checked for every frame where a clip varies, failing the frame
+      when it doesn't.
 
    .. c:member:: int numInputs
 
       At least 1.
 
-   .. c:member:: const int *haloTop
-
-      Per input, the number of rows above the rows being written that are read
-      from it, counted in each plane's own rows. NULL means none for every input.
-      A halo larger than the plane means the whole plane.
-
-   .. c:member:: const int *haloBottom
-
-      The same below the rows being written.
-
    .. c:member:: int passthroughPlanes
 
       A bitmask: with bit *p* set, output plane *p* is plane *p* of one of the
-      inputs, unchanged, and *process* is never called for it. That input must
-      store its samples like the output, the same rule newVideoFrame2_ applies
-      to sharing a plane.
+      inputs, unchanged, and *process* is never called for it. That input's
+      plane *p* must have the output plane's size and store its samples like
+      the output, the same rule newVideoFrame2_ applies to sharing a plane.
 
    .. c:member:: int passthroughInput[3]
 
       Per plane, the input a passed through plane comes from, 0 being the first.
       Ignored for planes that are processed.
-
-   .. c:member:: int firstPlaneInputs
-
-      A bitmask: with bit *i* set, every processed plane reads the first plane
-      of input *i*, and *process* gets that plane whole, any row of which it may
-      read. That is how a mask the size of the luma plane serves subsampled
-      chroma planes, which the filter then resamples itself. Such an input has
-      the output's size, needs only its first plane and gives no passed
-      through planes. Whenever a plane is processed it is requested as a whole
-      frame, so its halos don't apply and it doesn't run together with the
-      filter.
 
    .. c:member:: int flags
 
@@ -3735,8 +3776,13 @@ struct VSAPI
          * whole_plane: a filter reading it, such as FlipVertical, reads a halo
            so large that a band would be the whole plane.
 
-         * first_plane: a filter reads it through its first plane only
-           (*firstPlaneInputs*).
+         * other_plane: a filter's window reads it through another plane than
+           the one written, such as a mask the size of the luma plane read for
+           subsampled chroma (see VSTileWindow_).
+
+         * rate: the filters running together read it at different rates
+           (rows of it per row of the output), whose reading would drift apart
+           over the plane.
 
          * repeated_plane: plane maps make several planes of *node* from one
            plane of it, which would otherwise be computed once for each.
@@ -3963,9 +4009,11 @@ createTiledVideoFilter_ instead tells the core what it computes and lets the cor
 decide how much of a frame exists at once.
 
 A tiled filter supplies at most three functions, VSFilterBeginFrame_,
-VSTiledFilterProcess_ and VSTiledFilterEndFrame_, and declares how many rows
-around the output rows it reads from each input (its halo). The core provides
-the "getframe" function. When a tiled filter's only consumer is another tiled
+VSTiledFilterProcess_ and VSTiledFilterEndFrame_, and declares for every input
+and output plane which rows of which plane of the input writing rows of that
+plane reads: a window (VSTileWindow_), mapping the rows written to input rows
+by an offset and a rate, plus the rows read around them (the halo). The core
+provides the "getframe" function. When a tiled filter's only consumer is another tiled
 filter requesting it strictly spatially, and nothing caches its frames, the
 consumer can run it as part of its own frame requests: both are pulled through
 the frame together in bands of a few rows, and the frame between them is never
@@ -3981,6 +4029,16 @@ Everywhere else, for example when its output is cached or consumed by a
 non-tiled filter, it produces whole frames, calling *process* once per plane
 over the whole plane, the same work a non-tiled filter would do.
 
+Some of the core's own filters, which only copy, compute a point operation or a
+3x3 kernel, are cheap enough that computing their rows again beats reading
+them from a cache: the core runs them together with every tree that reads them,
+even where other frames or other consumers read the same rows, and so does it
+with frame and plane maps, which compute nothing. A tree recomputes at most 16
+such filters, and what they read that isn't cheap is requested as a frame.
+That is what lets the usual reinterlacing chain of SeparateFields, SelectEvery,
+DoubleWeave and SelectEvery run as one tree, each field being read by two woven
+frames.
+
 Filters running together are computed one after the other on the one thread
 producing the last filter's frame, which is what keeps their rows in that core's
 cache; the other threads compute other frames. An input read with a halo so
@@ -3991,14 +4049,19 @@ beyond that, the filter whose rows take the most is computed as a frame of its
 own, until the rest fits.
 
 The restrictions are what make all of this possible: constant formats and sizes,
-planes of the same size in the inputs and the output, output frame *n* from
-input frames *n* only, output plane *p* from input planes *p* only, and the
+output frame *n* from input frames *n* only, rows declared by windows, and the
 per-frame work split into a fallible part (*beginFrame*, which sees and sets
 frame properties) and an infallible part (*process*, which only sees rows).
-The one exception to the planes is an input read only through its first plane
-(*firstPlaneInputs*), such as a mask standing in for every plane of a clip with
-subsampled chroma: every plane gets that input's first plane whole, and the
-input is requested as a frame whenever a plane is processed.
+Inputs may differ from the output in size: a window's offset shifts the rows
+read, as for a crop (+top), borders (-top) or a stack (-the start of each
+input), and rows a window maps past an input's top or bottom are simply not
+read. Filters running together follow windows into the plane of the same
+number, at any rate and shifted by any offset, and compute only the rows that
+something reads: SeparateFields reads two rows of its frame for every one it
+writes and DoubleWeave half a row. An input whose window reads another plane,
+such as a mask the size of the luma plane standing in for subsampled chroma, is
+requested as a frame whenever a plane is processed, and the window then only
+says which of its rows are read.
 
 A filter whose output format or size varies, or that asks for it with
 tfWholeFrames (see VSTiledFilterFlags_), makes every frame whole instead, the
@@ -4094,17 +4157,17 @@ typedef void (VS_CC \*VSTiledFilterProcess)(const VSTileRegion_ \*region, const 
    Writes rows *region->rowStart* to *region->rowEnd* - 1 of plane
    *region->plane* to *dst*.
 
-   *src* has one buffer per input. Only the rows from *rowStart* - haloTop to
-   *rowEnd* - 1 + haloBottom of the same plane may be read from it, and of
+   *src* has one buffer per input: the plane that input's window for the
+   plane being written names (see VSTileWindow_), its rows numbered in that
+   plane, or a buffer with a NULL *ptr* when the window names none. Only the
+   rows the window maps *rowStart* to *rowEnd* to may be read from it, and of
    those only the ones inside the plane: rows past its top or bottom never
    exist. A filter that wants a row past an edge clamps the row number to the
-   plane, which always lands on a row it may read. Mirroring the row number
-   does so only when the halo on the other side reaches the mirrored row, so a
-   filter that mirrors declares its halos accordingly. Reading any other row
-   gives rows of a different part of the plane once filters run together.
-   The buffer of an input in *firstPlaneInputs* is the exception: it is that
-   input's first plane, whole, for every plane being written, and any of its
-   rows may be read. A filter making whole frames gets each plane in one call,
+   plane, which lands on a row it may read whenever it may read any. Mirroring
+   the row number does so only when the halo on the other side reaches the
+   mirrored row, so a filter that mirrors declares its halos accordingly.
+   Reading any other row gives rows of a different part of the plane once
+   filters run together. A filter making whole frames gets each plane in one call,
    may read any row of its inputs' planes, which can differ in size from the
    output's, and gets a buffer with a NULL *ptr* for a plane an input doesn't
    have. Inputs must never be written.
@@ -4112,9 +4175,9 @@ typedef void (VS_CC \*VSTiledFilterProcess)(const VSTileRegion_ \*region, const 
    The calls for a frame may come in any order and in bands of any height, and
    never write a row twice. They are made one at a time, so they may write to
    *frameState*, for example to use scratch memory VSFilterBeginFrame_
-   allocated. When the core runs filters together it skips the planes of a
-   filter that nothing reads, so a filter cannot count on every row of every
-   plane being written. This function must not fail and must not call the API,
+   allocated. When the core runs filters together it skips what nothing reads,
+   the planes of a filter and the rows of a plane, so a filter cannot count on
+   every row of every plane being written. This function must not fail and must not call the API,
    since it runs inside other filters' frame requests when the core runs
    filters together. What can fail, such as allocating scratch memory, belongs
    in VSFilterBeginFrame_, which knows each frame's format and size.

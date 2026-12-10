@@ -100,9 +100,10 @@ class TiledTest(unittest.TestCase):
         self.pins.clear()
 
     def pin(self, clip):
-        """Gives clip a second consumer, which keeps a cache on it and so makes it produce whole
-        frames of its own instead of running together with its consumer."""
-        self.pins.append(core.std.Trim(clip, length=1))
+        """Forces a cache on clip, which makes it produce whole frames of its own instead of
+        running together with its consumer, even one cheap enough to be computed again."""
+        core.std.SetVideoCache(clip, mode=1)
+        self.pins.append(clip)
         return clip
 
     def assertSameAsWholeFrames(self, build, frames=3):
@@ -588,6 +589,8 @@ class TiledTest(unittest.TestCase):
             'Convolution': (lambda c: core.std.Convolution(c, matrix=CONV3), same_format),
             'Convolution hv': (lambda c: core.std.Convolution(c, matrix=[1, 4, 6, 4, 1], mode='hv'), same_format),
             'Convolution v': (lambda c: core.std.Convolution(c, matrix=[1] * 13, mode='v'), same_format),
+            'CropAbs': (lambda c: core.std.CropAbs(c, width=16, height=20, left=4, top=6), segments),
+            'AddBorders': (lambda c: core.std.AddBorders(c, left=2, right=4, top=6, bottom=2), same_format),
         }
         for name, (f, parts) in filters.items():
             with self.subTest(filter=name):
@@ -613,6 +616,7 @@ class TiledTest(unittest.TestCase):
             (core.std.Invert(bad_format), 'Invert: Input frame must be constant format 8..16 bit integer or 16-32 bit float, passed Gray32.'),
             (core.std.Minimum(too_small), 'Minimum: Cannot process planes smaller than 4x4.'),
             (core.std.Convolution(too_low, matrix=[1] * 25, mode='v'), 'Convolution: Height must be bigger than convolution radius.'),
+            (core.std.CropAbs(too_small, width=16, height=16), 'Crop: cropped area extends beyond frame dimensions'),
         ]
         for clip, message in cases:
             clip.get_frame(0)
@@ -620,76 +624,90 @@ class TiledTest(unittest.TestCase):
                 clip.get_frame(1)
             self.assertEqual(str(raised.exception), message)
 
-    def test_reweave(self):
-        # Fields woven from tiled filters behind frame maps into a tiled filter: reinterlacing a
-        # double rate clip, the double rate pattern with a clipb one frame shorter, and the field
-        # order taken from clipa's frames. Heights are mod 4 here, which 4:2:0 needs to weave,
-        # and still just above a power of two in every plane.
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_crop_borders_and_stacks_run_together(self):
+        # Crop, AddBorders and the Stack filters read their inputs at other rows than they write,
+        # from inputs of other sizes than theirs: they run together with the tiled filters around
+        # them and make what whole frames make. Invert(src) is read both cropped and as it is, at
+        # rows apart, so its rows stay around for both.
+        def check(src, f):
+            sw, sh = 1 << f.subsampling_w, 1 << f.subsampling_h
+
+            def build(keep):
+                x = keep(core.std.Invert(src))
+                cropped = keep(core.std.CropRel(x, top=3 * sh, bottom=sh))
+                bordered = keep(core.std.AddBorders(keep(core.std.Convolution(cropped, matrix=CONV3)), top=2 * sh, bottom=2 * sh))
+                stacked = keep(core.std.StackVertical([bordered, keep(core.std.Median(x)), cropped]))
+                wide = keep(core.std.StackHorizontal([stacked, keep(core.std.Deflate(stacked))]))
+                return core.std.Maximum(keep(core.std.CropAbs(wide, width=src.width, height=src.height, left=2 * sw, top=5 * sh)))
+
+            out = self.assertSameAsWholeFrames(build)
+            plan = out.tiled_plan()
+            self.assertEqual([reason for _, _, reason in plan.externals], ['not_tiled'])
+            self.assertEqual(sorted({node.node_name for node, _, _ in plan.nodes} & {'Crop', 'AddBorders', 'StackVertical', 'StackHorizontal'}),
+                             ['AddBorders', 'Crop', 'StackHorizontal', 'StackVertical'])
+
+        self.for_each_format(check)
+        # one node twice, a plane apart: all of its rows are kept for the second reading
+        src = noise(vs.YUV420P8, 64, 66)
+
+        def twice(keep):
+            x = keep(core.std.Invert(src))
+            return core.std.Median(keep(core.std.StackVertical([x, x])))
+
+        x = core.std.Invert(src)
+        self.assertIn(x, core.std.StackVertical([x, x]).tiled_plan())
+        self.assertSameAsWholeFrames(twice)
+
+    def test_fields_run_together(self):
+        # SeparateFields reads two rows of its frame for every row it writes and DoubleWeave half a
+        # row, each through a frame map picking the frame: alone, around tiled filters and in the
+        # reinterlacing idiom they make what whole frames make. Heights are mod 4 here, which 4:2:0
+        # needs to weave.
         for fmt in FORMATS:
             for width, height in ((96, 260), (40, 132)):
                 with self.subTest(format=core.get_video_format(fmt).name, size=(width, height)):
-                    src = noise(fmt, width, height, length=6)
+                    src = core.std.SetFieldBased(noise(fmt, width, height, length=6), 2)
+
+                    def fields(keep):
+                        x = keep(core.std.SeparateFields(keep(core.std.Invert(src))))
+                        return core.std.Median(keep(core.std.DoubleWeave(keep(core.std.Convolution(x, matrix=CONV3)))))
 
                     def reinterlaced(keep):
                         bob = keep(core.std.Invert(src))
-                        return core.std.Invert(keep(core.std.Reweave(keep(bob[::2]), keep(bob[1::2]), tff=True)))
+                        woven = keep(core.std.DoubleWeave(keep(core.std.SelectEvery(keep(core.std.SeparateFields(bob)), 4, [0, 3]))))
+                        return core.std.Invert(keep(core.std.SelectEvery(woven, 2, 0)))
 
-                    def doubled(keep):
-                        later = keep(keep(core.std.Invert(src))[1:])
-                        return core.std.Invert(keep(core.std.Reweave(keep(core.std.Median(src)), later, tff=False)))
-
-                    def ordered(keep):
-                        bff = keep(core.std.SetFieldBased(keep(core.std.Convolution(src, matrix=CONV3)), 1))
-                        return core.std.Invert(keep(core.std.Reweave(bff, keep(core.std.Invert(src)))))
-
-                    for build in (reinterlaced, doubled, ordered):
-                        self.assertSameAsWholeFrames(build, frames=None)
+                    self.assertSameAsWholeFrames(fields, frames=5)
+                    self.assertSameAsWholeFrames(reinterlaced, frames=3)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
-    def test_reweave_runs_together_with_its_consumer(self):
-        # test_unread_input_is_never_computed for Reweave: a woven clip nothing reads, running
-        # together with its consumer, only runs its beginFrame for the properties, so the filters
-        # behind it are never computed. The same clip requested as a frame, which the pin makes it,
-        # computes them together with itself.
-        src = noise(vs.YUV420P8, 64, 68, length=4)
-        fields = [core.std.Invert(src) for _ in range(4)]
-        woven = core.std.Reweave(fields[0][::2], fields[1][1::2], tff=True)
-        pinned = self.pin(core.std.Reweave(fields[2][::2], fields[3][1::2], tff=True))
-        outputs = [core.std.Merge(src[::2], clip, weight=0) for clip in (woven, pinned)]
-        for out in outputs:
-            for n in range(out.num_frames):
-                self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(2 * n)))
-        self.assertNeverComputed(fields[:2], outputs[0])
-        self.assertGreater(pinned.timings, 0)
-        self.assertEqual([node.node_name for node, _ in pinned.unit_members], ['Invert', 'Invert'])
+    def test_reinterlacing_runs_as_one_tree(self):
+        # The fields are read by two woven frames each, so the filters and maps between run
+        # together recomputed (test_cheap_nodes_are_recomputed): an output frame is one tree from
+        # the frames of the clip being reinterlaced, nothing in between a frame.
+        src = core.std.SetFieldBased(noise(vs.YUV420P8, 64, 68, length=6), 2)
+        bob = core.std.Invert(src)
+        out = core.std.Invert(core.std.SelectEvery(core.std.DoubleWeave(core.std.SelectEvery(core.std.SeparateFields(bob), 4, [0, 3])), 2, 0))
+        plan = out.tiled_plan(1)
+        self.assertEqual([reason for _, _, reason in plan.externals], ['not_tiled', 'not_tiled'])
+        self.assertEqual(sorted((node.node_name, frame) for node, frame, _ in plan.nodes if node.node_name in ('Invert', 'SeparateFields', 'DoubleWeave')),
+                         [('DoubleWeave', 2), ('DoubleWeave', 2), ('Invert', 1), ('Invert', 2), ('Invert', 3), ('SeparateFields', 4), ('SeparateFields', 4), ('SeparateFields', 7), ('SeparateFields', 7)])
 
-    def test_reweave_of_a_clip_with_itself_is_its_frames(self):
-        # Both fields of a frame weave into that frame, so Reweave(c, c) hands on c's frames with
-        # the field properties set, sharing their planes instead of copying them: a retained
-        # BlankClip's planes are the same memory in every frame of it and of the woven clip.
-        blank = core.std.BlankClip(format=vs.YUV420P16, width=64, height=68, length=4, keep=True)
-        src = noise(vs.YUV420P8, 64, 68, length=4)
-        for tff, field_based in ((True, vs.FIELD_TOP), (False, vs.FIELD_BOTTOM)):
-            with self.subTest(tff=tff):
-                woven = core.std.Reweave(blank, blank, tff=tff)
-                for n in range(woven.num_frames):
-                    f, b = woven.get_frame(n), blank.get_frame(n)
-                    self.assertEqual([f.get_read_ptr(p).value for p in range(3)], [b.get_read_ptr(p).value for p in range(3)])
-                woven = core.std.Reweave(src, src, tff=tff)
-                for n in range(woven.num_frames):
-                    f = woven.get_frame(n)
-                    self.assertEqual(planes(f), planes(src.get_frame(n)))
-                    self.assertEqual(f.props['_FieldBased'], field_based)
-                    self.assertNotIn('_Field', f.props)
-        # without tff the frames' own order is used, and with neither the frame fails
-        bff = core.std.SetFieldBased(src, vs.FIELD_BOTTOM)
-        self.assertEqual(core.std.Reweave(bff, bff).get_frame(0).props['_FieldBased'], vs.FIELD_BOTTOM)
-        with self.assertRaisesRegex(vs.Error, 'Reweave: no field order'):
-            core.std.Reweave(src, src).get_frame(0)
-        if HAVE_GPU:
-            gpu = core.std.GPUUpload(src)
-            woven = core.std.GPUDownload(core.std.Reweave(gpu, gpu, tff=True))
-            self.assertEqual(planes(woven.get_frame(1)), planes(src.get_frame(1)))
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_node_read_at_two_rates_is_a_frame(self):
+        # Read row for row and through SeparateFields' two rows for one in the same tree, a node's
+        # two readers drift apart over the plane: it is requested as a frame.
+        src = core.std.SetFieldBased(noise(vs.YUV420P8, 64, 68, length=2), 2)
+
+        def build(keep):
+            x = keep(core.std.Invert(src))
+            return core.std.StackVertical([keep(core.std.SeparateFields(x)), keep(core.std.CropRel(x, bottom=34))])
+
+        x = core.std.Invert(src)
+        plan = core.std.StackVertical([core.std.SeparateFields(x), core.std.CropRel(x, bottom=34)]).tiled_plan()
+        self.assertEqual(plan.reason(x), 'rate')
+        self.assertSameAsWholeFrames(build, frames=1)
 
     def test_flips(self):
         # FlipHorizontal reads the row it writes, FlipVertical and Turn180 every row of the plane,
@@ -912,10 +930,12 @@ class TiledTest(unittest.TestCase):
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_nodes_read_outside_or_at_other_frames_are_not_shared(self):
         # The same, except that a consumer outside the tree reads the node as well, or the tree reads
-        # it at two frames: it then produces whole frames, which its cache keeps for every consumer.
+        # it at two frames: one that isn't cheap to compute again then produces whole frames, which
+        # its cache keeps for every consumer (test_cheap_nodes_are_recomputed for the others).
         src = noise(vs.YUV420P8, 64, 66, length=4)
-        outside = self.pin(core.std.Invert(src))
-        frames = core.std.Invert(src)
+        outside = core.std.Expr(src, 'x 1 +')
+        reader = core.std.Trim(outside, length=1)
+        frames = core.std.Expr(src, 'x 1 +')
         cases = [
             (outside, core.std.Merge(core.std.Minimum(outside), core.std.Maximum(outside))),
             (frames, core.std.Merge(core.std.Minimum(frames[:3]), core.std.Maximum(frames[1:]))),
@@ -925,6 +945,39 @@ class TiledTest(unittest.TestCase):
             for n in range(out.num_frames):
                 self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(n)))
             self.assertGreater(node.timings, 0)
+        del reader
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_cheap_nodes_are_recomputed(self):
+        # A node cheap to compute, a copy, a point operation or a 3x3 kernel, which a consumer
+        # outside the tree reads as well, or the tree at two frames, runs together with the tree
+        # anyway: the tree computes its rows again instead of reading its cached frame. What it
+        # reads that isn't cheap is requested as a frame, which its cache keeps for both.
+        src = noise(vs.YUV420P8, 64, 66, length=4)
+
+        def outside(keep):
+            costly = keep(core.std.Expr(src, 'x 3 *'))
+            cheap = keep(core.std.Invert(costly))
+            self.readers.append(core.std.Trim(cheap, length=1))
+            return core.std.Merge(keep(core.std.Minimum(cheap)), keep(core.std.Maximum(cheap)))
+
+        def frames(keep):
+            cheap = keep(core.std.Convolution(src, matrix=CONV3))
+            return core.std.Merge(keep(core.std.Minimum(cheap[:3])), keep(core.std.Maximum(cheap[1:])))
+
+        self.readers = []
+        costly = core.std.Expr(src, 'x 3 *')
+        cheap = core.std.Invert(costly)
+        self.readers.append(core.std.Trim(cheap, length=1))
+        plan = core.std.Merge(core.std.Minimum(cheap), core.std.Maximum(cheap)).tiled_plan()
+        self.assertIn(cheap, plan)
+        self.assertEqual(plan.reason(costly), 'other_readers')
+        cheap = core.std.Convolution(src, matrix=CONV3)
+        plan = core.std.Merge(core.std.Minimum(cheap[:3]), core.std.Maximum(cheap[1:])).tiled_plan(1)
+        self.assertEqual(sorted(frame for node, frame, _ in plan.nodes if node.node_name == 'Convolution'), [1, 2])
+        for build in (outside, frames):
+            self.assertSameAsWholeFrames(build)
+        self.readers.clear()
 
     def test_plane_in_several_output_planes(self):
         # Plane maps can make one plane of a node part of several planes of the output: given
@@ -1036,19 +1089,19 @@ class TiledTest(unittest.TestCase):
             return plan.reason(node)
 
         # read by a filter outside the tree as well, which has to stay, or by the tree at another
-        # frame
-        x = core.std.Invert(base)
+        # frame; Expr, which isn't cheap to compute again (test_cheap_nodes_are_recomputed)
+        x = core.std.Expr(base, 'x 1 +')
         outside = core.std.Maximum(x)
         self.assertEqual(reason(core.std.Minimum(x), x), 'other_readers')
         del outside
-        x = core.std.Invert(base)
+        x = core.std.Expr(base, 'x 1 +')
         self.assertEqual(reason(core.std.Merge(core.std.Minimum(x[:3]), core.std.Maximum(x[1:])), x), 'other_readers')
         # an override keeping the cache
         x = core.std.Invert(base)
         core.std.SetVideoCache(x, 1)
         self.assertEqual(reason(core.std.Median(x), x), 'cache_override')
         # an input shorter than the output, which repeats its last frame
-        x = core.std.Invert(base[:2])
+        x = core.std.Expr(base[:2], 'x 1 +')
         self.assertEqual(reason(core.std.Merge(core.std.Invert(base), x), x, 3), 'request_pattern')
         # read whole, by FlipVertical, and so also for the other readers of a shared node, in
         # either order
@@ -1060,16 +1113,16 @@ class TiledTest(unittest.TestCase):
             if not flip_first:
                 readers.reverse()
             self.assertEqual(reason(core.std.Merge(*readers), x), 'whole_plane')
-        # read through its first plane, as MaskedMerge's mask for subsampled chroma, and so also for
+        # read through another plane, as MaskedMerge's mask for subsampled chroma is, and so also for
         # another reader in the tree, in either order
         x = core.std.Invert(base)
-        self.assertEqual(reason(core.std.MaskedMerge(base, core.std.Invert(base), x, first_plane=True), x), 'first_plane')
+        self.assertEqual(reason(core.std.MaskedMerge(base, core.std.Invert(base), x, first_plane=True), x), 'other_plane')
         for mask_first in (True, False):
             x = core.std.Invert(base)
             readers = [core.std.MaskedMerge(base, core.std.Invert(base), x, first_plane=True), core.std.Median(x)]
             if not mask_first:
                 readers.reverse()
-            self.assertEqual(reason(core.std.Merge(*readers), x), 'first_plane')
+            self.assertEqual(reason(core.std.Merge(*readers), x), 'other_plane')
         # a plane several planes of the output are made from
         x = core.std.Convolution(core.std.BlankClip(format=vs.YUV444P8, width=64, height=66), matrix=CONV3)
         self.assertEqual(reason(core.std.Invert(core.std.ShufflePlanes(x, [0, 0, 0], vs.YUV)), x), 'repeated_plane')

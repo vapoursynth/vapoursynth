@@ -208,7 +208,7 @@ template<typename T, typename OP>
 static void createSinglePixelFilter(std::unique_ptr<T> &d, VSMap *out, VSCore *core, const VSAPI *vsapi) {
     const bool variableFormat = d->vi->format.colorFamily == cfUndefined;
     createTiledFilter(out, d->name, d->vi, &d->node, 1, unprocessedPlanes(d->process, variableFormat ? 3 : d->vi->format.numPlanes),
-        singlePixelProcess<T, OP>, variableFormat ? singlePixelBeginFrame : nullptr, filterFree<T>, d.get(), core, vsapi);
+        singlePixelProcess<T, OP>, variableFormat ? singlePixelBeginFrame : nullptr, filterFree<T>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
     d.release();
 }
 
@@ -1207,10 +1207,12 @@ static void VS_CC genericCreate(const VSMap *in, VSMap *out, void *userData, VSC
         halo = d->matrix_elements / 2;
 
     if (halo >= 0) {
+        /* 3x3 kernels, and convolutions three taps high, are cheap enough to compute again where
+           they are read twice (internalCheapRows); wider ones aren't. */
         const bool scratch = op == GenericConvolution && d->convolution_type != ConvolutionSquare;
         VSFilterBeginFrame beginFrame = scratch ? genericConvBeginFrame : d->vi->width ? nullptr : genericSizeBeginFrame<op>;
         createTiledFilter(out, d->filter_name, d->vi, &d->node, 1, unprocessedPlanes(d->process, d->vi->format.numPlanes),
-            genericProcess, beginFrame, filterFree<GenericData>, d.get(), core, vsapi, halo, nullptr, scratch ? genericConvEndFrame : nullptr);
+            genericProcess, beginFrame, filterFree<GenericData>, d.get(), core, vsapi, halo, nullptr, scratch ? genericConvEndFrame : nullptr, 0, halo == 1 ? internalCheapRows : 0);
     } else {
         VSFilterDependency deps[] = {{d->node, rpStrictSpatial}};
         vsapi->createVideoFilter(out, d->filter_name, d->vi, squareConvolutionGetframe, filterFree<GenericData>, fmParallel, deps, 1, d.get(), core);

@@ -22,6 +22,7 @@
 #define FILTERSHARED_H
 
 #include "VapourSynth4.h"
+#include "vstiled.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -247,24 +248,20 @@ static inline int unprocessedPlanes(const bool process[3], int numPlanes) {
 }
 
 #if VAPOURSYNTH_API_MINOR >= 4
-/* The one place the std filters describe a tiled filter, every input getting the same halo above
-   and below; see VSTiledFilterDesc. passthroughInput, when given, has an entry per plane, and
-   firstPlaneInputs is the desc's bitmask. Takes instanceData either way: when creation fails it is
-   freed here, so a caller always releases it. */
-static inline void createTiledFilter(VSMap *out, const char *name, const VSVideoInfo *vi, VSNode *const *inputs, int numInputs, int passthroughPlanes,
-    VSTiledFilterProcess process, VSFilterBeginFrame beginFrame, VSFilterFree free, void *instanceData, VSCore *core, const VSAPI *vsapi, int halo = 0,
-    const int *passthroughInput = nullptr, VSTiledFilterEndFrame endFrame = nullptr, int firstPlaneInputs = 0) {
-    std::vector<int> halos(halo ? numInputs : 0, halo);
+/* Where the std filters describe a tiled filter, from its inputs and their windows; see
+   VSTiledFilterDesc. passthroughInput, when given, has an entry per plane. Takes instanceData
+   either way: when creation fails it is freed here, so a caller always releases it. */
+static inline void createTiledFilter(VSMap *out, const char *name, const VSVideoInfo *vi, const VSTileInput *inputs, int numInputs, int passthroughPlanes,
+    VSTiledFilterProcess process, VSFilterBeginFrame beginFrame, VSFilterFree free, void *instanceData, VSCore *core, const VSAPI *vsapi,
+    const int *passthroughInput = nullptr, VSTiledFilterEndFrame endFrame = nullptr, int flags = 0) {
     VSTiledFilterDesc desc = {};
     desc.vi = vi;
     desc.inputs = inputs;
     desc.numInputs = numInputs;
-    desc.haloTop = halo ? halos.data() : nullptr;
-    desc.haloBottom = desc.haloTop;
     desc.passthroughPlanes = passthroughPlanes;
     if (passthroughInput)
         std::copy(passthroughInput, passthroughInput + vi->format.numPlanes, desc.passthroughInput);
-    desc.firstPlaneInputs = firstPlaneInputs;
+    desc.flags = flags;
     desc.beginFrame = beginFrame;
     desc.process = process;
     desc.endFrame = endFrame;
@@ -273,6 +270,26 @@ static inline void createTiledFilter(VSMap *out, const char *name, const VSVideo
     vsapi->createTiledVideoFilter(out, name, &desc, core);
     if (vsapi->mapGetError(out) && free)
         free(instanceData, core, vsapi);
+}
+
+/* What most std filters read: every input read through the plane of the same number, row for row,
+   with the same halo above and below, except the inputs in firstPlaneInputs, a bitmask, of which
+   every plane reads the first plane whole. Copies, point operations and 3x3 kernels pass
+   internalCheapRows in flags. */
+static inline void createTiledFilter(VSMap *out, const char *name, const VSVideoInfo *vi, VSNode *const *inputs, int numInputs, int passthroughPlanes,
+    VSTiledFilterProcess process, VSFilterBeginFrame beginFrame, VSFilterFree free, void *instanceData, VSCore *core, const VSAPI *vsapi, int halo = 0,
+    const int *passthroughInput = nullptr, VSTiledFilterEndFrame endFrame = nullptr, int firstPlaneInputs = 0, int flags = 0) {
+    std::vector<VSTileInput> tileInputs(numInputs);
+    for (int i = 0; i < numInputs; i++) {
+        tileInputs[i].node = inputs[i];
+        const bool firstPlane = (firstPlaneInputs >> i) & 1;
+        for (VSTileWindow &window : tileInputs[i].windows) {
+            window.plane = firstPlane ? 1 : 0;
+            window.haloTop = firstPlane ? std::numeric_limits<int>::max() : halo;
+            window.haloBottom = window.haloTop;
+        }
+    }
+    createTiledFilter(out, name, vi, tileInputs.data(), numInputs, passthroughPlanes, process, beginFrame, free, instanceData, core, vsapi, passthroughInput, endFrame, flags);
 }
 
 /* The same for frame maps; see VSFrameMapFilterDesc. */

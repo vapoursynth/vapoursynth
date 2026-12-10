@@ -242,7 +242,7 @@ static void lutCreateHelper(const VSMap *in, VSMap *out, VSFunction *func, std::
 
     /* Lut only takes clips of constant format and size, so on the CPU it is always tiled. */
     createTiledFilter(out, "Lut", &d->vi_out, &d->node, 1, unprocessedPlanes(d->process, d->vi_out.format.numPlanes),
-        lutProcess<T, U>, nullptr, filterFree<LutData>, d.get(), core, vsapi);
+        lutProcess<T, U>, nullptr, filterFree<LutData>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
     d.release();
 }
 
@@ -570,7 +570,7 @@ static void lut2CreateHelper(const VSMap *in, VSMap *out, VSFunction *func, std:
        processed, so on the CPU it is always tiled. */
     VSNode *inputs[] = { d->node1, d->node2 };
     createTiledFilter(out, "Lut2", &d->vi_out, inputs, 2, unprocessedPlanes(d->process, d->vi_out.format.numPlanes),
-        lut2Process<T, U, V>, nullptr, filterFree<Lut2Data>, d.get(), core, vsapi);
+        lut2Process<T, U, V>, nullptr, filterFree<Lut2Data>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
     d.release();
 }
 

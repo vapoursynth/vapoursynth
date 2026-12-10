@@ -142,50 +142,51 @@ static int cropVerify(int x, int y, int width, int height, int srcwidth, int src
     return !!msg[0];
 }
 
-static const VSFrame *VS_CC cropGetframe(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
-    CropData *d = reinterpret_cast<CropData *>(instanceData);
+/* Cropping an odd number of rows off the top swaps which field the first row belongs to. */
+static void swapFieldBased(VSMap *props, const VSAPI *vsapi) {
+    int error;
+    int64_t fb = vsapi->mapGetInt(props, "_FieldBased", 0, &error);
+    if (fb == VSC_FIELD_BOTTOM || fb == VSC_FIELD_TOP)
+        vsapi->mapSetInt(props, "_FieldBased", (fb == VSC_FIELD_BOTTOM) ? VSC_FIELD_TOP : VSC_FIELD_BOTTOM, maReplace);
+}
 
-    if (activationReason == arInitial) {
-        vsapi->requestFrameFilter(n, d->node, frameCtx);
-    } else if (activationReason == arAllFramesReady) {
-        char msg[150];
-        const VSFrame *src = vsapi->getFrameFilter(n, d->node, frameCtx);
-        const VSVideoFormat *fi = vsapi->getVideoFrameFormat(src);
-        int width = vsapi->getFrameWidth(src, 0);
-        int height = vsapi->getFrameHeight(src, 0);
-
-        if (cropVerify(d->x, d->y, d->width, d->height, width, height, fi, msg, sizeof(msg))) {
-            vsapi->freeFrame(src);
-            vsapi->setFilterError(msg, frameCtx);
-            return nullptr;
-        }
-
-        VSFrame *dst = vsapi->newVideoFrame(fi, d->width, d->height, src, core);
-
-        for (int plane = 0; plane < fi->numPlanes; plane++) {
-            ptrdiff_t srcstride = vsapi->getStride(src, plane);
-            ptrdiff_t dststride = vsapi->getStride(dst, plane);
-            const uint8_t *srcdata = vsapi->getReadPtr(src, plane);
-            uint8_t *dstdata = vsapi->getWritePtr(dst, plane);
-            srcdata += srcstride * (d->y >> (plane ? fi->subSamplingH : 0));
-            srcdata += (d->x >> (plane ? fi->subSamplingW : 0)) * fi->bytesPerSample;
-            bitblt(dstdata, dststride, srcdata, srcstride, (d->width >> (plane ? fi->subSamplingW : 0)) * fi->bytesPerSample, vsapi->getFrameHeight(dst, plane));
-        }
-
-        vsapi->freeFrame(src);
-
-        if (d->y & 1) {
-            VSMap *props = vsapi->getFramePropertiesRW(dst);
-            int error;
-            int64_t fb = vsapi->mapGetInt(props, "_FieldBased", 0, &error);
-            if (fb == VSC_FIELD_BOTTOM || fb == VSC_FIELD_TOP)
-                vsapi->mapSetInt(props, "_FieldBased", (fb == VSC_FIELD_BOTTOM) ? VSC_FIELD_TOP : VSC_FIELD_BOTTOM, maReplace);
-        }
-
-        return dst;
+/* Checks the crop against every frame of a clip whose format or size varies, which only a frame
+   tells, and swaps the field order an odd top row swaps. */
+static int VS_CC cropBeginFrame([[maybe_unused]] int n, const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+    const CropData *d = static_cast<const CropData *>(instanceData);
+    char msg[150];
+    if (cropVerify(d->x, d->y, d->width, d->height, inputInfo[0]->width, inputInfo[0]->height, &inputInfo[0]->format, msg, sizeof(msg))) {
+        /* The core puts the filter's name in front. */
+        snprintf(errorMessage, errorMessageSize, "%s", msg + strlen("Crop: "));
+        return 0;
     }
+    if (d->y & 1)
+        swapFieldBased(outputProps, vsapi);
+    return 1;
+}
 
-    return nullptr;
+/* Row y of a plane of the crop is row y + top of the input's, from column left on, both shifted by
+   the plane's subsampling. */
+static void VS_CC cropProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, [[maybe_unused]] void *frameState, void *instanceData) {
+    const CropData *d = static_cast<const CropData *>(instanceData);
+    const VSVideoFormat *format = region->format;
+    const int top = d->y >> (region->plane ? format->subSamplingH : 0);
+    const size_t left = static_cast<size_t>(d->x >> (region->plane ? format->subSamplingW : 0)) * format->bytesPerSample;
+    const size_t rowSize = static_cast<size_t>(region->width) * format->bytesPerSample;
+    for (int y = region->rowStart; y < region->rowEnd; y++)
+        memcpy(tileRow(dst, y), tileRow(src, y + top) + left, rowSize);
+}
+
+/* A tiled filter whose planes each read the input's rows from the top of the crop on; one whose
+   input varies makes whole frames, checking each one. */
+static void createCropFilter(VSMap *out, std::unique_ptr<CropData> d, const VSVideoInfo *vi, VSCore *core, const VSAPI *vsapi) {
+    const bool constant = isConstantVideoFormat(d->vi);
+    VSTileInput input = { d->node };
+    for (int p = 0; p < 3; p++)
+        input.windows[p].offset = d->y >> (p && constant ? d->vi->format.subSamplingH : 0);
+    createTiledFilter(out, "Crop", vi, &input, 1, 0, cropProcess, (!constant || (d->y & 1)) ? cropBeginFrame : nullptr, filterFree<CropData>, d.get(), core, vsapi,
+        nullptr, nullptr, internalCheapRows | (constant ? 0 : tfWholeFrames));
+    d.release();
 }
 
 static void VS_CC cropAbsCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
@@ -260,8 +261,7 @@ static void VS_CC cropAbsCreate(const VSMap *in, VSMap *out, void *userData, VSC
         return;
     }
 
-    VSFilterDependency deps[] = {{d->node, rpStrictSpatial}};
-    vsapi->createVideoFilter(out, "Crop", &vi, cropGetframe, filterFree<CropData>, fmParallel, deps, 1, d.release(), core);
+    createCropFilter(out, std::move(d), &vi, core, vsapi);
 }
 
 static void VS_CC cropRelCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
@@ -346,8 +346,7 @@ static void VS_CC cropRelCreate(const VSMap *in, VSMap *out, void *userData, VSC
         return;
     }
 
-    VSFilterDependency deps[] = {{d->node, rpStrictSpatial}};
-    vsapi->createVideoFilter(out, "Crop", &vi, cropGetframe, filterFree<CropData>, fmParallel, deps, 1, d.release(), core);
+    createCropFilter(out, std::move(d), &vi, core, vsapi);
 }
 
 //////////////////////////////////////////
@@ -383,104 +382,57 @@ static int addBordersVerify(int left, int right, int top, int bottom, const VSVi
     return !!msg[0];
 }
 
-static const VSFrame *VS_CC addBordersGetframe(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
-    AddBordersData *d = reinterpret_cast<AddBordersData *>(instanceData);
-    char msg[150];
-
-    if (activationReason == arInitial) {
-        vsapi->requestFrameFilter(n, d->node, frameCtx);
-    } else if (activationReason == arAllFramesReady) {
-        const VSFrame *src = vsapi->getFrameFilter(n, d->node, frameCtx);
-        const VSVideoFormat *fi = vsapi->getVideoFrameFormat(src);
-        VSFrame *dst;
-
-        if (addBordersVerify(d->left, d->right, d->top, d->bottom, fi, msg, sizeof(msg))) {
-            vsapi->freeFrame(src);
-            vsapi->setFilterError(msg, frameCtx);
-            return nullptr;
+/* Rows [rowStart, rowEnd) of a plane with borders: the border colour above top and from
+   top + innerHeight on, and between them the input's row y - top between the left and right
+   borders. */
+template<typename T>
+static void addBordersRows(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, int top, int left, int innerWidth, int innerHeight, T color) {
+    for (int y = region->rowStart; y < region->rowEnd; y++) {
+        T *row = reinterpret_cast<T *>(tileRow(dst, y));
+        if (y < top || y >= top + innerHeight) {
+            std::fill(row, row + region->width, color);
+        } else {
+            std::fill(row, row + left, color);
+            memcpy(row + left, tileRow(src, y - top), static_cast<size_t>(innerWidth) * sizeof(T));
+            std::fill(row + left + innerWidth, row + region->width, color);
         }
-
-        dst = vsapi->newVideoFrame(fi, vsapi->getFrameWidth(src, 0) + d->left + d->right, vsapi->getFrameHeight(src, 0) + d->top + d->bottom, src, core);
-
-        int bytesPerSample = fi->bytesPerSample;
-
-        // now that argument validation is over we can spend the next few lines actually adding borders
-        for (int plane = 0; plane < fi->numPlanes; plane++) {
-            int rowsize = vsapi->getFrameWidth(src, plane) * bytesPerSample;
-            ptrdiff_t srcstride = vsapi->getStride(src, plane);
-            ptrdiff_t dststride = vsapi->getStride(dst, plane);
-            int srcheight = vsapi->getFrameHeight(src, plane);
-            const uint8_t *srcdata = vsapi->getReadPtr(src, plane);
-            uint8_t *dstdata = vsapi->getWritePtr(dst, plane);
-            int padt = d->top >> (plane ? fi->subSamplingH : 0);
-            int padb = d->bottom >> (plane ? fi->subSamplingH : 0);
-            int padl = (d->left >> (plane ? fi->subSamplingW : 0)) * bytesPerSample;
-            int padr = (d->right >> (plane ? fi->subSamplingW : 0)) * bytesPerSample;
-            uint32_t color = d->color[plane];
-
-            switch (bytesPerSample) {
-            case 1:
-                vs_memset<uint8_t>(dstdata, color, padt * dststride);
-                break;
-            case 2:
-                vs_memset<uint16_t>(dstdata, color, padt * dststride / 2);
-                break;
-            case 4:
-                vs_memset<uint32_t>(dstdata, color, padt * dststride / 4);
-                break;
-            }
-            dstdata += padt * dststride;
-
-            for (int hloop = 0; hloop < srcheight; hloop++) {
-                switch (bytesPerSample) {
-                case 1:
-                    vs_memset<uint8_t>(dstdata, color, padl);
-                    memcpy(dstdata + padl, srcdata, rowsize);
-                    vs_memset<uint8_t>(dstdata + padl + rowsize, color, padr);
-                    break;
-                case 2:
-                    vs_memset<uint16_t>(dstdata, color, padl / 2);
-                    memcpy(dstdata + padl, srcdata, rowsize);
-                    vs_memset<uint16_t>(dstdata + padl + rowsize, color, padr / 2);
-                    break;
-                case 4:
-                    vs_memset<uint32_t>(dstdata, color, padl / 4);
-                    memcpy(dstdata + padl, srcdata, rowsize);
-                    vs_memset<uint32_t>(dstdata + padl + rowsize, color, padr / 4);
-                    break;
-                }
-
-                dstdata += dststride;
-                srcdata += srcstride;
-            }
-
-            switch (bytesPerSample) {
-            case 1:
-                vs_memset<uint8_t>(dstdata, color, padb * dststride);
-                break;
-            case 2:
-                vs_memset<uint16_t>(dstdata, color, padb * dststride / 2);
-                break;
-            case 4:
-                vs_memset<uint32_t>(dstdata, color, padb * dststride / 4);
-                break;
-            }
-        }
-
-        vsapi->freeFrame(src);
-
-        if (d->top & 1) {
-            VSMap *props = vsapi->getFramePropertiesRW(dst);
-            int error;
-            int64_t fb = vsapi->mapGetInt(props, "_FieldBased", 0, &error);
-            if (fb == VSC_FIELD_BOTTOM || fb == VSC_FIELD_TOP)
-                vsapi->mapSetInt(props, "_FieldBased", (fb == VSC_FIELD_BOTTOM) ? VSC_FIELD_TOP : VSC_FIELD_BOTTOM, maReplace);
-        }
-
-        return dst;
     }
+}
 
-    return nullptr;
+static void VS_CC addBordersProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, [[maybe_unused]] void *frameState, void *instanceData) {
+    const AddBordersData *d = static_cast<const AddBordersData *>(instanceData);
+    const VSVideoFormat *format = region->format;
+    const int ssw = region->plane ? format->subSamplingW : 0;
+    const int ssh = region->plane ? format->subSamplingH : 0;
+    const int top = d->top >> ssh;
+    const int left = d->left >> ssw;
+    const int innerWidth = region->width - left - (d->right >> ssw);
+    const int innerHeight = region->height - top - (d->bottom >> ssh);
+    const uint32_t color = d->color[region->plane];
+    switch (format->bytesPerSample) {
+    case 1:
+        addBordersRows<uint8_t>(region, src, dst, top, left, innerWidth, innerHeight, static_cast<uint8_t>(color));
+        break;
+    case 2:
+        addBordersRows<uint16_t>(region, src, dst, top, left, innerWidth, innerHeight, static_cast<uint16_t>(color));
+        break;
+    case 4:
+        addBordersRows<uint32_t>(region, src, dst, top, left, innerWidth, innerHeight, color);
+        break;
+    }
+}
+
+/* Each frame of a clip whose size varies is its input's size with the borders added, and an odd top
+   border swaps which field the first row belongs to. */
+static int VS_CC addBordersBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+    const AddBordersData *d = static_cast<const AddBordersData *>(instanceData);
+    if (!vsapi->getVideoInfo(d->node)->width) {
+        outputInfo->width += d->left + d->right;
+        outputInfo->height += d->top + d->bottom;
+    }
+    if (d->top & 1)
+        swapFieldBased(outputProps, vsapi);
+    return 1;
 }
 
 static void VS_CC addBordersCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
@@ -583,8 +535,14 @@ static void VS_CC addBordersCreate(const VSMap *in, VSMap *out, void *userData, 
         return;
     }
 
-    VSFilterDependency deps[] = {{d->node, rpStrictSpatial}};
-    vsapi->createVideoFilter(out, "AddBorders", &vi, addBordersGetframe, filterFree<AddBordersData>, fmParallel, deps, 1, d.release(), core);
+    /* The input's rows sit below the top border, each plane's shifted by its subsampling. */
+    const bool variableSize = !vi.width;
+    VSTileInput input = { d->node };
+    for (int p = 0; p < vi.format.numPlanes; p++)
+        input.windows[p].offset = -(d->top >> (p ? vi.format.subSamplingH : 0));
+    createTiledFilter(out, "AddBorders", &vi, &input, 1, 0, addBordersProcess, (variableSize || (d->top & 1)) ? addBordersBeginFrame : nullptr, filterFree<AddBordersData>, d.get(), core, vsapi,
+        nullptr, nullptr, internalCheapRows);
+    d.release();
 }
 
 //////////////////////////////////////////
@@ -770,64 +728,52 @@ typedef struct {
 
 typedef SingleNodeData<SeparateFieldsDataExtra> SeparateFieldsData;
 
-static const VSFrame *VS_CC separateFieldsGetframe(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
-    SeparateFieldsData *d = reinterpret_cast<SeparateFieldsData *>(instanceData);
+/* Output frame n of SeparateFields is a field of input frame n / 2: a frame map picks that frame,
+   and a tiled filter reading it at two rows for one takes every other row of it. */
+static int VS_CC separateFieldsMapFrame(int n, [[maybe_unused]] int *input, [[maybe_unused]] void *instanceData) {
+    return n / 2;
+}
 
-    if (activationReason == arInitial) {
-        vsapi->requestFrameFilter(n / 2, d->node, frameCtx);
-    } else if (activationReason == arAllFramesReady) {
-        const VSFrame *src = vsapi->getFrameFilter(n / 2, d->node, frameCtx);
-        const VSMap *props = vsapi->getFramePropertiesRO(src);
-        int err = 0;
-        int fieldBased = vsapi->mapGetIntSaturated(props, "_FieldBased", 0, &err);
-        int effectiveTFF = d->tff;
-        if (fieldBased == VSC_FIELD_BOTTOM)
-            effectiveTFF = 0;
-        else if (fieldBased == VSC_FIELD_TOP)
-            effectiveTFF = 1;
-        if (effectiveTFF == -1) {
-            vsapi->setFilterError("SeparateFields: no field order provided", frameCtx);
-            vsapi->freeFrame(src);
-            return nullptr;
-        }
-
-        VSFrame *dst = vsapi->newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
-        const VSVideoFormat *fi = vsapi->getVideoFrameFormat(dst);
-
-        for (int plane = 0; plane < fi->numPlanes; plane++) {
-            const uint8_t *srcp = vsapi->getReadPtr(src, plane);
-            ptrdiff_t src_stride = vsapi->getStride(src, plane);
-            uint8_t *dstp = vsapi->getWritePtr(dst, plane);
-            ptrdiff_t dst_stride = vsapi->getStride(dst, plane);
-
-            if (!((n & 1) ^ effectiveTFF))
-                srcp += src_stride;
-            src_stride *= 2;
-
-            bitblt(dstp, dst_stride, srcp, src_stride, vsapi->getFrameWidth(dst, plane) * fi->bytesPerSample, vsapi->getFrameHeight(dst, plane));
-        }
-
-        vsapi->freeFrame(src);
-
-        VSMap *dst_props = vsapi->getFramePropertiesRW(dst);
-        vsapi->mapSetInt(dst_props, "_Field", ((n & 1) ^ effectiveTFF), maReplace);
-        vsapi->mapDeleteKey(dst_props, "_FieldBased");
-
-        if (d->modifyDuration) {
-            int errNum, errDen;
-            int64_t durationNum = vsapi->mapGetInt(dst_props, "_DurationNum", 0, &errNum);
-            int64_t durationDen = vsapi->mapGetInt(dst_props, "_DurationDen", 0, &errDen);
-            if (!errNum && !errDen) {
-                muldivRational(&durationNum, &durationDen, 1, 2); // Divide duration by 2
-                vsapi->mapSetInt(dst_props, "_DurationNum", durationNum, maReplace);
-                vsapi->mapSetInt(dst_props, "_DurationDen", durationDen, maReplace);
-            }
-        }
-
-        return dst;
+/* Which field frame n is, the one _Field names: the field order comes from the input frame's
+   _FieldBased or else tff, and the first of the two fields is the top one exactly when the top
+   field comes first. Left in frameState for separateFieldsProcess. */
+static int VS_CC separateFieldsBeginFrame(int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+    const SeparateFieldsData *d = static_cast<const SeparateFieldsData *>(instanceData);
+    int err = 0;
+    const int fieldBased = vsapi->mapGetIntSaturated(inputProps[0], "_FieldBased", 0, &err);
+    int effectiveTFF = d->tff;
+    if (fieldBased == VSC_FIELD_BOTTOM)
+        effectiveTFF = 0;
+    else if (fieldBased == VSC_FIELD_TOP)
+        effectiveTFF = 1;
+    if (effectiveTFF == -1) {
+        snprintf(errorMessage, errorMessageSize, "no field order provided");
+        return 0;
     }
+    const int field = (n & 1) ^ effectiveTFF;
+    *frameState = reinterpret_cast<void *>(static_cast<uintptr_t>(field));
+    vsapi->mapSetInt(outputProps, "_Field", field, maReplace);
+    vsapi->mapDeleteKey(outputProps, "_FieldBased");
+    if (d->modifyDuration) {
+        int errNum, errDen;
+        int64_t durationNum = vsapi->mapGetInt(outputProps, "_DurationNum", 0, &errNum);
+        int64_t durationDen = vsapi->mapGetInt(outputProps, "_DurationDen", 0, &errDen);
+        if (!errNum && !errDen) {
+            muldivRational(&durationNum, &durationDen, 1, 2); // Divide duration by 2
+            vsapi->mapSetInt(outputProps, "_DurationNum", durationNum, maReplace);
+            vsapi->mapSetInt(outputProps, "_DurationDen", durationDen, maReplace);
+        }
+    }
+    return 1;
+}
 
-    return nullptr;
+/* Row y of the top field is row 2 * y of the frame, of the bottom field row 2 * y + 1. */
+static void VS_CC separateFieldsProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, void *frameState, void *instanceData) {
+    const SeparateFieldsData *d = static_cast<const SeparateFieldsData *>(instanceData);
+    const int offset = reinterpret_cast<uintptr_t>(frameState) ? 0 : 1;
+    const size_t rowSize = static_cast<size_t>(region->width) * d->vi.format.bytesPerSample;
+    for (int y = region->rowStart; y < region->rowEnd; y++)
+        memcpy(tileRow(dst, y), tileRow(src, 2 * y + offset), rowSize);
 }
 
 static void VS_CC separateFieldsCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
@@ -918,99 +864,97 @@ static void VS_CC separateFieldsCreate(const VSMap *in, VSMap *out, void *userDa
         return;
     }
 
+    /* The frame map shows each input frame twice, as frames n and n + 1 of its own; the tiled
+       filter reads two of its rows for every one it writes, either parity's. */
+    VSVideoInfo framesVi = *vsapi->getVideoInfo(d->node);
+    framesVi.numFrames = d->vi.numFrames;
+    framesVi.fpsNum = d->vi.fpsNum;
+    framesVi.fpsDen = d->vi.fpsDen;
     VSFilterDependency deps[] = {{d->node, rpGeneral}};
-    vsapi->createVideoFilter(out, "SeparateFields", &d->vi, separateFieldsGetframe, filterFree<SeparateFieldsData>, fmParallel, deps, 1, d.get(), core);
+    VSMap *frames = vsapi->createMap();
+    createFrameMap(frames, "SeparateFields", &framesVi, deps, 1, separateFieldsMapFrame, nullptr, nullptr, nullptr, core, vsapi);
+    if (vsapi->mapGetError(frames)) {
+        vsapi->mapSetError(out, vsapi->mapGetError(frames));
+        vsapi->freeMap(frames);
+        return;
+    }
+    VSTileInput input = { vsapi->mapGetNode(frames, "clip", 0, nullptr) };
+    vsapi->freeMap(frames);
+    for (VSTileWindow &window : input.windows) {
+        window.rateNum = 2;
+        window.rateDen = 1;
+        window.haloBottom = 1;
+    }
+    vsapi->freeNode(d->node);
+    d->node = input.node;
+    createTiledFilter(out, "SeparateFields", &d->vi, &input, 1, 0, separateFieldsProcess, separateFieldsBeginFrame, filterFree<SeparateFieldsData>, d.get(), core, vsapi,
+        nullptr, nullptr, internalCheapRows);
     d.release();
 }
 
 //////////////////////////////////////////
 // DoubleWeave
 
-typedef struct {
+struct DoubleWeaveDataExtra {
     VSVideoInfo vi;
     int tff;
-} DoubleWeaveDataExtra;
+    VSNode *next = nullptr; /* the frame map showing frame n + 1 as n */
+    const VSAPI *api = nullptr;
+
+    ~DoubleWeaveDataExtra() {
+        if (next)
+            api->freeNode(next);
+    }
+};
 
 typedef SingleNodeData<DoubleWeaveDataExtra> DoubleWeaveData;
 
-static const VSFrame *VS_CC doubleWeaveGetframe(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
-    DoubleWeaveData *d = reinterpret_cast<DoubleWeaveData *>(instanceData);
+/* Output frame n of DoubleWeave weaves fields n and n + 1 of its input: the tiled filter reads
+   the clip and a frame map showing frame n + 1 as n, each at half a row for every row it writes. */
+static int VS_CC doubleWeaveMapFrame(int n, [[maybe_unused]] int *input, [[maybe_unused]] void *instanceData) {
+    return n + 1;
+}
 
-    if (activationReason == arInitial) {
-        vsapi->requestFrameFilter(n, d->node, frameCtx);
-        vsapi->requestFrameFilter(n + 1, d->node, frameCtx);
-    } else if (activationReason == arAllFramesReady) {
-        const VSFrame *src1 = vsapi->getFrameFilter(n, d->node, frameCtx);
-        const VSFrame *src2 = vsapi->getFrameFilter(n + 1, d->node, frameCtx);
-
-        int err;
-        int64_t src1_field = vsapi->mapGetInt(vsapi->getFramePropertiesRO(src1), "_Field", 0, &err);
-        if (err)
-            src1_field = -1;
-        int64_t src2_field = vsapi->mapGetInt(vsapi->getFramePropertiesRO(src2), "_Field", 0, &err);
-        if (err)
-            src2_field = -1;
-
-        const VSFrame *srctop = nullptr;
-        const VSFrame *srcbtn = nullptr;
-
-        if (src1_field == 0 && src2_field == 1) {
-            srcbtn = src1;
-            srctop = src2;
-        } else if (src1_field == 1 && src2_field == 0) {
-            srctop = src1;
-            srcbtn = src2;
-        } else if (d->tff != -1) {
-            int par = (n & 1) ^ d->tff;
-            if (par) {
-                srctop = src1;
-                srcbtn = src2;
-            } else {
-                srctop = src2;
-                srcbtn = src1;
-            }
-        } else {
-            vsapi->setFilterError("DoubleWeave: field order could not be determined from frame properties", frameCtx);
-            vsapi->freeFrame(src1);
-            vsapi->freeFrame(src2);
-            return nullptr;
-        }
-
-        VSFrame *dst = vsapi->newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src1, core);
-        const VSVideoFormat *fi = vsapi->getVideoFrameFormat(dst);
-        VSMap *dstprops = vsapi->getFramePropertiesRW(dst);
-        vsapi->mapDeleteKey(dstprops, "_Field");
-        vsapi->mapSetInt(dstprops, "_FieldBased", 1 + (srctop == src1), maReplace);
-
-        for (int plane = 0; plane < fi->numPlanes; plane++) {
-            const uint8_t *srcptop = vsapi->getReadPtr(srctop, plane);
-            const uint8_t *srcpbtn = vsapi->getReadPtr(srcbtn, plane);
-            ptrdiff_t src_stride = vsapi->getStride(srcbtn, plane);
-            uint8_t *dstp = vsapi->getWritePtr(dst, plane);
-            ptrdiff_t dst_stride = vsapi->getStride(dst, plane);
-            int h = vsapi->getFrameHeight(srctop, plane);
-            size_t row_size = vsapi->getFrameWidth(dst, plane) * fi->bytesPerSample;
-
-            for (int hl = 0; hl < h; hl++) {
-                memcpy(dstp, srcptop, row_size);
-                dstp += dst_stride;
-                memcpy(dstp, srcpbtn, row_size);
-                srcpbtn += src_stride;
-                srcptop += src_stride;
-                dstp += dst_stride;
-            }
-        }
-
-        vsapi->freeFrame(src1);
-        vsapi->freeFrame(src2);
-        return dst;
+/* Which of the two fields is the top one: the one _Field says, or by the frame's parity and tff,
+   left in frameState for doubleWeaveProcess as the input it comes from. */
+static int VS_CC doubleWeaveBeginFrame(int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+    const DoubleWeaveData *d = static_cast<const DoubleWeaveData *>(instanceData);
+    int err;
+    int64_t field1 = vsapi->mapGetInt(inputProps[0], "_Field", 0, &err);
+    if (err)
+        field1 = -1;
+    int64_t field2 = vsapi->mapGetInt(inputProps[1], "_Field", 0, &err);
+    if (err)
+        field2 = -1;
+    int top;
+    if (field1 == 0 && field2 == 1)
+        top = 1;
+    else if (field1 == 1 && field2 == 0)
+        top = 0;
+    else if (d->tff != -1)
+        top = ((n & 1) ^ d->tff) ? 0 : 1;
+    else {
+        snprintf(errorMessage, errorMessageSize, "field order could not be determined from frame properties");
+        return 0;
     }
+    *frameState = reinterpret_cast<void *>(static_cast<uintptr_t>(top));
+    vsapi->mapDeleteKey(outputProps, "_Field");
+    vsapi->mapSetInt(outputProps, "_FieldBased", 1 + (top == 0), maReplace);
+    return 1;
+}
 
-    return nullptr;
+/* Even rows come from the top field, odd ones from the bottom field, row y / 2 of each. */
+static void VS_CC doubleWeaveProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, void *frameState, void *instanceData) {
+    const DoubleWeaveData *d = static_cast<const DoubleWeaveData *>(instanceData);
+    const int top = static_cast<int>(reinterpret_cast<uintptr_t>(frameState));
+    const size_t rowSize = static_cast<size_t>(region->width) * d->vi.format.bytesPerSample;
+    for (int y = region->rowStart; y < region->rowEnd; y++)
+        memcpy(tileRow(dst, y), tileRow(&src[(y & 1) ? 1 - top : top], y / 2), rowSize);
 }
 
 static void VS_CC doubleWeaveCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
     std::unique_ptr<DoubleWeaveData> d(new DoubleWeaveData(vsapi));
+    d->api = vsapi;
 
     int err;
     d->tff = !!vsapi->mapGetInt(in, "tff", 0, &err);
@@ -1078,137 +1022,26 @@ static void VS_CC doubleWeaveCreate(const VSMap *in, VSMap *out, void *userData,
         return;
     }
 
-    VSFilterDependency deps[] = {{d->node, rpGeneral}};
-    vsapi->createVideoFilter(out, "DoubleWeave", &d->vi, doubleWeaveGetframe, filterFree<DoubleWeaveData>, fmParallel, deps, 1, d.get(), core);
-    d.release();
-}
-
-//////////////////////////////////////////
-// Reweave
-
-typedef struct {
-    VSVideoInfo vi;
-    int tff; /* -1 when not given: then each frame's order comes from clipa's _FieldBased */
-} ReweaveDataExtra;
-
-typedef DualNodeData<ReweaveDataExtra> ReweaveData;
-
-/* Without the "Reweave: " the core puts in front of a beginFrame error; the GPU path adds it. */
-static const char reweaveNoFieldOrder[] = "no field order, pass tff or set _FieldBased on the frames of clipa";
-
-static int reweaveFieldOrder(int tff, const VSMap *firstProps, const VSAPI *vsapi) {
-    if (tff != -1)
-        return tff;
-    int err = 0;
-    const int fieldBased = vsapi->mapGetIntSaturated(firstProps, "_FieldBased", 0, &err);
-    if (fieldBased == VSC_FIELD_TOP)
-        return 1;
-    if (fieldBased == VSC_FIELD_BOTTOM)
-        return 0;
-    return -1;
-}
-
-static void reweaveSetFieldProps(VSMap *props, int tff, const VSAPI *vsapi) {
-    vsapi->mapDeleteKey(props, "_Field");
-    vsapi->mapSetInt(props, "_FieldBased", tff ? VSC_FIELD_TOP : VSC_FIELD_BOTTOM, maReplace);
-}
-
-/* Leaves the frame's field order in *frameState for reweaveProcess. The frame map that Reweave of a
-   clip with itself becomes has no frameState. */
-static int VS_CC reweaveBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
-    const ReweaveData *d = static_cast<const ReweaveData *>(instanceData);
-    const int tff = reweaveFieldOrder(d->tff, inputProps[0], vsapi);
-    if (tff == -1) {
-        snprintf(errorMessage, errorMessageSize, "%s", reweaveNoFieldOrder);
-        return 0;
-    }
-    reweaveSetFieldProps(outputProps, tff, vsapi);
-    if (frameState)
-        *frameState = reinterpret_cast<void *>(static_cast<uintptr_t>(tff));
-    return 1;
-}
-
-/* Copies each row from the clip whose field it belongs to: clipb's, the second field, has the odd
-   rows when the first field is the top one. */
-static void VS_CC reweaveProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, void *frameState, void *instanceData) {
-    const ReweaveData *d = static_cast<const ReweaveData *>(instanceData);
-    const unsigned secondParity = static_cast<unsigned>(reinterpret_cast<uintptr_t>(frameState));
-    const size_t rowSize = static_cast<size_t>(region->width) * d->vi.format.bytesPerSample;
-    for (int y = region->rowStart; y < region->rowEnd; y++)
-        memcpy(tileRow(dst, y), tileRow(&src[(static_cast<unsigned>(y) & 1u) == secondParity ? 1 : 0], y), rowSize);
-}
-
-static void VS_CC reweaveCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
-    std::unique_ptr<ReweaveData> d(new ReweaveData(vsapi));
-
-    int err;
-    d->tff = !!vsapi->mapGetInt(in, "tff", 0, &err);
-    if (err)
-        d->tff = -1;
-    d->node1 = vsapi->mapGetNode(in, "clipa", 0, nullptr);
-    d->node2 = vsapi->mapGetNode(in, "clipb", 0, nullptr);
-    d->vi = *vsapi->getVideoInfo(d->node1);
-    const VSVideoInfo *vi2 = vsapi->getVideoInfo(d->node2);
-
-    if (!isConstantVideoFormat(&d->vi) || !isSameVideoInfo(&d->vi, vi2))
-        RETERROR(("Reweave: both clips must have the same constant format and dimensions, passed " + videoInfoToString(&d->vi, vsapi) + " and " + videoInfoToString(vi2, vsapi)).c_str());
-
-    if (d->vi.height % (1 << (d->vi.format.subSamplingH + 1)))
-        RETERROR("Reweave: clip height must be mod 2 in the smallest subsampled plane");
-
-    /* Both fields of a frame weave into that frame, so a clip woven with itself is its own frames
-       with the field properties set: a frame map, which copies nothing, on either residency. */
-    if (d->node1 == d->node2) {
-        VSFilterDependency deps[] = {{d->node1, rpStrictSpatial}};
-        createFrameMap(out, "Reweave", &d->vi, deps, 1, nullptr, reweaveBeginFrame, filterFree<ReweaveData>, d.get(), core, vsapi);
-        d.release();
+    /* Frame n + 1 as frame n, the last frame being shown twice at the end. */
+    VSFilterDependency deps[] = {{d->node, rpFrameReuseLastOnly}};
+    VSMap *next = vsapi->createMap();
+    createFrameMap(next, "DoubleWeave", vsapi->getVideoInfo(d->node), deps, 1, doubleWeaveMapFrame, nullptr, nullptr, nullptr, core, vsapi);
+    if (vsapi->mapGetError(next)) {
+        vsapi->mapSetError(out, vsapi->mapGetError(next));
+        vsapi->freeMap(next);
         return;
     }
-
-    const ClipResidencyResult residency = residencyOfClips(d->node1, d->node2, vsapi);
-    if (residency.kind == ClipResidency::Mixed)
-        RETERROR(residencyMismatchError("Reweave", residency.mixedAt).c_str());
-
-    if (residency.kind == ClipResidency::AllGPU) {
-        vsgpu::SimpleFilter sf;
-        sf.name = "Reweave";
-        sf.numInputs = 2; /* the driver clamps clipb's requests and copies clipa's properties */
-        const int tffArg = d->tff;
-        sf.frameParamCount = 1;
-        sf.prepareFrame = [tffArg](int, const VSFrame *const *sources, int, const VSAPI *vsapi,
-                uint32_t *params, std::string &error) {
-            const int tff = reweaveFieldOrder(tffArg, vsapi->getFramePropertiesRO(sources[0]), vsapi);
-            if (tff == -1) {
-                error = std::string("Reweave: ") + reweaveNoFieldOrder;
-                return false;
-            }
-            params[0] = static_cast<uint32_t>(tff);
-            return true;
-        };
-        /* u[0] is the parity of the rows the second field fills: odd when the first is the top one. */
-        sf.bodyInt = "    STORE((uint(y) & 1u) == pc.u[0] ? uint(SRC1(x, y)) : uint(SRC0(x, y)));";
-        sf.bodyFloat = "    STORE((uint(y) & 1u) == pc.u[0] ? float(SRC1(x, y)) : float(SRC0(x, y)));";
-        sf.fillParams = [](int, const uint32_t *params, float *, uint32_t *u) { u[0] = params[0]; };
-        sf.finishFrame = [](int, VSFrame *dst, const VSFrame *const *, int, const uint32_t *params,
-                VSCore *, const VSAPI *vsapi) {
-            reweaveSetFieldProps(vsapi->getFramePropertiesRW(dst), static_cast<int>(params[0]), vsapi);
-        };
-        VSNode *nodes[2] = { d->node1, d->node2 };
-        d->node1 = nullptr; /* consumed on success and failure alike */
-        d->node2 = nullptr;
-        std::string error;
-        VSNode *result = vsgpu::createSimpleFilter(sf, nodes, 2, &d->vi, core, vsapi, error);
-        if (result)
-            vsapi->mapConsumeNode(out, "clip", result, maAppend);
-        else
-            vsapi->mapSetError(out, ("Reweave: " + error).c_str());
-        return;
+    d->next = vsapi->mapGetNode(next, "clip", 0, nullptr);
+    vsapi->freeMap(next);
+    VSTileInput inputs[2] = { { d->node }, { d->next } };
+    for (VSTileInput &input : inputs) {
+        for (VSTileWindow &window : input.windows) {
+            window.rateNum = 1;
+            window.rateDen = 2;
+        }
     }
-
-    /* No halo: every row comes from the same row of one clip. A shorter clipb repeats its last
-       frame, which the core handles for tiled filters. */
-    VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "Reweave", &d->vi, inputs, 2, 0, reweaveProcess, reweaveBeginFrame, filterFree<ReweaveData>, d.get(), core, vsapi);
+    createTiledFilter(out, "DoubleWeave", &d->vi, inputs, 2, 0, doubleWeaveProcess, doubleWeaveBeginFrame, filterFree<DoubleWeaveData>, d.get(), core, vsapi,
+        nullptr, nullptr, internalCheapRows);
     d.release();
 }
 
@@ -1307,7 +1140,7 @@ static void VS_CC flipCreate(const VSMap *in, VSMap *out, void *userData, VSCore
        band: the input then comes as a frame, and only the output runs together with what reads it.
        On a clip whose format or size varies the node makes whole frames anyway. */
     createTiledFilter(out, name, vi, &d->node, 1, 0, flipProcessFor(d->directions), nullptr, filterFree<FlipData>, d.get(), core, vsapi,
-        vertical ? vi->height : 0);
+        vertical ? vi->height : 0, nullptr, nullptr, 0, internalCheapRows);
     d.release();
 }
 
@@ -1317,6 +1150,9 @@ static void VS_CC flipCreate(const VSMap *in, VSMap *out, void *userData, VSCore
 typedef struct {
     VSVideoInfo vi;
     bool vertical;
+    /* Per input and plane, where it starts in the output: its first row when stacked vertically,
+       its first column when stacked horizontally. */
+    std::vector<std::array<int, 3>> starts;
 } StackDataExtra;
 
 typedef VariableNodeData<StackDataExtra> StackData;
@@ -1408,48 +1244,31 @@ static VSNode *createGPUStack(std::vector<VSNode *> &nodes, bool vertical, const
     return node;
 }
 
-static const VSFrame *VS_CC stackGetframe(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
-    StackData *d = reinterpret_cast<StackData *>(instanceData);
-
-    if (activationReason == arInitial) {
-        for (auto iter: d->nodes)
-            vsapi->requestFrameFilter(n, iter, frameCtx);
-    } else if (activationReason == arAllFramesReady) {
-        const VSFrame *src = vsapi->getFrameFilter(n, d->nodes[0], frameCtx);
-        VSFrame *dst = vsapi->newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
-        vsapi->freeFrame(src);
-
-        for (int plane = 0; plane < d->vi.format.numPlanes; plane++) {
-            uint8_t *dstp = vsapi->getWritePtr(dst, plane);
-            ptrdiff_t dst_stride = vsapi->getStride(dst, plane);
-
-            for (auto iter : d->nodes) {
-                src = vsapi->getFrameFilter(n, iter, frameCtx);
-
-                if (d->vertical) {
-                    const uint8_t *srcp = vsapi->getReadPtr(src, plane);
-                    size_t size = dst_stride * vsapi->getFrameHeight(src, plane);
-                    memcpy(dstp, srcp, size);
-                    dstp += size;
-                } else {
-                    const uint8_t *srcp = vsapi->getReadPtr(src, plane);
-                    ptrdiff_t src_stride = vsapi->getStride(src, plane);
-                    size_t rowsize = vsapi->getFrameWidth(src, plane) * d->vi.format.bytesPerSample;
-                    bitblt(dstp, dst_stride,
-                        srcp, src_stride,
-                        rowsize,
-                        vsapi->getFrameHeight(src, plane));
-                    dstp += rowsize;
-                }
-
-                vsapi->freeFrame(src);
+/* Each input's rows go to its own rows of the output, starting at starts, when stacked vertically,
+   and to its own columns of every row when stacked horizontally. */
+static void VS_CC stackProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, [[maybe_unused]] void *frameState, void *instanceData) {
+    const StackData *d = static_cast<const StackData *>(instanceData);
+    const int plane = region->plane;
+    const size_t bytesPerSample = d->vi.format.bytesPerSample;
+    const size_t numInputs = d->nodes.size();
+    if (d->vertical) {
+        const size_t rowSize = static_cast<size_t>(region->width) * bytesPerSample;
+        for (size_t i = 0; i < numInputs; i++) {
+            const int start = d->starts[i][plane];
+            const int end = i + 1 < numInputs ? d->starts[i + 1][plane] : region->height;
+            for (int y = std::max(region->rowStart, start); y < std::min(region->rowEnd, end); y++)
+                memcpy(tileRow(dst, y), tileRow(&src[i], y - start), rowSize);
+        }
+    } else {
+        for (int y = region->rowStart; y < region->rowEnd; y++) {
+            uint8_t *row = tileRow(dst, y);
+            for (size_t i = 0; i < numInputs; i++) {
+                const int start = d->starts[i][plane];
+                const int end = i + 1 < numInputs ? d->starts[i + 1][plane] : region->width;
+                memcpy(row + static_cast<size_t>(start) * bytesPerSample, tileRow(&src[i], y), static_cast<size_t>(end - start) * bytesPerSample);
             }
         }
-
-        return dst;
     }
-
-    return nullptr;
 }
 
 static void VS_CC stackCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
@@ -1512,7 +1331,22 @@ static void VS_CC stackCreate(const VSMap *in, VSMap *out, void *userData, VSCor
             return;
         }
 
-        vsapi->createVideoFilter(out, stackName, &d->vi, stackGetframe, filterFree<StackData>, fmParallel, deps.data(), numclips, d.get(), core);
+        /* Stacked vertically, input i reads its rows from where its own start in the output, each
+           plane's shifted by that plane's subsampling; horizontally, row for row. */
+        std::vector<VSTileInput> inputs(numclips);
+        d->starts.resize(numclips);
+        std::array<int, 3> running = {};
+        for (int i = 0; i < numclips; i++) {
+            const VSVideoInfo *vi = vsapi->getVideoInfo(d->nodes[i]);
+            inputs[i].node = d->nodes[i];
+            for (int p = 0; p < d->vi.format.numPlanes; p++) {
+                d->starts[i][p] = running[p];
+                running[p] += d->vertical ? (vi->height >> (p ? vi->format.subSamplingH : 0)) : (vi->width >> (p ? vi->format.subSamplingW : 0));
+                if (d->vertical)
+                    inputs[i].windows[p].offset = -d->starts[i][p];
+            }
+        }
+        createTiledFilter(out, stackName, &d->vi, inputs.data(), numclips, 0, stackProcess, nullptr, filterFree<StackData>, d.get(), core, vsapi, nullptr, nullptr, internalCheapRows);
         d.release();
     }
 }
@@ -3295,7 +3129,6 @@ void stdlibInitialize(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
     vspapi->registerFunction("SplitPlanes", "clip:vnode:all;", "clip:vnode[]:all;", splitPlanesCreate, 0, plugin);
     vspapi->registerFunction("SeparateFields", "clip:vnode:all;tff:int:opt;modify_duration:int:opt;", "clip:vnode:all;", separateFieldsCreate, 0, plugin);
     vspapi->registerFunction("DoubleWeave", "clip:vnode:all;tff:int:opt;", "clip:vnode:all;", doubleWeaveCreate, 0, plugin);
-    vspapi->registerFunction("Reweave", "clipa:vnode:all;clipb:vnode:all;tff:int:opt;", "clip:vnode:all;", reweaveCreate, 0, plugin);
     vspapi->registerFunction("FlipVertical", "clip:vnode:all;", "clip:vnode:all;", flipCreate, (void *)flipVertical, plugin);
     vspapi->registerFunction("FlipHorizontal", "clip:vnode:all;", "clip:vnode:all;", flipCreate, (void *)flipHorizontal, plugin);
     vspapi->registerFunction("Turn180", "clip:vnode:all;", "clip:vnode:all;", flipCreate, (void *)(flipHorizontal | flipVertical), plugin);

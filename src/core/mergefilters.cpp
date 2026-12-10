@@ -296,12 +296,12 @@ void fillMaskParams(int plane, int loc, const ChromaOrigins &origins, bool resam
 }
 
 /* The CPU's half of the same resample, for the tiled paths: a mask the size of the luma plane read
-   for a subsampled chroma plane from the mask's whole first plane, which the core hands to every
-   plane (VSTiledFilterDesc::firstPlaneInputs). Each axis is chromaAxisFilter's filter, the one the
-   compute path uses, whose coefficients are exact binary fractions over a power of two: integer
-   masks are summed exactly over both axes and rounded once, half up, which is what the compute
-   path does in float, and float masks are summed in float. Rows and columns past an edge mirror the
-   way zimg's compute_filter does. */
+   for a subsampled chroma plane from the mask's whole first plane, which every plane's window names
+   and the core hands over as a frame (createTiledFilter's firstPlaneInputs). Each axis is
+   chromaAxisFilter's filter, the one the compute path uses, whose coefficients are exact binary
+   fractions over a power of two: integer masks are summed exactly over both axes and rounded once,
+   half up, which is what the compute path does in float, and float masks are summed in float. Rows
+   and columns past an edge mirror the way zimg's compute_filter does. */
 struct MaskAxis {
     int factor = 1; /* mask samples per output sample */
     int origin = 0; /* the first tap, relative to factor times the output index */
@@ -1010,7 +1010,7 @@ static void VS_CC mergeCreate(const VSMap *in, VSMap *out, void *userData, VSCor
         }
     }
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "Merge", d->vi, inputs, 2, passthrough, mergeProcess, nullptr, filterFree<MergeData>, d.get(), core, vsapi, 0, passthroughInput);
+    createTiledFilter(out, "Merge", d->vi, inputs, 2, passthrough, mergeProcess, nullptr, filterFree<MergeData>, d.get(), core, vsapi, 0, passthroughInput, nullptr, 0, internalCheapRows);
     d.release();
 }
 
@@ -1343,7 +1343,7 @@ static void VS_CC makeDiffCreate(const VSMap *in, VSMap *out, void *userData, VS
     }
 
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "MakeDiff", d->vi, inputs, 2, unprocessedPlanes(d->process, d->vi->format.numPlanes), diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi);
+    createTiledFilter(out, "MakeDiff", d->vi, inputs, 2, unprocessedPlanes(d->process, d->vi->format.numPlanes), diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
     d.release();
 }
 
@@ -1410,7 +1410,7 @@ static void VS_CC makeFullDiffCreate(const VSMap *in, VSMap *out, void *userData
     /* The output is one bit wider than the clips, which a tiled filter may be: only the sizes of
        the planes have to match. */
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "MakeFullDiff", &outvi, inputs, 2, 0, diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi);
+    createTiledFilter(out, "MakeFullDiff", &outvi, inputs, 2, 0, diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
     d.release();
 }
 
@@ -1457,7 +1457,7 @@ static void VS_CC mergeDiffCreate(const VSMap *in, VSMap *out, void *userData, V
     }
 
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "MergeDiff", d->vi, inputs, 2, unprocessedPlanes(d->process, d->vi->format.numPlanes), diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi);
+    createTiledFilter(out, "MergeDiff", d->vi, inputs, 2, unprocessedPlanes(d->process, d->vi->format.numPlanes), diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
     d.release();
 }
 
@@ -1510,7 +1510,7 @@ static void VS_CC mergeFullDiffCreate(const VSMap *in, VSMap *out, void *userDat
     /* clipb is one bit wider than clipa and the output, which a tiled filter's inputs may be:
        only the sizes of the planes have to match. */
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "MergeFullDiff", d->vi, inputs, 2, 0, diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi);
+    createTiledFilter(out, "MergeFullDiff", d->vi, inputs, 2, 0, diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
     d.release();
 }
 
