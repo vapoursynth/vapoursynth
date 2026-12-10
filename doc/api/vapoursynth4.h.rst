@@ -64,6 +64,8 @@ Enums_
 
    VSCacheMode_
 
+   VSTiledFilterFlags_
+
 
 Structs_
    VSFrame_
@@ -387,6 +389,10 @@ Structs_
         * getNodeCreationPluginNS_
 
         * getNodeCreationFunctionArguments_
+
+        * getTiledPlan_
+
+        * getNodeUnitMembers_
 
       * Functions that measure the time spent in filters:
 
@@ -1264,6 +1270,13 @@ struct VSTileBuffer
    those rows may be touched. Within a row the padding up to *stride* may be
    read and written exactly as in a frame.
 
+   Every row is aligned like a frame's, to at least 32 bytes. A filter making
+   whole frames (see `Tiled filters`_) always gets a *mask* of all ones: its
+   buffers are planes laid out like a frame's, so kernels written for frames
+   can take *ptr* and *stride* as they are. That is the quickest way to port
+   such a filter; once its kernels find their rows with vsh::tileRow instead,
+   it can drop tfWholeFrames and run together with other filters.
+
    .. c:member:: uint8_t *ptr
 
    .. c:member:: ptrdiff_t stride
@@ -1296,6 +1309,28 @@ struct VSTileRegion
 
       One past the last row to write.
 
+   .. c:member:: const VSVideoFormat *format
+
+      The format of the frame being written. For a filter whose output format
+      varies it is the format of each frame, as VSFilterBeginFrame_ left it.
+
+
+.. _VSTiledFilterFlags:
+
+enum VSTiledFilterFlags
+-----------------------
+
+   Flags for VSTiledFilterDesc_. Added in API 4.4.
+
+   * tfWholeFrames
+
+      The filter makes every frame whole and never runs together with other
+      filters, which a filter whose output format or size varies always does:
+      its inputs come as frames of any format and size, and *process* is
+      called once per plane over the whole plane. For filters that can't work
+      on bands of rows, such as one whose kernels assume a whole plane, or
+      whose inputs differ in size from the output.
+
 
 .. _VSTiledFilterDesc:
 
@@ -1307,7 +1342,10 @@ struct VSTiledFilterDesc
 
    .. c:member:: const VSVideoInfo *vi
 
-      The output. Its format and size must be constant.
+      The output. A format or size that varies makes the filter make whole
+      frames, as with tfWholeFrames: each frame then has input 0's frame's
+      format and size where the output's vary, or what VSFilterBeginFrame_
+      chooses, and its planes are all three until a frame says otherwise.
 
    .. c:member:: VSNode *const *inputs
 
@@ -1319,6 +1357,11 @@ struct VSTiledFilterDesc
       frame *n* of each input; an input shorter than the output repeats its
       last frame. The core takes its own references, as with the dependencies
       of createVideoFilter_.
+
+      A filter making whole frames (see VSTiledFilterFlags_) takes inputs of
+      any format and size. Only a plane passed through must have the output
+      plane's size and storage, which is checked for every frame where a clip
+      varies, failing the frame when it doesn't.
 
    .. c:member:: int numInputs
 
@@ -1356,6 +1399,10 @@ struct VSTiledFilterDesc
       through planes. Whenever a plane is processed it is requested as a whole
       frame, so its halos don't apply and it doesn't run together with the
       filter.
+
+   .. c:member:: int flags
+
+      VSTiledFilterFlags_; other bits fail creation.
 
    .. c:member:: VSFilterBeginFrame beginFrame
 
@@ -1436,7 +1483,9 @@ struct VSPlaneMapFilterDesc
 
    .. c:member:: const VSVideoInfo *vi
 
-      The output. Its format and size must be constant.
+      The output. Its format and size may only vary when every output plane is
+      that same plane of one input, which then gives each frame its format and
+      size, and must agree with the output where the output doesn't vary.
 
    .. c:member:: VSNode *const *inputs
 
@@ -1453,9 +1502,9 @@ struct VSPlaneMapFilterDesc
    .. c:member:: int planeInput[3]
 
       Per output plane, the input it comes from. Inputs giving planes must have
-      a constant format and size and be all CPU resident or all GPU resident,
-      and the node is resident where they are. An input giving no plane only
-      gives properties and can be anything.
+      a constant format and size, unless the output varies, and be all CPU
+      resident or all GPU resident, and the node is resident where they are. An
+      input giving no plane only gives properties and can be anything.
 
    .. c:member:: int planeSource[3]
 
@@ -3640,6 +3689,108 @@ struct VSAPI
 
 ----------
 
+   .. _getTiledPlan:
+
+   VSMap_ \*getTiledPlan(VSNode_ \*node, int n)
+
+      Plans frame *n* of *node*, a tiled filter, the way requesting it would,
+      without requesting or computing anything, and returns which filters the
+      frame runs together with (see `Tiled filters`_) and why the frames of
+      the others are requested instead. Returns NULL when *node* is no tiled
+      filter. The map is the caller's to free with freeMap_. Every key holds a
+      list, also when it is empty:
+
+      * "nodes", "frames" and "props_only"
+
+         The filters running together, in the order they are begun, *node*
+         last; the frame each makes, which a frame map before it can make
+         another than *n*; and 1 for a filter only frame properties are taken
+         from, which is begun but never computed.
+
+      * "externals", "external_frames" and "reasons"
+
+         The frames requested instead, and why each is, as one of the names
+         below. A frame kept out for several reasons gets the first one found,
+         and the names may change along with the planner.
+
+         * not_tiled: it is no tiled filter, frame map or plane map.
+
+         * whole_frames: it, or the filter reading it, makes whole frames
+           (tfWholeFrames, or an output whose format or size varies).
+
+         * fusion_disabled: ``VS_TILED_FUSION`` is ``0``.
+
+         * other_readers: something outside the filters running together reads
+           it as well, or they read it at another frame too, so its cache
+           computes it once for all of them.
+
+         * request_pattern: a consumer requests it in another pattern than
+           rpStrictSpatial or rpNoFrameReuse (see VSRequestPattern_), as for an
+           input shorter than the output, which repeats its last frame.
+
+         * cache_override: SetVideoCache keeps its cache.
+
+         * linear: it was made linear with setLinearFilter_.
+
+         * whole_plane: a filter reading it, such as FlipVertical, reads a halo
+           so large that a band would be the whole plane.
+
+         * first_plane: a filter reads it through its first plane only
+           (*firstPlaneInputs*).
+
+         * repeated_plane: plane maps make several planes of *node* from one
+           plane of it, which would otherwise be computed once for each.
+
+         * node_limit: the filters running together are as many as one
+           request may have.
+
+         * ring_limit: the rows kept around for the halos of the filters
+           running together would take more than 5 MiB (or what
+           ``VS_TILED_RING_MEMORY`` sets, see `Tiled filters`_), and its took
+           the most.
+
+         * bad_map: a frame map names an input that doesn't exist for the
+           frame, which fails its request.
+
+      * "bands" and "ring_bytes"
+
+         Per plane of *node*: how many rows the filters running together work
+         on at a time, the plane's height when *node* runs alone and 0 for a
+         plane shared with a requested frame; and the bytes of the rows kept
+         between them.
+
+      Like the other functions declared with VS_GRAPH_API it requires the API
+      version to match the header's exactly (see
+      getNodeCreationFunctionName_), but it works on any core, created with
+      ccfEnableGraphInspection or not. Added in API 4.4.
+
+----------
+
+   .. _getNodeUnitMembers:
+
+   VSMap_ \*getNodeUnitMembers(VSNode_ \*node)
+
+      Returns the filters that computed rows together with *node*, a tiled
+      filter, in its frames while filter timing was enabled. Filters running
+      together share bands, buffers and caches, so no part of their time is
+      any one's: it all counts as *node*'s (getNodeProcessingTime_), and the
+      others only count the frames requested from them. Frame and plane maps,
+      and filters only frame properties are taken from, compute no rows and
+      are not listed.
+
+      The map is the caller's to free with freeMap_. "nodes" lists the
+      filters, in the order they first computed rows together with *node*, and
+      "frames" in how many of its frames each did, which can be fewer than all
+      of them when frames are planned differently, for example where a frame map
+      takes them from another clip (see getTiledPlan_). Both lists are empty for
+      a node no other filter computed rows together with, and are reset along
+      with the node's processing time.
+
+      Like getTiledPlan_ it requires the API version to match the header's
+      exactly and works on any core. Added in API 4.4.
+
+----------
+
    .. _getCoreNodeTiming:
 
    int getCoreNodeTiming(VSCore_ \*core)
@@ -3667,7 +3818,9 @@ struct VSAPI
 
       Returns the time, in nanoseconds, spent in the node's "getframe" function
       while filter timing was enabled, summed over all threads. A non-zero
-      *reset* sets the counter back to 0 after reading it. Added in API 4.1.
+      *reset* sets the counter back to 0 after reading it. For a tiled filter
+      that includes the filters computing rows together with it, see
+      getNodeUnitMembers_. Added in API 4.1.
 
 ----------
 
@@ -3828,14 +3981,14 @@ Everywhere else, for example when its output is cached or consumed by a
 non-tiled filter, it produces whole frames, calling *process* once per plane
 over the whole plane, the same work a non-tiled filter would do.
 
-Filters running together are computed on the one thread producing the last
-filter's frame, which is what keeps their rows in that core's cache. For a
-filter with several inputs it also means those inputs are computed one after
-the other, so when the thread pool has threads with nothing to do, such inputs
-are requested as frames instead and computed at the same time. An input read
-with a halo so large that a band would be the whole plane is always requested as
-a frame, and so are inputs past what the rows kept around for the halos may take
-in memory.
+Filters running together are computed one after the other on the one thread
+producing the last filter's frame, which is what keeps their rows in that core's
+cache; the other threads compute other frames. An input read with a halo so
+large that a band would be the whole plane is always requested as a frame. The
+rows kept around for the halos of the filters running together may take 5 MiB
+for every frame being made, as those of all threads share the CPU's L3 cache:
+beyond that, the filter whose rows take the most is computed as a frame of its
+own, until the rest fits.
 
 The restrictions are what make all of this possible: constant formats and sizes,
 planes of the same size in the inputs and the output, output frame *n* from
@@ -3845,30 +3998,66 @@ frame properties) and an infallible part (*process*, which only sees rows).
 The one exception to the planes is an input read only through its first plane
 (*firstPlaneInputs*), such as a mask standing in for every plane of a clip with
 subsampled chroma: every plane gets that input's first plane whole, and the
-input is requested as a frame whenever a plane is processed. Filters that need
-anything else use createVideoFilter_.
+input is requested as a frame whenever a plane is processed.
 
-With filter timing enabled, the time spent in a filter's functions is counted
-for that filter also when it runs as part of another filter's frame request.
+A filter whose output format or size varies, or that asks for it with
+tfWholeFrames (see VSTiledFilterFlags_), makes every frame whole instead, the
+way a filter made with createVideoFilter_ does, and never runs together with
+other filters. Its inputs come as frames of any format and size, *process* is
+called once per plane over the whole plane, and VSFilterBeginFrame_ learns each
+frame's format and size, choosing the output's where they vary. So one
+implementation serves every clip: the std filters that are tiled filters keep
+no second path for variable clips. It is also the quickest way to port a filter
+whose kernels expect whole planes (see VSTileBuffer_). Filters that need other
+frames or other planes use createVideoFilter_.
+
+With filter timing enabled, the filters running together are timed as one: they
+share bands, buffers and caches, so no part of the time is any one's. It counts
+as the time of the filter whose frame was requested, and getNodeUnitMembers_
+tells which filters computed rows together with it.
 
 Setting the environment variable ``VS_TILED_FUSION`` to ``0`` makes every tiled
-filter produce whole frames, for comparing the two.
+filter produce whole frames, for comparing the two. getTiledPlan_ (in Python
+``VideoNode.tiled_plan``) tells which filters a frame runs together with, and
+why the frames of the others are requested instead.
+
+Two more environment variables replace the cache budgets the core plans with,
+for measuring them on other CPUs, as a number of bytes:
+``VS_TILED_BAND_BUDGET`` is what one band of rows of all the buffers of a plane
+may take together, which sets how many rows a band has (131072 unless set),
+and ``VS_TILED_RING_MEMORY`` what the rows kept around for the halos of the
+filters running together may take (5242880 unless set). A value that isn't
+only digits is ignored. Like ``VS_TILED_FUSION``, they are read once, the first
+time the core needs them.
 
 ----------
 
 .. _VSFilterBeginFrame:
 
-typedef int (VS_CC \*VSFilterBeginFrame)(int n, const VSMap_ \*const \*inputProps, VSMap_ \*outputProps, void \**frameState, void \*instanceData, char \*errorMessage, int errorMessageSize, VSCore_ \*core, const VSAPI_ \*vsapi)
+typedef int (VS_CC \*VSFilterBeginFrame)(int n, const VSVideoInfo_ \*const \*inputInfo, VSVideoInfo_ \*outputInfo, const VSMap_ \*const \*inputProps, VSMap_ \*outputProps, void \**frameState, void \*instanceData, char \*errorMessage, int errorMessageSize, VSCore_ \*core, const VSAPI_ \*vsapi)
 
    Sets the properties of an output frame before any of its pixels exist.
-   Tiled filters and frame maps share it. Filters that run together are begun
-   inputs first, so their output properties are final by the time a consumer
-   sees them.
+   Tiled filters, frame maps and plane maps share it. Filters that run
+   together are begun inputs first, so their output properties are final by
+   the time a consumer sees them.
 
    *n*
       The number of the frame being made, always the filter's own. When filters
       run together through a frame map, each gets the number of its own frame
       that the requested frame comes from, which need not be the requested one.
+
+   *inputInfo*
+      The video infos of the frames the output frame is made from, in the same
+      order as *inputProps*: each input's, with the format and size of its
+      frame, which vary from frame to frame where the input's do.
+
+   *outputInfo*
+      The output's video info with the format and size of the frame being made.
+      Where the output's vary they start as those of the first input's frame
+      (for a plane map, of the input giving the planes), and a tiled filter
+      may change them to choose its frame's, which is then checked like a
+      clip of that format and size at creation. Nothing else of it may change,
+      or the frame fails.
 
    *inputProps*
       The properties of the frames the output frame is made from: for a tiled
@@ -3891,9 +4080,10 @@ typedef int (VS_CC \*VSFilterBeginFrame)(int n, const VSMap_ \*const \*inputProp
 
    Return non-zero on success. On failure the frame fails with the message.
 
-   The result must only depend on *n*, *inputProps* and the instance data.
-   When filters run together it is called inside another filter's frame
-   request, once for every request of a frame that nothing caches.
+   The result must only depend on *n*, *inputInfo*, *inputProps* and the
+   instance data. When filters run together it is called inside another
+   filter's frame request, once for every request of a frame that nothing
+   caches.
 
 ----------
 
@@ -3914,14 +4104,20 @@ typedef void (VS_CC \*VSTiledFilterProcess)(const VSTileRegion_ \*region, const 
    gives rows of a different part of the plane once filters run together.
    The buffer of an input in *firstPlaneInputs* is the exception: it is that
    input's first plane, whole, for every plane being written, and any of its
-   rows may be read. Inputs must never be written.
+   rows may be read. A filter making whole frames gets each plane in one call,
+   may read any row of its inputs' planes, which can differ in size from the
+   output's, and gets a buffer with a NULL *ptr* for a plane an input doesn't
+   have. Inputs must never be written.
 
    The calls for a frame may come in any order and in bands of any height, and
-   never write a row twice. When the core runs filters together it skips the
-   planes of a filter that nothing reads, so a filter cannot count on every row
-   of every plane being written. This function must not fail and must not call
-   the API, since it runs inside other filters' frame requests when the core
-   runs filters together.
+   never write a row twice. They are made one at a time, so they may write to
+   *frameState*, for example to use scratch memory VSFilterBeginFrame_
+   allocated. When the core runs filters together it skips the planes of a
+   filter that nothing reads, so a filter cannot count on every row of every
+   plane being written. This function must not fail and must not call the API,
+   since it runs inside other filters' frame requests when the core runs
+   filters together. What can fail, such as allocating scratch memory, belongs
+   in VSFilterBeginFrame_, which knows each frame's format and size.
 
 ----------
 
@@ -4000,4 +4196,6 @@ when a tiled filter makes it, that filter's *beginFrame* runs and its pixels are
 never computed.
 
 Plane maps take CPU and GPU resident clips. Inputs giving planes must have a
-constant format and size; an input only giving properties can be any clip.
+constant format and size, unless one input gives every plane as itself, which
+then gives each frame its format and size, as CopyFrameProps does for a clip of
+any format; an input only giving properties can be any clip.

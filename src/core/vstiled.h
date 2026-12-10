@@ -51,4 +51,9 @@ VSNode *createFusableFilterNode(const char *name, const VSTiledFilterDesc *desc,
 VSNode *createFusableFilterNode(const char *name, const VSFrameMapFilterDesc *desc, VSCore *core, std::string &errorMessage);
 VSNode *createFusableFilterNode(const char *name, const VSPlaneMapFilterDesc *desc, VSCore *core, std::string &errorMessage);
 
+/* getTiledPlan: how frame n of node would be made, planned the way tiledGetFrame plans it but
+   without requesting or computing anything. A new map the caller frees, see the documentation for
+   its keys, or null when node is not a tiled filter's. */
+VSMap *explainTiledPlan(VSNode *node, int n);
+
 #endif // VSTILED_H

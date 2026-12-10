@@ -13,7 +13,8 @@
 
 static const char *const lockNames[vsLockCount] = {
     "vulkanDeviceLock", "execPoolsMutex", "claimMutex", "queueLock",
-    "flushMutex", "allocatorMutex", "cacheLock", "cacheMutex", "logMutex", "handOffMutex"
+    "flushMutex", "allocatorMutex", "cacheLock", "cacheMutex", "logMutex", "handOffMutex",
+    "unitMutex"
 };
 
 const char *vsLockName(int id) {

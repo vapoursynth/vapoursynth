@@ -92,6 +92,79 @@ static int getMaxLevel(VSNode *node, const VSAPI *vsapi) {
     return 0;
 }
 
+/* Every node node reads from, node included, each once, in the order the printers walk them. */
+static std::vector<VSNode *> listNodes(VSNode *node, const VSAPI *vsapi) {
+    std::vector<VSNode *> result;
+    std::set<VSNode *> visited;
+    std::vector<VSNode *> stack = { node };
+    while (!stack.empty()) {
+        VSNode *n = stack.back();
+        stack.pop_back();
+        if (!visited.insert(n).second)
+            continue;
+        result.push_back(n);
+        int numDeps = vsapi->getNumNodeDependencies(n);
+        for (int i = 0; i < numDeps; i++)
+            stack.push_back(vsapi->getNodeDependency(n, i)->source);
+    }
+    return result;
+}
+
+/* Per tiled filter among nodes that other filters computed rows together with, those filters,
+   whose time is counted as its own, and in how many of its frames each did (getNodeUnitMembers).
+   That is a graph function, which needs the core to have exactly the API vspipe was built for:
+   with another there are none. The members live as long as the graph, so no references are
+   kept. */
+typedef std::map<VSNode *, std::vector<std::pair<VSNode *, int64_t>>> Units;
+
+static Units findUnits(const std::vector<VSNode *> &nodes, const VSAPI *vsapi) {
+    Units units;
+    if (vsapi->getAPIVersion() != VAPOURSYNTH_API_VERSION)
+        return units;
+    for (VSNode *n : nodes) {
+        VSMap *map = vsapi->getNodeUnitMembers(n);
+        int numMembers = vsapi->mapNumElements(map, "nodes");
+        for (int i = 0; i < numMembers; i++) {
+            VSNode *member = vsapi->mapGetNode(map, "nodes", i, nullptr);
+            units[n].emplace_back(member, vsapi->mapGetInt(map, "frames", i, nullptr));
+            vsapi->freeNode(member);
+        }
+        vsapi->freeMap(map);
+    }
+    return units;
+}
+
+/* A filter's name, and for one others computed rows together with how many, as in
+   MaskedMerge+11. */
+static std::string unitName(VSNode *node, const Units &units, const VSAPI *vsapi) {
+    auto unit = units.find(node);
+    std::string name = vsapi->getNodeName(node);
+    return unit == units.end() ? name : name + "+" + std::to_string(unit->second.size());
+}
+
+/* The filters that computed rows together with one, counted by name, the most first, and after
+   four names only how many more there were. */
+static std::string unitSummary(const std::vector<std::pair<VSNode *, int64_t>> &members, const VSAPI *vsapi) {
+    std::map<std::string, int> counts;
+    for (const auto &member : members)
+        counts[vsapi->getNodeName(member.first)]++;
+    std::vector<std::pair<int, std::string>> byCount;
+    for (const auto &count : counts)
+        byCount.emplace_back(-count.second, count.first);
+    std::sort(byCount.begin(), byCount.end());
+    std::string s;
+    int more = 0;
+    for (size_t i = 0; i < byCount.size(); i++) {
+        if (i < 4)
+            s += (i ? ", " : "") + byCount[i].second + " " + std::to_string(-byCount[i].first);
+        else
+            more -= byCount[i].first;
+    }
+    if (more)
+        s += ", " + std::to_string(more) + " more";
+    return s;
+}
+
 static std::string printVSMap(const VSMap *args, int maxPrintLength, const VSAPI *vsapi) {
     int numKeys = vsapi->mapNumKeys(args);
     std::string setArgsStr;
@@ -153,7 +226,39 @@ static std::string printVSMap(const VSMap *args, int maxPrintLength, const VSAPI
     return setArgsStr;
 }
 
-static void printNodeGraphHelper(NodePrintMode mode, std::set<std::string> &lines, std::map<std::string, std::set<std::string>> &nodes, std::set<VSNode *> &visited, double processingTime, VSNode *node, const VSAPI *vsapi) {
+/* How a filter is drawn with times: one others computed rows together with under its unit name,
+   and in the colour of its unit with a thicker outline, those others in that colour too. One that
+   computed rows together with several gets the colour of the one it did so with in the most
+   frames. */
+struct NodeStyle {
+    std::string name;
+    std::string attributes;
+};
+
+static std::map<VSNode *, NodeStyle> unitStyles(VSNode *node, const VSAPI *vsapi) {
+    static const char *const colours[] = { "#8dd3c7", "#ffffb3", "#bebada", "#fb8072", "#80b1d3", "#fdb462", "#b3de69", "#fccde5", "#d9d9d9", "#bc80bd", "#ccebc5", "#ffed6f" };
+    const std::vector<VSNode *> nodes = listNodes(node, vsapi);
+    const Units units = findUnits(nodes, vsapi);
+    std::map<VSNode *, NodeStyle> styles;
+    std::map<VSNode *, int64_t> mostFrames;
+    size_t next = 0;
+    for (VSNode *n : nodes) {
+        auto unit = units.find(n);
+        if (unit == units.end())
+            continue;
+        const std::string colour = colours[next++ % (sizeof(colours) / sizeof(colours[0]))];
+        styles[n] = { unitName(n, units, vsapi), ", style=filled, fillcolor=\"" + colour + "\", penwidth=2" };
+        for (const auto &member : unit->second) {
+            if (units.count(member.first) || (mostFrames.count(member.first) && mostFrames[member.first] >= member.second))
+                continue;
+            mostFrames[member.first] = member.second;
+            styles[member.first] = { vsapi->getNodeName(member.first), ", style=filled, fillcolor=\"" + colour + "\"" };
+        }
+    }
+    return styles;
+}
+
+static void printNodeGraphHelper(NodePrintMode mode, std::set<std::string> &lines, std::map<std::string, std::set<std::string>> &nodes, std::set<VSNode *> &visited, double processingTime, const std::map<VSNode *, NodeStyle> &styles, VSNode *node, const VSAPI *vsapi) {
     std::vector<VSNode *> stack = { node };
 
     while (!stack.empty()) {
@@ -175,9 +280,10 @@ static void printNodeGraphHelper(NodePrintMode mode, std::set<std::string> &line
         bool simple = (mode == NodePrintMode::Simple);
 
         nodes[simple ? baseFrame : thisFrame].insert("label=\"" + std::string(vsapi->getNodeCreationPluginNS(n, simple ? maxLevel : 0)) + "." + std::string(vsapi->getNodeCreationFunctionName(n, simple ? maxLevel : 0)) + setArgsStr + "\"");
-        if (mode == NodePrintMode::FullWithTimes)
-            nodes[simple ? baseFrame : thisFrame].insert(thisNode + " [label=\"" + std::string(vsapi->getNodeName(n)) + "\\nMode: " + filterModeToString(vsapi->getNodeFilterMode(n)) + "\\nTime (%): " + printWithTwoDecimals((vsapi->getNodeProcessingTime(n, 0)) / (processingTime * 10000000)) + "\\nTime (s): " + printWithTwoDecimals(vsapi->getNodeProcessingTime(n, 0) / 1000000000.) + "\", shape=oval]");
-        else
+        if (mode == NodePrintMode::FullWithTimes) {
+            auto style = styles.find(n);
+            nodes[simple ? baseFrame : thisFrame].insert(thisNode + " [label=\"" + (style == styles.end() ? std::string(vsapi->getNodeName(n)) : style->second.name) + "\\nMode: " + filterModeToString(vsapi->getNodeFilterMode(n)) + "\\nTime (%): " + printWithTwoDecimals((vsapi->getNodeProcessingTime(n, 0)) / (processingTime * 10000000)) + "\\nTime (s): " + printWithTwoDecimals(vsapi->getNodeProcessingTime(n, 0) / 1000000000.) + "\", shape=oval" + (style == styles.end() ? std::string() : style->second.attributes) + "]");
+        } else
             nodes[simple ? baseFrame : thisFrame].insert(thisNode + " [label=\"" + std::string(vsapi->getNodeName(n)) + "\", shape=oval]");
 
         int numDeps = vsapi->getNumNodeDependencies(n);
@@ -195,7 +301,7 @@ std::string printNodeGraph(NodePrintMode mode, VSNode *node, double processingTi
     std::set<std::string> lines;
     std::set<VSNode *> visited;
     std::string s = "digraph {\n";
-    printNodeGraphHelper(mode, lines, nodes, visited, processingTime, node, vsapi);
+    printNodeGraphHelper(mode, lines, nodes, visited, processingTime, mode == NodePrintMode::FullWithTimes ? unitStyles(node, vsapi) : std::map<VSNode *, NodeStyle>(), node, vsapi);
     for (const auto &iter : nodes) {
         if (iter.second.size() > 1) {
             s += "  subgraph cluster_" + iter.first  + " {\n";
@@ -215,6 +321,7 @@ std::string printNodeGraph(NodePrintMode mode, VSNode *node, double processingTi
 }
 
 struct NodeTimeRecord {
+    VSNode *node;
     std::string filterName;
     int filterMode;
     int64_t nanoSeconds;
@@ -224,31 +331,24 @@ struct NodeTimeRecord {
     }
 };
 
-static void printNodeTimesHelper(std::list<NodeTimeRecord> &lines, std::set<VSNode *> &visited, VSNode *node, const VSAPI *vsapi) {
-    std::vector<VSNode *> stack = { node };
-
-    while (!stack.empty()) {
-        VSNode *n = stack.back();
-        stack.pop_back();
-
-        if (!visited.insert(n).second)
-            continue;
-
-        lines.push_back(NodeTimeRecord{ vsapi->getNodeName(n), vsapi->getNodeFilterMode(n), vsapi->getNodeProcessingTime(n, 0) });
-
-        int numDeps = vsapi->getNumNodeDependencies(n);
-
-        for (int i = 0; i < numDeps; i++)
-            stack.push_back(vsapi->getNodeDependency(n, i)->source);
-    }
-}
-
 std::string printNodeTimes(VSNode *node, double processingTime, int64_t freedTime, const VSAPI *vsapi) {
     std::list<NodeTimeRecord> lines;
-    std::set<VSNode *> visited;
     std::string s;
 
-    printNodeTimesHelper(lines, visited, node, vsapi);
+    /* A filter that only computed rows together with another is timed as part of that one, and
+       listed with it below the table. */
+    const std::vector<VSNode *> nodes = listNodes(node, vsapi);
+    const Units units = findUnits(nodes, vsapi);
+    std::set<VSNode *> members;
+    for (const auto &unit : units)
+        for (const auto &member : unit.second)
+            members.insert(member.first);
+    for (VSNode *n : nodes) {
+        int64_t nanoSeconds = vsapi->getNodeProcessingTime(n, 0);
+        if (!nanoSeconds && members.count(n))
+            continue;
+        lines.push_back(NodeTimeRecord{ n, unitName(n, units, vsapi), vsapi->getNodeFilterMode(n), nanoSeconds });
+    }
 
     lines.sort();
 
@@ -258,6 +358,15 @@ std::string printNodeTimes(VSNode *node, double processingTime, int64_t freedTim
         s += extendStringRight(it.filterName, 20) + " " + extendStringRight(filterModeToString(it.filterMode), 10) + " " + extendStringLeft(printWithTwoDecimals((it.nanoSeconds) / (processingTime * 10000000)), 10) + " " + extendStringLeft(printWithTwoDecimals(it.nanoSeconds / 1000000000.), 10) + "\n";
 
     s += extendStringRight("<Destroyed>", 20) + " " + extendStringRight("<unknown>", 10) + " " + extendStringLeft(printWithTwoDecimals((freedTime) / (processingTime * 10000000)), 10) + " " + extendStringLeft(printWithTwoDecimals(freedTime / 1000000000.), 10) + "\n";
+
+    if (!units.empty()) {
+        s += "\nFilters timed together with them:\n";
+        for (const auto &it : lines) {
+            auto unit = units.find(it.node);
+            if (unit != units.end())
+                s += it.filterName + ": " + unitSummary(unit->second, vsapi) + "\n";
+        }
+    }
 
     return s;
 }

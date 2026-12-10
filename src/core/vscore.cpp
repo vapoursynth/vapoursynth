@@ -1177,7 +1177,7 @@ size_t VSNode::sharedConsumerEdges() {
         return 0;
     std::lock_guard<std::mutex> lock(cacheMutex);
     VS_LOCK_HELD(vsLockNodeCache);
-    if (cacheOverride || cacheLinear || consumers.size() < 2)
+    if ((cacheOverride && cacheEnabled) || cacheLinear || consumers.size() < 2)
         return 0;
     for (const VSFilterDependency &consumer : consumers)
         if (consumer.requestPattern != rpStrictSpatial && consumer.requestPattern != rpNoFrameReuse)
@@ -1185,8 +1185,50 @@ size_t VSNode::sharedConsumerEdges() {
     return consumers.size();
 }
 
+const char *VSNode::fusionRefusal() {
+    if (!fusable)
+        return "not_tiled";
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    VS_LOCK_HELD(vsLockNodeCache);
+    if (cacheLinear)
+        return "linear";
+    if (cacheOverride && cacheEnabled)
+        return "cache_override";
+    return "request_pattern";
+}
+
 void VSNode::getFrame(const PVSFrameContext &ct) {
     core->threadPool->startExternal(ct);
+}
+
+int64_t VSNode::getProcessingTime(bool reset) {
+    if (!reset)
+        return processingTime;
+    {
+        std::lock_guard<std::mutex> lock(unitMutex);
+        VS_LOCK_HELD(vsLockNodeUnit);
+        unitMembers.clear();
+    }
+    return processingTime.exchange(0);
+}
+
+void VSNode::addUnitMembers(const std::vector<VSNode *> &members) {
+    std::lock_guard<std::mutex> lock(unitMutex);
+    VS_LOCK_HELD(vsLockNodeUnit);
+    for (VSNode *member : members)
+        unitMembers.try_emplace(member, UnitMember{ 0, unitMembers.size() }).first->second.frames++;
+}
+
+std::vector<std::pair<VSNode *, int64_t>> VSNode::getUnitMembers() {
+    std::vector<std::pair<VSNode *, int64_t>> result;
+    {
+        std::lock_guard<std::mutex> lock(unitMutex);
+        VS_LOCK_HELD(vsLockNodeUnit);
+        result.resize(unitMembers.size());
+        for (const auto &member : unitMembers)
+            result[member.second.seen] = { member.first, member.second.frames };
+    }
+    return result;
 }
 
 const VSVideoInfo &VSNode::getVideoInfo() const {
@@ -1342,9 +1384,8 @@ PVSFrame VSNode::getFrameInternal(int n, int activationReason, VSFrameContext *f
 
     if (enableFilterTiming) {
         std::chrono::nanoseconds duration = std::chrono::steady_clock::now() - startTime;
-        processingTime.fetch_add(duration.count() - frameCtx->fusedTime, std::memory_order_relaxed);
+        processingTime.fetch_add(duration.count(), std::memory_order_relaxed);
     }
-    frameCtx->fusedTime = 0;
 #ifdef VS_TARGET_CPU_X86
     if (!vs_isSSEStateOk())
         core->logFatal("Bad SSE state detected after return from "+ name);

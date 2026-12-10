@@ -57,10 +57,14 @@ Options
     Print progress to stderr
 
 ``--filter-time``
-    Records the time spent in each filter and prints it out at the end of processing.
+    Records the time spent in each filter and prints it out at the end of processing. Tiled filters
+    running together are timed as one unit, under the filter whose frames were requested and the
+    number of filters that computed rows together with it, such as ``MaskedMerge+11``; which filters
+    those were is listed after the times, counted by name.
 
 ``--filter-time-graph FILE``
-    Write the output node's filter graph in dot format with time information to file after processing
+    Write the output node's filter graph in dot format with time information to file after processing.
+    The filters of a unit share its colour, and the filter it is timed under has a thicker outline
 
 ``-i, --info``
     Print info about every output the script sets to outfile and exit

@@ -746,7 +746,7 @@ static unsigned getLimitedRangeOffset(const VSFrame *f, const VSVideoFormat &fmt
 
 /* The offset, and for subsampled chroma the chroma location and how resize reads the alpha's rows,
    which the clip's and the alpha's properties give. */
-static int VS_CC preMultiplyBeginFrame([[maybe_unused]] int n, const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC preMultiplyBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const PreMultiplyData *d = static_cast<const PreMultiplyData *>(instanceData);
     const VSVideoFormat &fmt = d->vi->format;
     const unsigned offset = fmt.sampleType == stInteger ? getLimitedRangeOffset(inputProps[0], fmt, vsapi) : 0;
@@ -1055,7 +1055,7 @@ static const KernelTable<MaskMergeKernel> maskMergePremulKernels = {
    Leaves clipa's range offset in *frameState for maskedMergeProcess, and when the mask's first
    plane is resampled for subsampled chroma, clipa's chroma location and how resize reads the mask's
    rows. */
-static int VS_CC maskedMergeBeginFrame([[maybe_unused]] int n, const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC maskedMergeBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const MaskedMergeData *d = static_cast<const MaskedMergeData *>(instanceData);
     const VSVideoFormat &fmt = d->vi->format;
     int loc = 0;

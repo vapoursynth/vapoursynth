@@ -1115,7 +1115,7 @@ static void reweaveSetFieldProps(VSMap *props, int tff, const VSAPI *vsapi) {
 
 /* Leaves the frame's field order in *frameState for reweaveProcess. The frame map that Reweave of a
    clip with itself becomes has no frameState. */
-static int VS_CC reweaveBeginFrame([[maybe_unused]] int n, const VSMap *const *inputProps, VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC reweaveBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const ReweaveData *d = static_cast<const ReweaveData *>(instanceData);
     const int tff = reweaveFieldOrder(d->tff, inputProps[0], vsapi);
     if (tff == -1) {
@@ -1231,7 +1231,7 @@ typedef SingleNodeData<FlipDataExtra> FlipData;
 /* Row y of the output is row y of the input, or row height - 1 - y when flipping vertically,
    reversed when flipping horizontally. */
 template<typename T, bool horizontal, bool vertical>
-static void VS_CC flipProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, [[maybe_unused]] void *frameState, [[maybe_unused]] void *instanceData) {
+static void flipRows(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst) {
     const int width = region->width;
     for (int y = region->rowStart; y < region->rowEnd; y++) {
         const T * VS_RESTRICT srcp = reinterpret_cast<const T *>(tileRow(src, vertical ? region->height - 1 - y : y));
@@ -1245,48 +1245,24 @@ static void VS_CC flipProcess(const VSTileRegion *region, const VSTileBuffer *sr
     }
 }
 
-template<typename T>
+/* The samples are as wide as the frame's format says, which varies from frame to frame on a clip
+   whose format does. */
+template<bool horizontal, bool vertical>
+static void VS_CC flipProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, [[maybe_unused]] void *frameState, [[maybe_unused]] void *instanceData) {
+    if (region->format->bytesPerSample == 1)
+        flipRows<uint8_t, horizontal, vertical>(region, src, dst);
+    else if (region->format->bytesPerSample == 2)
+        flipRows<uint16_t, horizontal, vertical>(region, src, dst);
+    else
+        flipRows<uint32_t, horizontal, vertical>(region, src, dst);
+}
+
 static VSTiledFilterProcess flipProcessFor(int directions) {
     if (directions == flipHorizontal)
-        return flipProcess<T, true, false>;
+        return flipProcess<true, false>;
     if (directions == flipVertical)
-        return flipProcess<T, false, true>;
-    return flipProcess<T, true, true>;
-}
-
-static VSTiledFilterProcess flipProcessFor(int directions, const VSVideoFormat &format) {
-    if (format.bytesPerSample == 1)
-        return flipProcessFor<uint8_t>(directions);
-    if (format.bytesPerSample == 2)
-        return flipProcessFor<uint16_t>(directions);
-    return flipProcessFor<uint32_t>(directions);
-}
-
-/* Only clips of a variable format are flipped a frame at a time, every plane in one call. */
-static const VSFrame *VS_CC flipGetFrame(int n, int activationReason, void *instanceData, [[maybe_unused]] void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
-    const FlipData *d = static_cast<const FlipData *>(instanceData);
-
-    if (activationReason == arInitial) {
-        vsapi->requestFrameFilter(n, d->node, frameCtx);
-    } else if (activationReason == arAllFramesReady) {
-        const VSFrame *src = vsapi->getFrameFilter(n, d->node, frameCtx);
-        const VSVideoFormat *fi = vsapi->getVideoFrameFormat(src);
-        VSFrame *dst = vsapi->newVideoFrame(fi, vsapi->getFrameWidth(src, 0), vsapi->getFrameHeight(src, 0), src, core);
-        const VSTiledFilterProcess process = flipProcessFor(d->directions, *fi);
-
-        for (int plane = 0; plane < fi->numPlanes; plane++) {
-            const int height = vsapi->getFrameHeight(src, plane);
-            const VSTileRegion region = { plane, vsapi->getFrameWidth(src, plane), height, 0, height };
-            const VSTileBuffer srcBuffer = { const_cast<uint8_t *>(vsapi->getReadPtr(src, plane)), vsapi->getStride(src, plane), ~0u };
-            const VSTileBuffer dstBuffer = { vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), ~0u };
-            process(&region, &srcBuffer, &dstBuffer, nullptr, nullptr);
-        }
-
-        vsapi->freeFrame(src);
-        return dst;
-    }
-
-    return nullptr;
+        return flipProcess<false, true>;
+    return flipProcess<true, true>;
 }
 
 /* The geometry only filters are a single fetch through a remapped coordinate, so one helper
@@ -1327,16 +1303,11 @@ static void VS_CC flipCreate(const VSMap *in, VSMap *out, void *userData, VSCore
         return;
     }
 
-    if (isConstantVideoFormat(vi)) {
-        /* Flipping vertically reads every row of the plane, which a halo of the height reaches from
-           any band: the input then comes as a frame, and only the output runs together with what
-           reads it. */
-        createTiledFilter(out, name, vi, &d->node, 1, 0, flipProcessFor(d->directions, vi->format), nullptr, filterFree<FlipData>, d.get(), core, vsapi,
-            vertical ? vi->height : 0);
-    } else {
-        VSFilterDependency deps[] = {{d->node, rpStrictSpatial}};
-        vsapi->createVideoFilter(out, name, vi, flipGetFrame, filterFree<FlipData>, fmParallel, deps, 1, d.get(), core);
-    }
+    /* Flipping vertically reads every row of the plane, which a halo of the height reaches from any
+       band: the input then comes as a frame, and only the output runs together with what reads it.
+       On a clip whose format or size varies the node makes whole frames anyway. */
+    createTiledFilter(out, name, vi, &d->node, 1, 0, flipProcessFor(d->directions), nullptr, filterFree<FlipData>, d.get(), core, vsapi,
+        vertical ? vi->height : 0);
     d.release();
 }
 
@@ -1829,7 +1800,7 @@ typedef struct {
 
 typedef SingleNodeData<AssumeFPSDataExtra> AssumeFPSData;
 
-static int VS_CC assumeFPSBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC assumeFPSBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const AssumeFPSData *d = reinterpret_cast<const AssumeFPSData *>(instanceData);
     vsapi->mapSetInt(outputProps, "_DurationNum", d->vi.fpsDen, maReplace);
     vsapi->mapSetInt(outputProps, "_DurationDen", d->vi.fpsNum, maReplace);
@@ -3037,7 +3008,7 @@ typedef struct {
 
 typedef SingleNodeData<SetFramePropDataExtra> SetFramePropData;
 
-static int VS_CC setFramePropBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC setFramePropBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const SetFramePropData *d = static_cast<const SetFramePropData *>(instanceData);
     if (!d->ints.empty())
         vsapi->mapSetIntArray(outputProps, d->prop.c_str(), d->ints.data(), static_cast<int>(d->ints.size()));
@@ -3102,7 +3073,7 @@ typedef struct {
 typedef SingleNodeData<SetFramePropsDataExtra> SetFramePropsData;
 
 
-static int VS_CC setFramePropsBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC setFramePropsBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     vsapi->copyMap(static_cast<const SetFramePropsData *>(instanceData)->props, outputProps);
     return 1;
 }
@@ -3144,7 +3115,7 @@ typedef struct {
 
 typedef SingleNodeData<RemoveFramePropsDataExtra> RemoveFramePropsData;
 
-static int VS_CC removeFramePropsBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC removeFramePropsBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const RemoveFramePropsData *d = static_cast<const RemoveFramePropsData *>(instanceData);
     if (d->all) {
         vsapi->clearMap(outputProps);
@@ -3219,7 +3190,7 @@ typedef struct {
 typedef SingleNodeData<SetFieldBasedDataExtra> SetFieldBasedData;
 
 
-static int VS_CC setFieldBasedBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC setFieldBasedBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     vsapi->mapDeleteKey(outputProps, "_Field");
     vsapi->mapSetInt(outputProps, "_FieldBased", static_cast<const SetFieldBasedData *>(instanceData)->fieldbased, maReplace);
     return 1;
@@ -3276,50 +3247,9 @@ static void copySelectedProps(const VSMap *srcprops, VSMap *dstprops, const std:
 }
 
 /* The plane map's properties when only some are copied: inputProps[0] is clip's, [1] prop_src's. */
-static int VS_CC copyFramePropsBeginFrame([[maybe_unused]] int n, const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC copyFramePropsBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     copySelectedProps(inputProps[1], outputProps, static_cast<const CopyFramePropsData *>(instanceData)->copyProps, vsapi);
     return 1;
-}
-
-static const VSFrame *VS_CC copyFramePropsAllGetFrame(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
-    CopyFramePropsData *d = reinterpret_cast<CopyFramePropsData *>(instanceData);
-
-    if (activationReason == arInitial) {
-        vsapi->requestFrameFilter(n, d->node1, frameCtx);
-        vsapi->requestFrameFilter(n, d->node2, frameCtx);
-    } else if (activationReason == arAllFramesReady) {
-        const VSFrame *src1 = vsapi->getFrameFilter(n, d->node1, frameCtx);
-        const VSFrame *src2 = vsapi->getFrameFilter(n, d->node2, frameCtx);
-        VSFrame *dst = vsapi->copyFrame(src1, core);
-        VSMap *dstprops = vsapi->getFramePropertiesRW(dst);
-        vsapi->clearMap(dstprops);
-        vsapi->copyMap(vsapi->getFramePropertiesRO(src2), dstprops);
-        vsapi->freeFrame(src1);
-        vsapi->freeFrame(src2);
-        return dst;
-    }
-
-    return nullptr;
-}
-
-static const VSFrame *VS_CC copyFramePropsGetFrame(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
-    CopyFramePropsData *d = reinterpret_cast<CopyFramePropsData *>(instanceData);
-
-    if (activationReason == arInitial) {
-        vsapi->requestFrameFilter(n, d->node1, frameCtx);
-        vsapi->requestFrameFilter(n, d->node2, frameCtx);
-    } else if (activationReason == arAllFramesReady) {
-        const VSFrame *dst_src = vsapi->getFrameFilter(n, d->node1, frameCtx);
-        const VSFrame *src = vsapi->getFrameFilter(n, d->node2, frameCtx);
-        VSFrame *dst = vsapi->copyFrame(dst_src, core);
-        vsapi->freeFrame(dst_src);
-
-        copySelectedProps(vsapi->getFramePropertiesRO(src), vsapi->getFramePropertiesRW(dst), d->copyProps, vsapi);
-        vsapi->freeFrame(src);
-        return dst;
-    }
-
-    return nullptr;
 }
 
 static void VS_CC copyFramePropsCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
@@ -3339,24 +3269,17 @@ static void VS_CC copyFramePropsCreate(const VSMap *in, VSMap *out, void *userDa
         return;
     }
 
-    /* The output planes are clip's, unchanged, so for a clip of constant format and size this is a
-       plane map, prop_src only giving properties. Its properties start as input 0's: prop_src's,
-       which is all of them when no names are given, else clip's with the named ones copied over. */
-    const VSVideoInfo *vi = vsapi->getVideoInfo(d->node1);
-    if (vsh::isConstantVideoFormat(vi)) {
-        const bool all = d->copyProps.empty();
-        VSNode *inputs[] = { all ? d->node2 : d->node1, all ? d->node1 : d->node2 };
-        const int clipInput = all ? 1 : 0;
-        const int planeInput[3] = { clipInput, clipInput, clipInput };
-        const int planeSource[3] = { 0, 1, 2 };
-        createPlaneMap(out, "CopyFrameProps", vi, inputs, 2, planeInput, planeSource, all ? nullptr : copyFramePropsBeginFrame,
-            filterFree<CopyFramePropsData>, d.get(), core, vsapi);
-        d.release();
-        return;
-    }
-
-    VSFilterDependency deps[] = {{d->node1, rpStrictSpatial}, {d->node2, (vsapi->getVideoInfo(d->node1)->numFrames <= vsapi->getVideoInfo(d->node2)->numFrames) ? rpStrictSpatial : rpFrameReuseLastOnly}};
-    vsapi->createVideoFilterEx(out, "CopyFrameProps", vsapi->getVideoInfo(d->node1), d->copyProps.empty() ? copyFramePropsAllGetFrame : copyFramePropsGetFrame, filterFree<CopyFramePropsData>, fmParallel, residencyFlags(d->node1, vsapi), deps, 2, d.get(), core);
+    /* The output planes are clip's, every one unchanged, so this is a plane map, prop_src only
+       giving properties, whatever clip's format and size. Its properties start as input 0's:
+       prop_src's, which is all of them when no names are given, else clip's with the named ones
+       copied over. */
+    const bool all = d->copyProps.empty();
+    VSNode *inputs[] = { all ? d->node2 : d->node1, all ? d->node1 : d->node2 };
+    const int clipInput = all ? 1 : 0;
+    const int planeInput[3] = { clipInput, clipInput, clipInput };
+    const int planeSource[3] = { 0, 1, 2 };
+    createPlaneMap(out, "CopyFrameProps", vsapi->getVideoInfo(d->node1), inputs, 2, planeInput, planeSource, all ? nullptr : copyFramePropsBeginFrame,
+        filterFree<CopyFramePropsData>, d.get(), core, vsapi);
     d.release();
 }
 

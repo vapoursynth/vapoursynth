@@ -207,7 +207,7 @@ static int VS_CC interleaveMapFrame(int n, int *input, void *instanceData) {
     return n / d->numclips;
 }
 
-static int VS_CC interleaveBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC interleaveBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     scaleDuration(outputProps, 1, reinterpret_cast<const InterleaveData *>(instanceData)->numclips, vsapi);
     return 1;
 }
@@ -356,7 +356,7 @@ static int VS_CC selectEveryMapFrame(int n, [[maybe_unused]] int *input, void *i
     return cyc * d->cycle + d->offsets[n % d->num];
 }
 
-static int VS_CC selectEveryBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC selectEveryBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, [[maybe_unused]] char *errorMessage, [[maybe_unused]] int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const SelectEveryData *d = reinterpret_cast<const SelectEveryData *>(instanceData);
     scaleDuration(outputProps, d->cycle, d->num, vsapi);
     return 1;

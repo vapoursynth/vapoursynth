@@ -182,77 +182,33 @@ static FORCE_INLINE void singlePixelRow(const VSVideoFormat *fi, const uint8_t *
         OP::template processPlaneF<float>(reinterpret_cast<const float *>(srcp), reinterpret_cast<float *>(dstp), width, opts);
 }
 
-template<typename T, typename OP>
-static const VSFrame *VS_CC singlePixelGetFrame(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
-    T *d = reinterpret_cast<T *>(instanceData);
-
-    if (activationReason == arInitial) {
-        vsapi->requestFrameFilter(n, d->node, frameCtx);
-    } else if (activationReason == arAllFramesReady) {
-        const VSFrame *src = vsapi->getFrameFilter(n, d->node, frameCtx);
-        const VSVideoFormat *fi = vsapi->getVideoFrameFormat(src);
-
-        if (!is8to16orFloatFormat(*fi)) {
-            vsapi->setFilterError(invalidVideoFormatMessage(*fi, vsapi, d->name, false, true).c_str(), frameCtx);
-            vsapi->freeFrame(src);
-            return nullptr;
-        }
-
-        const int pl[] = { 0, 1, 2 };
-        const VSFrame *fr[] = {
-            d->process[0] ? nullptr : src,
-            d->process[1] ? nullptr : src,
-            d->process[2] ? nullptr : src
-        };
-
-        VSFrame *dst = vsapi->newVideoFrame2(fi, vsapi->getFrameWidth(src, 0), vsapi->getFrameHeight(src, 0), fr, pl, src, core);
-
-        for (int plane = 0; plane < fi->numPlanes; plane++) {
-            if (d->process[plane]) {
-                OP opts(d, fi, plane);
-                uint8_t * VS_RESTRICT dstp = vsapi->getWritePtr(dst, plane);
-                const uint8_t * VS_RESTRICT srcp = vsapi->getReadPtr(src, plane);
-                int width = vsapi->getFrameWidth(src, plane);
-                int height = vsapi->getFrameHeight(src, plane);
-                ptrdiff_t stride = vsapi->getStride(src, plane);
-
-                for (int h = 0; h < height; h++) {
-                    singlePixelRow(fi, srcp, dstp, width, opts);
-                    srcp += stride;
-                    dstp += stride;
-                }
-            }
-        }
-
-        vsapi->freeFrame(src);
-
-        return dst;
-    }
-
-    return nullptr;
-}
-
-/* singlePixelGetFrame's rows when the core runs the filter tiled. */
+/* The rows of a single pixel filter, in the format of the frame being written, which varies from
+   frame to frame for Invert and InvertMask on a clip whose format does. */
 template<typename T, typename OP>
 static void VS_CC singlePixelProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, [[maybe_unused]] void *frameState, void *instanceData) {
     T *d = static_cast<T *>(instanceData);
-    const VSVideoFormat *fi = &d->vi->format;
+    const VSVideoFormat *fi = region->format;
     OP opts(d, fi, region->plane);
     for (int y = region->rowStart; y < region->rowEnd; y++)
         singlePixelRow(fi, vsh::tileRow(&src[0], y), vsh::tileRow(dst, y), region->width, opts);
 }
 
-/* Hands d to a new node: a tiled one when the clip has a constant format and size, which is every
-   clip but the variable ones the frame based path checks frame by frame. */
+/* The check a format that varies can't have at creation, made on each frame. */
+static int VS_CC singlePixelBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps,
+    [[maybe_unused]] VSMap *outputProps, [[maybe_unused]] void **frameState, [[maybe_unused]] void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+    if (is8to16orFloatFormat(outputInfo->format))
+        return 1;
+    snprintf(errorMessage, errorMessageSize, "%s", invalidVideoFormatMessage(outputInfo->format, vsapi, nullptr, false, true).c_str());
+    return 0;
+}
+
+/* Hands d to a new node, which makes whole frames of a clip whose format or size varies. Its
+   planes are all three then, those a frame doesn't have being left out. */
 template<typename T, typename OP>
 static void createSinglePixelFilter(std::unique_ptr<T> &d, VSMap *out, VSCore *core, const VSAPI *vsapi) {
-    if (vsh::isConstantVideoFormat(d->vi)) {
-        createTiledFilter(out, d->name, d->vi, &d->node, 1, unprocessedPlanes(d->process, d->vi->format.numPlanes),
-            singlePixelProcess<T, OP>, nullptr, filterFree<T>, d.get(), core, vsapi);
-    } else {
-        VSFilterDependency deps[] = {{d->node, rpStrictSpatial}};
-        vsapi->createVideoFilter(out, d->name, d->vi, singlePixelGetFrame<T, OP>, filterFree<T>, fmParallel, deps, 1, d.get(), core);
-    }
+    const bool variableFormat = d->vi->format.colorFamily == cfUndefined;
+    createTiledFilter(out, d->name, d->vi, &d->node, 1, unprocessedPlanes(d->process, variableFormat ? 3 : d->vi->format.numPlanes),
+        singlePixelProcess<T, OP>, variableFormat ? singlePixelBeginFrame : nullptr, filterFree<T>, d.get(), core, vsapi);
     d.release();
 }
 
@@ -922,8 +878,20 @@ static const char *checkPlaneDims(const GenericData *d, int width, int height) {
     return nullptr;
 }
 
+/* What checkPlaneDims says about the processed planes of a frame with the format and size of
+   info, which a clip whose size varies can only have checked frame by frame. */
 template <GenericOperations op>
-static const VSFrame *VS_CC genericGetframe(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
+static const char *checkFrameDims(const GenericData *d, const VSVideoInfo *info) {
+    for (int plane = 0; plane < info->format.numPlanes; plane++)
+        if (d->process[plane])
+            if (const char *msg = checkPlaneDims<op>(d, planeWidth(info, plane), planeHeight(info, plane)))
+                return msg;
+    return nullptr;
+}
+
+/* The square convolutions larger than 3x3, whose kernels take no row window, make whole frames of
+   their own. */
+static const VSFrame *VS_CC squareConvolutionGetframe(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
     GenericData *d = static_cast<GenericData *>(instanceData);
 
     if (activationReason == arInitial) {
@@ -937,7 +905,7 @@ static const VSFrame *VS_CC genericGetframe(int n, int activationReason, void *i
         if (!d->vi->width || !d->vi->height) {
             for (int plane = 0; plane < fi->numPlanes; plane++) {
                 if (d->process[plane]) {
-                    if (const char *msg = checkPlaneDims<op>(d, vsapi->getFrameWidth(src, plane), vsapi->getFrameHeight(src, plane))) {
+                    if (const char *msg = checkPlaneDims<GenericConvolution>(d, vsapi->getFrameWidth(src, plane), vsapi->getFrameHeight(src, plane))) {
                         vsapi->setFilterError((d->filter_name + ": "s + msg).c_str(), frameCtx);
                         vsapi->freeFrame(src);
                         return nullptr;
@@ -977,9 +945,9 @@ static const VSFrame *VS_CC genericGetframe(int n, int activationReason, void *i
     return nullptr;
 }
 
-/* genericGetframe's rows when the core runs a filter tiled, which the 3x3 kernels and the
-   horizontal, vertical and separable convolutions support through the row window in
-   vs_generic_params. frameState is the convolutions' scratch, see genericConvBeginFrame. */
+/* The rows of the 3x3 filters and of the horizontal, vertical and separable convolutions, whose
+   kernels take them from the row window in vs_generic_params. frameState is the convolutions'
+   scratch, see genericConvBeginFrame. */
 static void VS_CC genericProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, void *frameState, void *instanceData) {
     const GenericData *d = static_cast<const GenericData *>(instanceData);
     vs_generic_params params = d->params;
@@ -991,12 +959,30 @@ static void VS_CC genericProcess(const VSTileRegion *region, const VSTileBuffer 
     d->func(src[0].ptr, src[0].stride, dst->ptr, dst->stride, &params, region->width, region->height);
 }
 
+/* The checks a size that varies can't have at creation, made on each frame. */
+template <GenericOperations op>
+static int VS_CC genericSizeBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps,
+    [[maybe_unused]] VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, [[maybe_unused]] const VSAPI *vsapi) {
+    if (const char *msg = checkFrameDims<op>(static_cast<const GenericData *>(instanceData), outputInfo)) {
+        snprintf(errorMessage, errorMessageSize, "%s", msg);
+        return 0;
+    }
+    return 1;
+}
+
 /* The scratch rows of the horizontal, vertical and separable convolutions, allocated once a
    frame: tiled, the kernel is called once per band of rows, and allocating its own on every call
-   cost a heap round trip per band. Sized for the widest plane. */
-static int VS_CC genericConvBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, [[maybe_unused]] const VSAPI *vsapi) {
+   cost a heap round trip per band. Sized for the widest plane of the frame, after the checks a
+   size that varies can only have then. */
+static int VS_CC genericConvBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, [[maybe_unused]] const VSAPI *vsapi) {
     const GenericData *d = static_cast<const GenericData *>(instanceData);
-    *frameState = vsh::vsh_aligned_malloc(vs_generic_conv_scratch_bytes(static_cast<unsigned>(d->vi->width)), 64);
+    if (!d->vi->width) {
+        if (const char *msg = checkFrameDims<GenericConvolution>(d, outputInfo)) {
+            snprintf(errorMessage, errorMessageSize, "%s", msg);
+            return 0;
+        }
+    }
+    *frameState = vsh::vsh_aligned_malloc(vs_generic_conv_scratch_bytes(static_cast<unsigned>(outputInfo->width)), 64);
     if (!*frameState) {
         snprintf(errorMessage, errorMessageSize, "could not allocate the convolution's scratch rows");
         return 0;
@@ -1209,8 +1195,9 @@ static void VS_CC genericCreate(const VSMap *in, VSMap *out, void *userData, VSC
 
     /* Every 3x3 kernel and every horizontal, vertical and separable convolution, whichever the
        selectors picked, takes its rows from the window in vs_generic_params (see vs_generic_rows),
-       reading as many rows around them as the matrix reaches. The larger square convolutions do
-       not and produce whole frames. */
+       reading as many rows around them as the matrix reaches. On a clip whose size varies the
+       node makes whole frames, checking each one's size. The larger square convolutions take no
+       row window and make whole frames of their own. */
     int halo = -1;
     if (op != GenericConvolution || (d->convolution_type == ConvolutionSquare && d->matrix_elements == 9))
         halo = 1;
@@ -1219,14 +1206,14 @@ static void VS_CC genericCreate(const VSMap *in, VSMap *out, void *userData, VSC
     else if (d->convolution_type == ConvolutionVertical || d->convolution_type == ConvolutionSeparable)
         halo = d->matrix_elements / 2;
 
-    if (halo >= 0 && vsh::isConstantVideoFormat(d->vi)) {
+    if (halo >= 0) {
         const bool scratch = op == GenericConvolution && d->convolution_type != ConvolutionSquare;
+        VSFilterBeginFrame beginFrame = scratch ? genericConvBeginFrame : d->vi->width ? nullptr : genericSizeBeginFrame<op>;
         createTiledFilter(out, d->filter_name, d->vi, &d->node, 1, unprocessedPlanes(d->process, d->vi->format.numPlanes),
-            genericProcess, scratch ? genericConvBeginFrame : nullptr, filterFree<GenericData>, d.get(), core, vsapi, halo, nullptr,
-            scratch ? genericConvEndFrame : nullptr);
+            genericProcess, beginFrame, filterFree<GenericData>, d.get(), core, vsapi, halo, nullptr, scratch ? genericConvEndFrame : nullptr);
     } else {
         VSFilterDependency deps[] = {{d->node, rpStrictSpatial}};
-        vsapi->createVideoFilter(out, d->filter_name, d->vi, genericGetframe<op>, filterFree<GenericData>, fmParallel, deps, 1, d.get(), core);
+        vsapi->createVideoFilter(out, d->filter_name, d->vi, squareConvolutionGetframe, filterFree<GenericData>, fmParallel, deps, 1, d.get(), core);
     }
     d.release();
 }

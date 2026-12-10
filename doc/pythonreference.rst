@@ -540,7 +540,8 @@ Classes and Functions
 
       The time, in nanoseconds, spent in the node's filter while filter timing
       was enabled on the core, see :class:`CoreTimings`. Set it to 0 to reset
-      the counter; other values are refused.
+      the counter; other values are refused. A tiled filter's time includes
+      the filters that computed rows together with it, see *unit_members*.
 
    .. py:method:: is_inspectable(version=None)
 
@@ -571,6 +572,72 @@ Classes and Functions
       Added: R58
 
       :param version: If None, it will use the version number of the last stable API.
+
+   .. py:attribute:: unit_members
+
+      The filters that computed rows together with this tiled filter in its
+      frames while filter timing was enabled, as (node, frames) tuples in the
+      order they first did, *frames* being in how many of its frames each did.
+      Their time is part of this filter's *timings*, as they share its bands,
+      buffers and caches, and setting *timings* to 0 empties this as well.
+      Frame and plane maps compute no rows and are not listed. See
+      getNodeUnitMembers in the C API documentation.
+
+      Like the inspection API it needs the core the module was built for.
+
+      Added: R83
+
+   .. py:method:: tiled_plan(n = 0)
+
+      Plans frame *n* the way requesting it would, without requesting or
+      computing anything, and returns a :class:`TiledPlan` telling which
+      filters it runs together with and why the frames of the others are
+      requested instead. None when the node's filter is no tiled filter, the
+      only kind that runs others together with itself. See getTiledPlan in the
+      C API documentation, which lists the reasons.
+
+      Like the inspection API it needs the core the module was built for, but
+      it works on any core, and its reasons may change along with the planner.
+
+      Added: R83
+
+.. py:class:: TiledPlan
+
+   What :meth:`VideoNode.tiled_plan` returns; printing it lists all of it.
+   ``node in plan`` tells whether *node* runs together with the others,
+   comparing the filters nodes wrap rather than the node objects.
+
+   .. py:attribute:: node
+
+      The node planned.
+
+   .. py:attribute:: frame
+
+      The number of the frame planned.
+
+   .. py:attribute:: nodes
+
+      The filters running together, in the order they are begun, *node* last,
+      as (node, frame, props_only) tuples: the frame each makes, which a frame
+      map can make another than *frame*, and True for a filter only frame
+      properties are taken from, which is begun but never computed.
+
+   .. py:attribute:: externals
+
+      The frames requested instead, as (node, frame, reason) tuples, the
+      reason being one of the names getTiledPlan gives.
+
+   .. py:attribute:: planes
+
+      Per plane of *node*, (band, ring_bytes): how many rows the filters
+      running together work on at a time, the plane's height when *node* runs
+      alone and 0 for a plane shared with a requested frame, and the bytes of
+      the rows kept between them.
+
+   .. py:method:: reason(node, frame=None)
+
+      Why a frame of *node*, or frame *frame* of it, is requested instead of
+      computed with the others, None when none is.
 
 .. py:class:: VideoOutputTuple
 

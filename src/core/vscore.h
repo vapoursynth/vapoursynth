@@ -719,11 +719,6 @@ public:
     NodeOutputKey key;
     void *frameContext[4];
 
-    /* Nanoseconds the current filter call spent computing other nodes' frames as part of its own,
-       which a tiled filter does for the filters it runs together with. That time is credited to
-       those nodes, so getFrameInternal leaves it out of this node's processing time. */
-    int64_t fusedTime = 0;
-
     void add_ref() noexcept {
         ++refcount;
     }
@@ -1023,6 +1018,15 @@ private:
 
     std::atomic<int64_t> processingTime;
 
+    /* The filters that computed rows together with this tiled node in its frames while filter
+       timing was on, and in how many of its frames each did; seen is the order they first did. */
+    struct UnitMember {
+        int64_t frames;
+        size_t seen;
+    };
+    std::mutex unitMutex;
+    std::unordered_map<VSNode *, UnitMember> unitMembers;
+
     // peak net bytes allocated during a single filter call, biased towards remembering peaks,
     // -1 means no call has been measured yet
     std::atomic<int64_t> transientAllocEstimate = -1;
@@ -1104,17 +1108,25 @@ public:
        vstiled.cpp). 0 otherwise. Asked anew for every frame, like fusableInto. */
     size_t sharedConsumerEdges();
 
-    int64_t getProcessingTime(bool reset) {
-        if (reset)
-            return processingTime.exchange(0);
-        return processingTime;
-    }
+    /* Why neither fusableInto nor sharedConsumerEdges accepts the node, as getTiledPlan reports
+       it: "not_tiled" for a node made some other way, "linear", "cache_override" for a
+       SetVideoCache override keeping its cache, and else "request_pattern", a consumer requesting
+       its frames in another pattern than rpStrictSpatial or rpNoFrameReuse. */
+    const char *fusionRefusal();
 
-    /* Credits time a consumer spent computing this node's frames as part of its own request; see
-       VSFrameContext::fusedTime. */
-    void addProcessingTime(int64_t nanoseconds) {
-        processingTime.fetch_add(nanoseconds, std::memory_order_relaxed);
-    }
+    /* The time spent in the node's filter, a tiled node's covering the filters that computed rows
+       together with it as well (getUnitMembers). Resetting it resets those too. */
+    int64_t getProcessingTime(bool reset);
+
+    /* Records the filters that computed rows together with a frame of this tiled node, each once,
+       while filter timing is on: they share its bands, rings and caches, so their time is part of
+       its own. */
+    void addUnitMembers(const std::vector<VSNode *> &members);
+
+    /* What addUnitMembers recorded, in the order the filters first computed rows together with it,
+       with in how many of its frames each did. Every one is one of its inputs or theirs, so it
+       lives as long as this node. */
+    std::vector<std::pair<VSNode *, int64_t>> getUnitMembers();
 
     const VSFilterDependency *getDependency(int index) const {
         if (index < 0 || index >= static_cast<int>(dependencies.size()))
@@ -1204,10 +1216,6 @@ public:
     void returnFrame(VSFrameContext *rCtx, const PVSFrame &f, std::unique_lock<std::mutex> &lock);
     size_t threadCount();
     size_t setThreadCount(size_t threads);
-    /* How many more filter calls could start right now: threads the pool may run that have found
-       nothing to do. None while the core is over a memory limit, when the pool is kept to one
-       thread on purpose. A snapshot for scheduling decisions, stale as soon as it is returned. */
-    size_t spareThreads();
     void startExternal(const PVSFrameContext &context);
     void waitForDone();
     uint64_t getCompletedExternalFrames() const {

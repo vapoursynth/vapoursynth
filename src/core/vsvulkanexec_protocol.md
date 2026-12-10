@@ -56,6 +56,7 @@ shared by every later request of it (I34).
 | `VSNode::cacheMutex` | one node's cache and consumer list |
 | `VSCore::logMutex` | the message handlers and the queue of messages waiting for delivery. A leaf, never held while a handler runs: one thread at a time delivers, dropping the lock around each call, and a thread that logs while another is delivering queues its message and returns. Until 2026-09-25 it was recursive, held across every handler call, and the only lock here that ran code the core did not write |
 | `VSVulkanDevice::handOffLock` + `handOffCond` | every plane's hand-off state (`VSVulkanPlane::handOff`) during a take-back: a take-back claims the planes still Foreign as Acquiring, acquires them with nothing held, then settles them and notifies; a take-back wanting a plane another is acquiring waits on the condition variable. Also the reader completions on each plane of an input handed over (`VSVulkanPlane::readerPairs`), I34. A leaf |
+| `VSNode::unitMutex` | the filters that ran together with one tiled node in its frames while filter timing is on (`getNodeUnitMembers`). A leaf |
 
 Four more locks are leaves -- none takes another lock while held -- so they add no edge the
 order below has to rank: each `VSGPUMemoryReservation`'s lock, held while its delta reaches

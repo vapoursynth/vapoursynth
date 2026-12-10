@@ -5,10 +5,13 @@
 # (createFrameMapVideoFilter: Trim, Splice and the other filters that only pick frames or set
 # properties) are seen through, so the filters behind them run together at the picked frame, and
 # so are plane maps (createPlaneMapVideoFilter: ShufflePlanes, SplitPlanes, CopyFrameProps).
+import ast
 import ctypes
 import os
 import random
 import struct
+import subprocess
+import sys
 import time
 import unittest
 
@@ -118,20 +121,17 @@ class TiledTest(unittest.TestCase):
         self.pins.clear()
         return tiled
 
+    def assertNeverComputed(self, unread, *outputs):
+        """No row of any of unread was computed: none was requested as a frame, which its own time
+        would show, and no filter computed rows together with outputs, which they would list."""
+        self.assertEqual([clip.timings for clip in unread], [0] * len(unread))
+        self.assertEqual([out.unit_members for out in outputs], [()] * len(outputs))
+
     def for_each_format(self, check):
         for fmt in FORMATS:
             for width, height in SIZES:
                 with self.subTest(format=core.get_video_format(fmt).name, size=(width, height)):
                     check(noise(fmt, width, height), core.get_video_format(fmt))
-
-    def with_and_without_spare_threads(self, check):
-        """A filter runs several inputs together with itself only while the pool has no thread to
-        spare, and otherwise requests them as frames to have them computed at the same time. One
-        frame is requested at a time here, so the thread count alone decides which it is."""
-        for threads in (1, self.threads):
-            core.num_threads = threads
-            with self.subTest(threads=threads):
-                check()
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_unread_input_is_never_computed(self):
@@ -150,11 +150,14 @@ class TiledTest(unittest.TestCase):
         for out in outputs:
             for n in range(3):
                 self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(n)))
-        self.assertEqual([unread_b.timings, unread_a.timings], [0, 0])
+        self.assertNeverComputed([unread_b, unread_a], *outputs)
         self.assertGreater(pinned.timings, 0)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
-    def test_time_is_credited_to_the_filter_that_spent_it(self):
+    def test_filters_running_together_are_timed_as_one(self):
+        # They share bands, rings and caches, so no part of the time is any one's: it is the time
+        # of the filter whose frames were requested, which lists the others instead, with in how
+        # many of its frames each ran. Resetting its time resets the list.
         core.num_threads = 1
         src = core.std.BlankClip(format=vs.YUV420P8, width=1280, height=720, length=4, keep=True)
         a = core.std.Invert(src)
@@ -162,18 +165,34 @@ class TiledTest(unittest.TestCase):
         c = core.std.Median(b)
         d = core.std.Invert(c)
         d.get_frame(0)
+        self.assertEqual(len(d.unit_members), 3)
         for node in (src, a, b, c, d):
             node.timings = 0
+        self.assertEqual(d.unit_members, ())
         start = time.perf_counter_ns()
         for n in range(1, 4):
             d.get_frame(n)
         elapsed = time.perf_counter_ns() - start
-        times = [node.timings for node in (a, b, c, d)]
-        for t in times:
-            self.assertGreater(t, 0)
-        # on one thread every nanosecond belongs to one filter: the last one, in whose requests
-        # the others run, is not charged for their time as well
-        self.assertLessEqual(sum(times), elapsed)
+        self.assertEqual([node.timings for node in (a, b, c)], [0, 0, 0])
+        self.assertGreater(d.timings, 0)
+        self.assertLessEqual(d.timings, elapsed)
+        self.assertEqual([(node.node_name, frames) for node, frames in d.unit_members], [('Invert', 3), ('Convolution', 3), ('Median', 3)])
+        self.assertEqual([node.unit_members for node in (src, a, b, c)], [(), (), (), ()])
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_inputs_run_together_while_threads_are_idle(self):
+        # A filter reading several inputs runs them together with itself one after the other, also
+        # when the pool has threads with nothing to do, as one frame requested at a time leaves it.
+        # Requesting them as frames instead, to compute them at the same time, cost throughput
+        # whenever frames were in flight.
+        core.num_threads = 4
+        src = core.std.BlankClip(format=vs.YUV420P8, width=640, height=480, length=2, keep=True)
+        a = core.std.Invert(core.std.Median(src))
+        b = core.std.Invert(core.std.Minimum(src))
+        out = core.std.Merge(a, b)
+        out.get_frame(0)
+        self.assertEqual([a.timings, b.timings], [0, 0])
+        self.assertEqual([node.node_name for node, _ in out.unit_members], ['Median', 'Invert', 'Minimum', 'Invert'])
 
     def test_pointwise(self):
         def check(src, f):
@@ -245,7 +264,7 @@ class TiledTest(unittest.TestCase):
                 d = keep(core.std.MakeDiff(m, keep(core.std.Convolution(src, matrix=CONV3))))
                 d = keep(core.std.MergeDiff(keep(core.std.Invert(d)), keep(core.std.Median(src)), planes=[0]))
                 return core.std.Expr([d, keep(core.std.Invert(src)), src], 'x y + z - abs 2 /')
-            self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
+            self.assertSameAsWholeFrames(build)
         self.for_each_format(check)
 
     def test_planes_from_the_second_clip(self):
@@ -256,7 +275,7 @@ class TiledTest(unittest.TestCase):
                 weights = [1.0, 0.25, 0.0] if f.num_planes > 1 else 1.0
                 m = keep(core.std.Merge(a, b, weight=weights))
                 return core.std.Invert(m)
-            self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
+            self.assertSameAsWholeFrames(build)
             # weight 1 is clipb's plane, unchanged
             b = core.std.Convolution(src, matrix=CONV3)
             merged = core.std.Merge(core.std.Invert(src), b, weight=[1.0, 0.25, 0.0] if f.num_planes > 1 else 1.0)
@@ -271,7 +290,7 @@ class TiledTest(unittest.TestCase):
             gray = keep(core.std.Invert(keep(core.std.ShufflePlanes(src, 0, vs.GRAY))))
             c = keep(core.std.Lut2(keep(core.std.Median(src)), gray, planes=[0], lut=table))
             return core.std.Invert(c)
-        self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
+        self.assertSameAsWholeFrames(build)
 
     def test_luts(self):
         def check(src, f):
@@ -333,7 +352,7 @@ class TiledTest(unittest.TestCase):
                 e = keep(core.std.Splice([keep(core.std.AssumeFPS(keep(core.std.Invert(other)), fpsnum=50)), d]))
                 e = keep(core.std.DeleteFrames(keep(core.std.DuplicateFrames(e, frames=[2])), frames=[0]))
                 return core.std.Invert(keep(core.std.SetFrameProp(e, prop='P', intval=[1])))
-            self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build, frames=None))
+            self.assertSameAsWholeFrames(build, frames=None)
         self.for_each_format(check)
 
     def test_frame_maps_pick_the_right_frames(self):
@@ -390,11 +409,11 @@ class TiledTest(unittest.TestCase):
             core.std.Splice([core.std.Trim(unread[2], length=3), core.std.Trim(unread[3], first=3)]),
             core.std.Trim(pinned, first=1),
         ]
-        for mapped in maps:
-            out = core.std.Merge(core.std.Trim(src, length=mapped.num_frames), mapped, weight=0)
+        outputs = [core.std.Merge(core.std.Trim(src, length=mapped.num_frames), mapped, weight=0) for mapped in maps]
+        for out in outputs:
             for n in range(out.num_frames):
                 self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(n)))
-        self.assertEqual([clip.timings for clip in unread], [0, 0, 0, 0])
+        self.assertNeverComputed(unread, *outputs)
         self.assertGreater(pinned.timings, 0)
 
     @unittest.skipUnless(HAVE_GPU, 'no usable Vulkan device')
@@ -422,7 +441,7 @@ class TiledTest(unittest.TestCase):
                     c = keep(core.std.MaskedMerge(c, other, keep(core.std.Deflate(mask)), first_plane=True))
                     c = keep(core.std.PreMultiply(c, keep(core.std.ShufflePlanes(keep(core.std.Invert(mask)), 0, vs.GRAY))))
                 return core.std.Invert(c)
-            self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
+            self.assertSameAsWholeFrames(build)
         self.for_each_format(check)
 
     def test_separable_convolutions(self):
@@ -449,7 +468,7 @@ class TiledTest(unittest.TestCase):
                 c = keep(core.std.ShufflePlanes(c, [0, 2, 1], f.color_family))
                 parts = [keep(core.std.Invert(keep(p))) for p in core.std.SplitPlanes(c)]
                 return core.std.Invert(keep(core.std.CopyFrameProps(core.std.ShufflePlanes(parts, [0, 0, 0], f.color_family), src)))
-            self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
+            self.assertSameAsWholeFrames(build)
         self.for_each_format(check)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
@@ -465,47 +484,43 @@ class TiledTest(unittest.TestCase):
             core.std.Convolution(unread[3], matrix=[1, 2, 1], mode='hv'),
             core.std.Convolution(unread[4], matrix=[1, 2, 3, 2, 1], mode='v'),
         ]
-        for out in outputs:
-            merged = core.std.Merge(src, out, weight=0)
+        merged = [core.std.Merge(src, out, weight=0) for out in outputs]
+        for out in merged:
             for n in range(3):
-                self.assertEqual(planes(merged.get_frame(n)), planes(src.get_frame(n)))
+                self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(n)))
         # CopyFrameProps only takes properties from prop_src, so no pixel of it is computed
         props_only = core.std.Invert(core.std.CopyFrameProps(src, core.std.SetFrameProp(unread[5], prop='Z', intval=[7])))
         for n in range(3):
             self.assertEqual(props_only.get_frame(n).props['Z'], 7)
-        self.assertEqual([clip.timings for clip in unread], [0] * 6)
+        self.assertNeverComputed(unread, *merged, props_only)
         # a one plane mask or alpha resampled for subsampled chroma keeps MaskedMerge and PreMultiply
         # tiled as well
         src420 = noise(vs.YUV420P8, 64, 66, length=3)
         gray = core.std.ShufflePlanes(src420, 0, vs.GRAY)
         unread420 = [core.std.Invert(src420) for _ in range(2)]
-        for out in (core.std.MaskedMerge(unread420[0], src420, gray), core.std.PreMultiply(unread420[1], gray)):
-            merged = core.std.Merge(src420, out, weight=0)
+        merged = [core.std.Merge(src420, out, weight=0) for out in (core.std.MaskedMerge(unread420[0], src420, gray), core.std.PreMultiply(unread420[1], gray))]
+        for out in merged:
             for n in range(3):
-                self.assertEqual(planes(merged.get_frame(n)), planes(src420.get_frame(n)))
-        self.assertEqual([clip.timings for clip in unread420], [0, 0])
+                self.assertEqual(planes(out.get_frame(n)), planes(src420.get_frame(n)))
+        self.assertNeverComputed(unread420, *merged)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_nothing_behind_an_unread_input_is_computed(self):
         # One level further down than test_unread_input_is_never_computed: the filter read only for
-        # its properties, or not at all, reads two inputs of its own, which a filter that is read
-        # requests as frames to have them computed at the same time while the pool has threads to
-        # spare. Nothing of them is read either, so they are never computed, spare threads or not.
+        # its properties, or not at all, reads two inputs of its own. Nothing of them is read
+        # either, so they are never computed.
         src = noise(vs.YUV420P8, 64, 66)
         inverted = [planes(core.std.Invert(src).get_frame(n)) for n in range(3)]
         unchanged = [planes(src.get_frame(n)) for n in range(3)]
-
-        def check():
-            unread = [core.std.Invert(src) for _ in range(4)]
-            outputs = [
-                (core.std.Invert(core.std.CopyFrameProps(src, core.std.Merge(unread[0], unread[1]))), inverted),
-                (core.std.Merge(src, core.std.Merge(unread[2], unread[3]), weight=0), unchanged),
-            ]
-            for out, expected in outputs:
-                for n in range(3):
-                    self.assertEqual(planes(out.get_frame(n)), expected[n])
-            self.assertEqual([clip.timings for clip in unread], [0] * 4)
-        self.with_and_without_spare_threads(check)
+        unread = [core.std.Invert(src) for _ in range(4)]
+        outputs = [
+            (core.std.Invert(core.std.CopyFrameProps(src, core.std.Merge(unread[0], unread[1]))), inverted),
+            (core.std.Merge(src, core.std.Merge(unread[2], unread[3]), weight=0), unchanged),
+        ]
+        for out, expected in outputs:
+            for n in range(3):
+                self.assertEqual(planes(out.get_frame(n)), expected[n])
+        self.assertNeverComputed(unread, *(out for out, _ in outputs))
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_long_properties_only_chains_leave_room_for_what_is_read(self):
@@ -523,7 +538,7 @@ class TiledTest(unittest.TestCase):
                 unread = core.std.Invert(src)
                 out = core.std.Invert(core.std.CopyFrameProps(core.std.Merge(src, unread, weight=0), prop_src))
                 self.assertEqual(planes(out.get_frame(0)), expected)
-                self.assertEqual(unread.timings, 0)
+                self.assertNeverComputed([unread], out)
 
     @unittest.skipUnless(HAVE_GPU, 'no usable Vulkan device')
     def test_plane_maps_keep_gpu_frames_on_the_gpu(self):
@@ -540,11 +555,70 @@ class TiledTest(unittest.TestCase):
             self.assertEqual(planes(got), [want[0], want[2], want[1]])
             self.assertEqual(got.props['Z'], 5)
 
-    def test_variable_format_keeps_the_frame_path(self):
+    def test_variable_clips_make_whole_frames(self):
+        # A tiled filter on a clip whose format or size varies makes whole frames, reading its
+        # input as one and never running together with other filters.
         clip = core.std.Splice([noise(vs.YUV420P8, 64, 66, length=1), noise(vs.GRAY8, 32, 48, length=1)], mismatch=True)
-        out = core.std.Invert(core.std.Invert(clip))
+        inner = core.std.Invert(clip)
+        out = core.std.Invert(inner)
         for n in range(2):
             self.assertEqual(planes(out.get_frame(n)), planes(clip.get_frame(n)))
+        plan = out.tiled_plan()
+        self.assertEqual([node.node_name for node, _, _ in plan.nodes], ['Invert'])
+        self.assertEqual(plan.reason(inner), 'whole_frames')
+        self.assertEqual(plan.planes, ())
+        self.assertEqual(inner.tiled_plan().externals[0][2], 'whole_frames')
+
+    def test_variable_clips_match_their_segments(self):
+        # Every filter that once kept a frame based path for clips whose format or size varies:
+        # a frame of such a clip comes out as that frame's segment does through the filter on its
+        # own, where the filter runs on bands of rows.
+        segments = [noise(vs.YUV420P8, 64, 66, length=1), noise(vs.YUV444PS, 40, 52, length=1, seed=2), noise(vs.GRAY16, 32, 36, length=1, seed=3)]
+        same_format = [noise(vs.YUV420P16, 64, 66, length=1), noise(vs.YUV420P16, 40, 52, length=1, seed=2)]
+        filters = {
+            'Invert': (lambda c: core.std.Invert(c, planes=[0, 2]), segments),
+            'InvertMask': (core.std.InvertMask, segments),
+            'FlipVertical': (core.std.FlipVertical, segments),
+            'Limiter': (lambda c: core.std.Limiter(c, min=4096, max=50000), same_format),
+            'Binarize': (lambda c: core.std.Binarize(c, threshold=30000, planes=[0]), same_format),
+            'BinarizeMask': (core.std.BinarizeMask, same_format),
+            'Levels': (lambda c: core.std.Levels(c, gamma=1.7), same_format),
+            'Median': (core.std.Median, same_format),
+            'Sobel': (lambda c: core.std.Sobel(c, planes=[1]), same_format),
+            'Convolution': (lambda c: core.std.Convolution(c, matrix=CONV3), same_format),
+            'Convolution hv': (lambda c: core.std.Convolution(c, matrix=[1, 4, 6, 4, 1], mode='hv'), same_format),
+            'Convolution v': (lambda c: core.std.Convolution(c, matrix=[1] * 13, mode='v'), same_format),
+        }
+        for name, (f, parts) in filters.items():
+            with self.subTest(filter=name):
+                out = f(core.std.Splice(parts, mismatch=True))
+                for n, part in enumerate(parts):
+                    want = f(part).get_frame(0)
+                    got = out.get_frame(n)
+                    self.assertEqual((got.format.id, got.width, got.height), (want.format.id, want.width, want.height))
+                    self.assertEqual(planes(got), planes(want), f'frame {n}')
+        props = core.std.SetFrameProps(core.std.BlankClip(length=3), A=1)
+        for names in (None, ['A']):
+            out = core.std.CopyFrameProps(core.std.Splice(segments, mismatch=True), props, props=names)
+            for n, part in enumerate(segments):
+                got = out.get_frame(n)
+                self.assertEqual((planes(got), got.props['A']), (planes(part.get_frame(0)), 1))
+
+    def test_variable_clips_fail_frame_by_frame(self):
+        # What only a frame can show fails that frame, with the message the filter always gave.
+        bad_format = core.std.Splice([noise(vs.GRAY8, 64, 66, length=1), core.std.BlankClip(format=vs.GRAY32, width=64, height=66, length=1)], mismatch=True)
+        too_small = core.std.Splice([noise(vs.GRAY8, 64, 66, length=1), core.std.BlankClip(format=vs.GRAY8, width=2, height=2, length=1)], mismatch=True)
+        too_low = core.std.Splice([noise(vs.GRAY8, 64, 66, length=1), core.std.BlankClip(format=vs.GRAY8, width=64, height=8, length=1)], mismatch=True)
+        cases = [
+            (core.std.Invert(bad_format), 'Invert: Input frame must be constant format 8..16 bit integer or 16-32 bit float, passed Gray32.'),
+            (core.std.Minimum(too_small), 'Minimum: Cannot process planes smaller than 4x4.'),
+            (core.std.Convolution(too_low, matrix=[1] * 25, mode='v'), 'Convolution: Height must be bigger than convolution radius.'),
+        ]
+        for clip, message in cases:
+            clip.get_frame(0)
+            with self.assertRaises(vs.Error) as raised:
+                clip.get_frame(1)
+            self.assertEqual(str(raised.exception), message)
 
     def test_reweave(self):
         # Fields woven from tiled filters behind frame maps into a tiled filter: reinterlacing a
@@ -569,24 +643,25 @@ class TiledTest(unittest.TestCase):
                         return core.std.Invert(keep(core.std.Reweave(bff, keep(core.std.Invert(src)))))
 
                     for build in (reinterlaced, doubled, ordered):
-                        self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build, frames=None))
+                        self.assertSameAsWholeFrames(build, frames=None)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_reweave_runs_together_with_its_consumer(self):
         # test_unread_input_is_never_computed for Reweave: a woven clip nothing reads, running
         # together with its consumer, only runs its beginFrame for the properties, so the filters
         # behind it are never computed. The same clip requested as a frame, which the pin makes it,
-        # computes them.
+        # computes them together with itself.
         src = noise(vs.YUV420P8, 64, 68, length=4)
         fields = [core.std.Invert(src) for _ in range(4)]
         woven = core.std.Reweave(fields[0][::2], fields[1][1::2], tff=True)
         pinned = self.pin(core.std.Reweave(fields[2][::2], fields[3][1::2], tff=True))
-        for clip in (woven, pinned):
-            out = core.std.Merge(src[::2], clip, weight=0)
+        outputs = [core.std.Merge(src[::2], clip, weight=0) for clip in (woven, pinned)]
+        for out in outputs:
             for n in range(out.num_frames):
                 self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(2 * n)))
-        self.assertEqual([fields[0].timings, fields[1].timings], [0, 0])
-        self.assertGreater(min(fields[2].timings, fields[3].timings), 0)
+        self.assertNeverComputed(fields[:2], outputs[0])
+        self.assertGreater(pinned.timings, 0)
+        self.assertEqual([node.node_name for node, _ in pinned.unit_members], ['Invert', 'Invert'])
 
     def test_reweave_of_a_clip_with_itself_is_its_frames(self):
         # Both fields of a frame weave into that frame, so Reweave(c, c) hands on c's frames with
@@ -627,7 +702,7 @@ class TiledTest(unittest.TestCase):
                 c = keep(core.std.FlipVertical(keep(core.std.Median(c))))
                 c = keep(core.std.Turn180(keep(core.std.Convolution(c, matrix=CONV3))))
                 return core.std.Maximum(c)
-            self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
+            self.assertSameAsWholeFrames(build)
             inverted = core.std.Invert(core.std.Invert(src))
             for name, horizontal, vertical in FLIPS:
                 out = core.std.Invert(getattr(core.std, name)(core.std.Invert(src)))
@@ -650,15 +725,16 @@ class TiledTest(unittest.TestCase):
 
             for build in (flip_first, flip_last):
                 with self.subTest(graph=build.__name__):
-                    self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
+                    self.assertSameAsWholeFrames(build)
         self.for_each_format(check)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_whole_plane_reader_makes_a_shared_node_a_frame_in_either_order(self):
         # In the tree a node FlipVertical reads would need a ring as large as the plane, so it is a
         # frame for every reader, also when the planner reaches the other reader first. That shows
-        # from the outside through chroma nothing reads: x passes it through from `chroma`, which
-        # only computes it when x is made as a whole frame, and only x's luma reaches the root.
+        # from the outside in x's own time, and in the chroma nothing reads being computed with it:
+        # x passes it through from `chroma`, which only computes it when x is made as a whole
+        # frame, as only x's luma reaches the root.
         src = noise(vs.YUV420P8, 64, 66)
 
         def check(flip_first):
@@ -669,11 +745,12 @@ class TiledTest(unittest.TestCase):
                 readers.reverse()
             out = core.std.Invert(core.std.ShufflePlanes(core.std.Merge(*readers), 0, vs.GRAY))
             out.get_frame(0)
-            self.assertGreater(chroma.timings, 0)
+            self.assertGreater(x.timings, 0)
+            self.assertEqual([node.node_name for node, _ in x.unit_members], ['Invert', 'Invert'])
 
         for flip_first in (True, False):
             with self.subTest(flip_first=flip_first):
-                self.with_and_without_spare_threads(lambda: check(flip_first))
+                check(flip_first)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_flips_run_together_with_their_consumer(self):
@@ -681,11 +758,11 @@ class TiledTest(unittest.TestCase):
         # nothing behind them is computed, the frame FlipVertical and Turn180 read included.
         src = noise(vs.YUV420P8, 64, 66)
         unread = [core.std.Invert(src) for _ in FLIPS]
-        for (name, _, _), clip in zip(FLIPS, unread):
-            merged = core.std.Merge(src, getattr(core.std, name)(clip), weight=0)
+        merged = [core.std.Merge(src, getattr(core.std, name)(clip), weight=0) for (name, _, _), clip in zip(FLIPS, unread)]
+        for out in merged:
             for n in range(3):
-                self.assertEqual(planes(merged.get_frame(n)), planes(src.get_frame(n)))
-        self.assertEqual([clip.timings for clip in unread], [0] * len(FLIPS))
+                self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(n)))
+        self.assertNeverComputed(unread, *merged)
 
     def test_flips_of_a_variable_format(self):
         # a frame at a time, every sample size
@@ -725,7 +802,7 @@ class TiledTest(unittest.TestCase):
 
             for build in (unsharp, round_trip):
                 with self.subTest(graph=build.__name__):
-                    self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
+                    self.assertSameAsWholeFrames(build)
             if f.sample_type == vs.INTEGER:
                 back = round_trip(lambda clip: clip)
                 for n in range(2):
@@ -752,7 +829,7 @@ class TiledTest(unittest.TestCase):
         merged = core.std.Merge(src, core.std.MergeFullDiff(unread[0], core.std.MakeFullDiff(unread[1], unread[2])), weight=0)
         for n in range(3):
             self.assertEqual(planes(merged.get_frame(n)), planes(src.get_frame(n)))
-        self.assertEqual([clip.timings for clip in unread], [0, 0, 0])
+        self.assertNeverComputed(unread, merged)
 
     def test_shared_nodes(self):
         # Nodes several filters of one tree read, which run together with all of them and are
@@ -791,7 +868,7 @@ class TiledTest(unittest.TestCase):
 
             for build in (diamond, nested, depths, through_map, twice, rows_and_properties):
                 with self.subTest(graph=build.__name__):
-                    self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build))
+                    self.assertSameAsWholeFrames(build)
         self.for_each_format(check)
 
     def test_shared_node_rings_hold_what_every_reader_needs(self):
@@ -816,11 +893,9 @@ class TiledTest(unittest.TestCase):
             x = keep(core.std.Invert(src))
             return core.std.Merge(chain(x, keep, [1, 2, 1]), chain(x, keep, [1, 1, 1]))
 
-        # with spare threads the chains become frames of their own and nothing is shared, so the
-        # one thread case is the one that tests the rings
         for build in (near_and_far, both_far):
             with self.subTest(graph=build.__name__):
-                self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build, frames=2))
+                self.assertSameAsWholeFrames(build, frames=2)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_shared_node_nothing_reads_is_never_computed(self):
@@ -832,7 +907,7 @@ class TiledTest(unittest.TestCase):
         out = core.std.Merge(src, core.std.Merge(core.std.Minimum(shared), core.std.Maximum(shared)), weight=0)
         for n in range(3):
             self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(n)))
-        self.assertEqual(shared.timings, 0)
+        self.assertNeverComputed([shared], out)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_nodes_read_outside_or_at_other_frames_are_not_shared(self):
@@ -864,14 +939,15 @@ class TiledTest(unittest.TestCase):
                 x = keep(core.std.Convolution(noise(vs.YUV444P8, 64, 66), matrix=CONV3))
                 return core.std.Invert(keep(shuffle(x)))
             with self.subTest(shuffle=i):
-                self.with_and_without_spare_threads(lambda: self.assertSameAsWholeFrames(build, frames=2))
+                self.assertSameAsWholeFrames(build, frames=2)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_plane_in_several_output_planes_is_computed_once(self):
         # The planes of the output are produced one after the other, so a node running together
         # with them would compute such a plane once for each. It is requested as a frame instead,
-        # which shows in a whole frame being made: the chroma nothing reads, which the node passes
-        # through from `chroma`, is computed as well, where a node run together never asks for it.
+        # which shows in its own time and in a whole frame being made: the chroma nothing reads,
+        # which the node passes through from `chroma`, is computed with it, where a node run
+        # together never asks for it.
         core.num_threads = 1
         shuffles = [
             lambda x: core.std.ShufflePlanes(x, [0, 0, 0], vs.YUV),
@@ -885,15 +961,201 @@ class TiledTest(unittest.TestCase):
                 out = core.std.Invert(shuffle(node))
                 for n in range(2):
                     out.get_frame(n)
-                self.assertGreater(chroma.timings, 0)
-                # the same node with its plane in one output plane runs together with it
+                self.assertGreater(node.timings, 0)
+                self.assertEqual([member.node_name for member, _ in node.unit_members], ['Invert'])
+                # the same node with its plane in one output plane runs together with it, alone
                 src = noise(vs.YUV444P8, 64, 66)
                 chroma = core.std.Invert(src)
                 node = core.std.Invert(core.std.Merge(src, chroma, weight=[0, 1]), planes=[0])
                 out = core.std.Invert(core.std.ShufflePlanes(node, 0, vs.GRAY))
                 for n in range(2):
                     out.get_frame(n)
-                self.assertEqual(chroma.timings, 0)
+                self.assertEqual([node.timings, chroma.timings], [0, 0])
+                self.assertEqual(len(out.unit_members), 1)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_shared_node_without_a_cache_runs_together(self):
+        # SetVideoCache(clip, 0) takes away the cache that would compute a frame of a node once for
+        # all its readers, so a tree reading the node through all of them computes it once instead,
+        # as it does a node no mode is forced on. It shows from the outside the way it does in
+        # test_shared_node_nothing_reads_is_never_computed: never computed, where a frame of it
+        # would be computed in full.
+        src = noise(vs.YUV420P8, 64, 66)
+        shared = core.std.Invert(src)
+        core.std.SetVideoCache(shared, 0)
+        out = core.std.Merge(src, core.std.Merge(core.std.Minimum(shared), core.std.Maximum(shared)), weight=0)
+        self.assertIn(shared, out.tiled_plan())
+        for n in range(3):
+            self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(n)))
+        self.assertNeverComputed([shared], out)
+
+        def build(keep):
+            x = core.std.Invert(src)
+            core.std.SetVideoCache(x, 0)
+            x = keep(x)
+            return core.std.Merge(keep(core.std.Minimum(x)), keep(core.std.Maximum(x)))
+        self.assertSameAsWholeFrames(build)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_plan_lists_what_runs_together(self):
+        # VideoNode.tiled_plan plans a frame the way requesting it does, computing nothing: the
+        # filters running together, in the order they run and each with the frame it makes, which
+        # a frame map changes, and the frames requested instead, with why.
+        base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=66, length=4)
+        a = core.std.Invert(base)
+        b = core.std.Convolution(a[1:], matrix=CONV3)
+        c = core.std.Median(b)
+        plan = c.tiled_plan(1)
+        self.assertEqual([(node.node_name, frame, props_only) for node, frame, props_only in plan.nodes],
+                         [('Invert', 2, False), ('Trim', 1, False), ('Convolution', 1, False), ('Median', 1, False)])
+        for node in (a, b, c):
+            self.assertIn(node, plan)
+        self.assertNotIn(base, plan)
+        self.assertEqual([(node.node_name, frame, reason) for node, frame, reason in plan.externals], [('BlankClip', 2, 'not_tiled')])
+        self.assertEqual([plan.reason(base), plan.reason(base, 2), plan.reason(base, 1), plan.reason(a)], ['not_tiled', 'not_tiled', None, None])
+        # each plane with rings between the filters, the chroma planes in a single band
+        self.assertEqual(len(plan.planes), 3)
+        for band, ring_bytes in plan.planes:
+            self.assertGreater(band, 0)
+            self.assertGreater(ring_bytes, 0)
+        self.assertEqual([band for band, _ in plan.planes[1:]], [33, 33])
+        self.assertIn('requests BlankClip frame 2: not_tiled', str(plan))
+        # a filter alone has no rings, and only tiled filters have a plan
+        self.assertEqual(core.std.Invert(base).tiled_plan().planes, ((66, 0), (33, 0), (33, 0)))
+        self.assertIsNone(base.tiled_plan())
+        self.assertNeverComputed([base, a, b, c], c)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_plan_says_why_filters_do_not_run_together(self):
+        # Every way std filters keep a tiled filter out of the tree, by the name tiled_plan gives it.
+        base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=66, length=4)
+
+        def reason(out, node, n=0):
+            plan = out.tiled_plan(n)
+            self.assertNotIn(node, plan)
+            return plan.reason(node)
+
+        # read by a filter outside the tree as well, which has to stay, or by the tree at another
+        # frame
+        x = core.std.Invert(base)
+        outside = core.std.Maximum(x)
+        self.assertEqual(reason(core.std.Minimum(x), x), 'other_readers')
+        del outside
+        x = core.std.Invert(base)
+        self.assertEqual(reason(core.std.Merge(core.std.Minimum(x[:3]), core.std.Maximum(x[1:])), x), 'other_readers')
+        # an override keeping the cache
+        x = core.std.Invert(base)
+        core.std.SetVideoCache(x, 1)
+        self.assertEqual(reason(core.std.Median(x), x), 'cache_override')
+        # an input shorter than the output, which repeats its last frame
+        x = core.std.Invert(base[:2])
+        self.assertEqual(reason(core.std.Merge(core.std.Invert(base), x), x, 3), 'request_pattern')
+        # read whole, by FlipVertical, and so also for the other readers of a shared node, in
+        # either order
+        x = core.std.Invert(base)
+        self.assertEqual(reason(core.std.FlipVertical(x), x), 'whole_plane')
+        for flip_first in (True, False):
+            x = core.std.Invert(base)
+            readers = [core.std.FlipVertical(x), core.std.Median(x)]
+            if not flip_first:
+                readers.reverse()
+            self.assertEqual(reason(core.std.Merge(*readers), x), 'whole_plane')
+        # read through its first plane, as MaskedMerge's mask for subsampled chroma, and so also for
+        # another reader in the tree, in either order
+        x = core.std.Invert(base)
+        self.assertEqual(reason(core.std.MaskedMerge(base, core.std.Invert(base), x, first_plane=True), x), 'first_plane')
+        for mask_first in (True, False):
+            x = core.std.Invert(base)
+            readers = [core.std.MaskedMerge(base, core.std.Invert(base), x, first_plane=True), core.std.Median(x)]
+            if not mask_first:
+                readers.reverse()
+            self.assertEqual(reason(core.std.Merge(*readers), x), 'first_plane')
+        # a plane several planes of the output are made from
+        x = core.std.Convolution(core.std.BlankClip(format=vs.YUV444P8, width=64, height=66), matrix=CONV3)
+        self.assertEqual(reason(core.std.Invert(core.std.ShufflePlanes(x, [0, 0, 0], vs.YUV)), x), 'repeated_plane')
+        # a chain longer than one tree holds
+        chain = [base]
+        for _ in range(70):
+            chain.append(core.std.Invert(chain[-1]))
+        plan = chain[-1].tiled_plan()
+        self.assertEqual(len(plan.nodes), 64)
+        self.assertEqual(plan.reason(chain[-65]), 'node_limit')
+        # rings larger than one tree may hold: a 25-tap vertical convolution of 16384 float samples
+        # a row reads 2 MiB of rings, and a tree holds 5 MiB, so two of them
+        chain = [core.std.BlankClip(format=vs.GRAYS, width=16384, height=64)]
+        for _ in range(10):
+            chain.append(core.std.Convolution(chain[-1], matrix=[1] * 25, mode='v'))
+        plan = chain[-1].tiled_plan()
+        self.assertEqual(len(plan.nodes), 3)
+        self.assertEqual(plan.reason(chain[7]), 'ring_limit')
+        self.assertEqual(plan.planes, ((8, 4 * 2**20),))
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_ring_limit_cuts_where_the_rings_are_largest(self):
+        # One wide vertical convolution among many 3x3 filters raises the band of the whole plane,
+        # and every ring with it, past what a tree may hold although each would fit on its own. Its
+        # input has the largest ring: as a frame of its own it takes that halo from the band, and
+        # the rest of the tree fits at the band of the 3x3 filters. Frames made that way are the
+        # frames made whole.
+        def build(src, keep=lambda clip: clip):
+            below = src
+            for _ in range(31):
+                below = keep(core.std.Convolution(below, matrix=CONV3))
+            out = keep(core.std.Convolution(below, matrix=[1] * 25, mode='v'))
+            for _ in range(31):
+                out = keep(core.std.Convolution(out, matrix=CONV3))
+            return below, out
+
+        below, out = build(core.std.BlankClip(format=vs.GRAYS, width=3840, height=2160))
+        plan = out.tiled_plan()
+        self.assertEqual([(node.node_name, reason) for node, _, reason in plan.externals], [('Convolution', 'ring_limit')])
+        self.assertEqual(plan.reason(below), 'ring_limit')
+        self.assertEqual(len(plan.nodes), 32)
+        self.assertEqual(plan.planes[0][0], 2)
+        self.assertLessEqual(plan.planes[0][1], 5 * 2**20)
+        self.assertGreater(len(below.tiled_plan().nodes), 1)
+
+        # a quarter of the width takes a quarter of the rings, which fit
+        self.assertEqual([reason for _, _, reason in build(noise(vs.GRAYS, 960, 128, length=1))[1].tiled_plan().externals], ['not_tiled'])
+        self.assertSameAsWholeFrames(lambda keep: build(noise(vs.GRAYS, 16384, 64, length=1), keep)[1], frames=1)
+
+    def test_budgets_from_the_environment(self):
+        # VS_TILED_BAND_BUDGET and VS_TILED_RING_MEMORY replace the two cache budgets. The core
+        # reads them once, so every setting gets a process of its own, which plans 8 convolutions
+        # in a row with fusion on whatever this one runs with. Their 7 rings take 1024 bytes a row
+        # each: 128 KiB allows a band of 16 (2 x 16 x 7 KiB), the rings then holding 32 rows.
+        script = '\n'.join([
+            'import sys',
+            f'sys.path[:0] = {sys.path!r}',
+            'import vapoursynth as vs',
+            'chain = [vs.core.std.BlankClip(format=vs.GRAY8, width=1024, height=512)]',
+            'for _ in range(8):',
+            f'    chain.append(vs.core.std.Convolution(chain[-1], matrix={CONV3!r}))',
+            'plan = chain[-1].tiled_plan()',
+            'print(repr((len(plan.nodes), plan.planes, [reason for _, _, reason in plan.externals])))'])
+
+        def planned(**env):
+            run_env = {name: value for name, value in os.environ.items() if not name.startswith('VS_TILED_')}
+            result = subprocess.run([sys.executable, '-c', script], env=dict(run_env, **env), capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return ast.literal_eval(result.stdout.strip())
+
+        self.assertEqual(planned(), (8, ((16, 7 * 32 * 1024),), ['not_tiled']))
+        # no budget leaves the band at the halo, a large one takes it to its cap of 64
+        self.assertEqual(planned(VS_TILED_BAND_BUDGET='0'), (8, ((2, 7 * 4 * 1024),), ['not_tiled']))
+        self.assertEqual(planned(VS_TILED_BAND_BUDGET=str(2**20)), (8, ((64, 7 * 128 * 1024),), ['not_tiled']))
+        # rings over the budget: the deepest of the equal ones becomes a frame of its own
+        self.assertEqual(planned(VS_TILED_RING_MEMORY='200000'), (7, ((16, 6 * 32 * 1024),), ['ring_limit']))
+        # anything but digits is ignored
+        self.assertEqual(planned(VS_TILED_BAND_BUDGET='64K', VS_TILED_RING_MEMORY='-1'), (8, ((16, 7 * 32 * 1024),), ['not_tiled']))
+
+    @unittest.skipUnless(FUSION_DISABLED, 'VS_TILED_FUSION=0 only')
+    def test_plan_without_fusion(self):
+        base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=66)
+        x = core.std.Invert(base)
+        plan = core.std.Median(x).tiled_plan()
+        self.assertEqual([node.node_name for node, _, _ in plan.nodes], ['Median'])
+        self.assertEqual(plan.reason(x), 'fusion_disabled')
 
 
 if __name__ == '__main__':

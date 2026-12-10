@@ -2964,6 +2964,79 @@ cdef class RawNode(object):
                 funcs.freeNode(n)
 
 
+cdef class TiledPlan(object):
+    """What VideoNode.tiled_plan reports: the filters a frame of a tiled filter is computed
+    together with, and why the frames of the others are requested instead."""
+    cdef readonly VideoNode node
+    cdef readonly int frame
+    cdef readonly tuple nodes
+    cdef readonly tuple externals
+    cdef readonly tuple planes
+    # the nodes' pointers, which identify them whatever objects wrap them
+    cdef frozenset _fused
+    cdef tuple _external_ptrs
+
+    def __init__(self):
+        raise Error('Class cannot be instantiated directly')
+
+    def __contains__(self, other):
+        return isinstance(other, RawNode) and <uintptr_t>(<RawNode>other).node in self._fused
+
+    def reason(self, RawNode node not None, frame=None):
+        """Why a frame of node, or frame `frame` of it, is requested instead of computed in the
+        tree, None when none is."""
+        cdef uintptr_t ptr = <uintptr_t>node.node
+        for external_ptr, (_, external_frame, why) in zip(self._external_ptrs, self.externals):
+            if external_ptr == ptr and (frame is None or external_frame == frame):
+                return why
+        return None
+
+    def __str__(self):
+        lines = [f'Tiled plan for frame {self.frame} of {self.node.node_name}']
+        for node, frame, props_only in self.nodes:
+            lines.append(f'\tcomputes {node.node_name} frame {frame}' + (', properties only' if props_only else ''))
+        for node, frame, reason in self.externals:
+            lines.append(f'\trequests {node.node_name} frame {frame}: {reason}')
+        for plane, (band, ring_bytes) in enumerate(self.planes):
+            if band:
+                lines.append(f'\tplane {plane}: {band} rows at a time, {ring_bytes} bytes of rings')
+            else:
+                lines.append(f'\tplane {plane}: shared with a requested frame')
+        return '\n'.join(lines) + '\n'
+
+cdef TiledPlan createTiledPlan(VSMap *m, VideoNode root, int n):
+    cdef const VSAPI *funcs = root.funcs
+    cdef TiledPlan plan = TiledPlan.__new__(TiledPlan)
+    cdef int i
+    cdef VSNode *ptr
+    nodes = []
+    fused = []
+    externals = []
+    external_ptrs = []
+    planes = []
+    try:
+        for i in range(funcs.mapNumElements(m, b'nodes')):
+            ptr = funcs.mapGetNode(m, b'nodes', i, NULL)
+            fused.append(<uintptr_t>ptr)
+            nodes.append((createNode(ptr, funcs, root.core), funcs.mapGetInt(m, b'frames', i, NULL), bool(funcs.mapGetInt(m, b'props_only', i, NULL))))
+        for i in range(funcs.mapNumElements(m, b'externals')):
+            ptr = funcs.mapGetNode(m, b'externals', i, NULL)
+            external_ptrs.append(<uintptr_t>ptr)
+            externals.append((createNode(ptr, funcs, root.core), funcs.mapGetInt(m, b'external_frames', i, NULL), funcs.mapGetData(m, b'reasons', i, NULL).decode('utf-8')))
+        for i in range(funcs.mapNumElements(m, b'bands')):
+            planes.append((funcs.mapGetInt(m, b'bands', i, NULL), funcs.mapGetInt(m, b'ring_bytes', i, NULL)))
+    finally:
+        funcs.freeMap(m)
+    plan.node = root
+    plan.frame = n
+    plan.nodes = tuple(nodes)
+    plan.externals = tuple(externals)
+    plan.planes = tuple(planes)
+    plan._fused = frozenset(fused)
+    plan._external_ptrs = tuple(external_ptrs)
+    return plan
+
+
 cdef class VideoNode(RawNode):
     cdef const VSVideoInfo *vi
     cdef readonly VideoFormat format
@@ -3002,6 +3075,41 @@ cdef class VideoNode(RawNode):
         """Whether this node's frames live on the GPU, i.e. whether its filter was created with ffGPUOutput."""
         self.ensure_valid()
         return bool(self.funcs.getNodeResidency(self.node) == nrGPU)
+
+    def tiled_plan(self, int n = 0):
+        """Which filters frame n of this tiled filter would be computed together with, and why
+        the frames of the others would be requested instead, as a TiledPlan; None when this is
+        no tiled filter. Computes and requests nothing."""
+        self.ensure_valid_frame_number(n)
+        if self.funcs.getAPIVersion() != VAPOURSYNTH_API_VERSION:
+            raise Error('tiled_plan needs the core the module was built for')
+        cdef VSMap *m
+        with nogil:
+            m = self.funcs.getTiledPlan(self.node, n)
+        if m == NULL:
+            return None
+        return createTiledPlan(m, self, n)
+
+    @property
+    def unit_members(self):
+        """The filters that computed rows together with this tiled filter in its frames while
+        filter timing was on, whose time its timings count as its own, as (node, frames) tuples in
+        the order they first did: frames is in how many of its frames each did. Reset along with
+        timings."""
+        self.ensure_valid()
+        if self.funcs.getAPIVersion() != VAPOURSYNTH_API_VERSION:
+            raise Error('unit_members needs the core the module was built for')
+        cdef VSMap *m
+        with nogil:
+            m = self.funcs.getNodeUnitMembers(self.node)
+        cdef int i
+        members = []
+        try:
+            for i in range(self.funcs.mapNumElements(m, b'nodes')):
+                members.append((createNode(self.funcs.mapGetNode(m, b'nodes', i, NULL), self.funcs, self.core), self.funcs.mapGetInt(m, b'frames', i, NULL)))
+        finally:
+            self.funcs.freeMap(m)
+        return tuple(members)
 
     def set_output(self, int index = 0, VideoNode alpha = None, int alt_output = 0):
         self.ensure_valid()

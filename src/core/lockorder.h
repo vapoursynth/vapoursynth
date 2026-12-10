@@ -31,6 +31,7 @@ enum VSLockId {
     vsLockNodeCache,        /* VSNode::cacheMutex */
     vsLockLog,              /* VSCore::logMutex, never held while a handler runs */
     vsLockHandOff,          /* VSVulkanDevice::handOffLock */
+    vsLockNodeUnit,         /* VSNode::unitMutex, a leaf */
     vsLockCount
 };
 

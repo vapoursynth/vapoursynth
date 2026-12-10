@@ -992,6 +992,23 @@ static const VSMap *VS_CC getNodeCreationFunctionArguments(VSNode *node, int lev
     return node->getCreationFunctionArguments(level);
 }
 
+static VSMap *VS_CC getTiledPlan(VSNode *node, int n) VS_NOEXCEPT {
+    assert(node);
+    return explainTiledPlan(node, n);
+}
+
+static VSMap *VS_CC getNodeUnitMembers(VSNode *node) VS_NOEXCEPT {
+    assert(node);
+    VSMap *out = vs_internal_vsapi.createMap();
+    vs_internal_vsapi.mapSetEmpty(out, "nodes", ptVideoNode);
+    vs_internal_vsapi.mapSetEmpty(out, "frames", ptInt);
+    for (const auto &member : node->getUnitMembers()) {
+        vs_internal_vsapi.mapSetNode(out, "nodes", member.first, maAppend);
+        vs_internal_vsapi.mapSetInt(out, "frames", member.second, maAppend);
+    }
+    return out;
+}
+
 static const char *VS_CC getNodeName(VSNode *node) VS_NOEXCEPT {
     assert(node);
     return node->getName().c_str();
@@ -1206,7 +1223,9 @@ const VSAPI vs_internal_vsapi = {
     &getNodeCreationFunctionName,
     &getNodeCreationPluginID,
     &getNodeCreationPluginNS,
-    &getNodeCreationFunctionArguments
+    &getNodeCreationFunctionArguments,
+    &getTiledPlan,
+    &getNodeUnitMembers
 };
 
 //////////////////////////////////////////
