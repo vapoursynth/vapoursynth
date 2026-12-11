@@ -437,6 +437,85 @@ bool is_shifted(const zimg_image_format &fmt) {
 }
 
 
+template <class T, class Table>
+void lookup_enum_str(const VSMap *map, const char *key, const Table &enum_table, std::optional<T> *out, const VSAPI *vsapi) {
+    if (vsapi->mapNumElements(map, key) > 0) {
+        const char *enum_str = propGetScalar<const char *>(map, key, vsapi);
+        if (const auto *value = findEnum(enum_table, enum_str))
+            *out = static_cast<T>(*value);
+        else
+            throw std::runtime_error{ "bad value: "s + key };
+    }
+}
+
+template <class T, class Table>
+void lookup_enum(const VSMap *map, const char *key, const Table &enum_table, std::optional<T> *out, const VSAPI *vsapi) {
+    if (vsapi->mapNumElements(map, key) > 0) {
+        *out = static_cast<T>(propGetScalar<int>(map, key, vsapi));
+    } else {
+        std::string altkey = std::string{ key } + "_s";
+        lookup_enum_str(map, altkey.c_str(), enum_table, out, vsapi);
+    }
+}
+
+template <class T, class Table>
+bool lookup_enum_str_opt(const VSMap *map, const char *key, const Table &enum_table, T *out, const VSAPI *vsapi) {
+    std::optional<T> opt;
+    lookup_enum_str(map, key, enum_table, &opt, vsapi);
+    if (opt.has_value())
+        *out = opt.value();
+    return opt.has_value();
+}
+
+template <class T>
+void apply_if_present(const std::optional<int> &in, T *out) {
+    if (in.has_value())
+        *out = static_cast<T>(in.value());
+}
+
+void set_frame_params(const ResizeColourParams &params, zimg_image_format *format) {
+    apply_if_present(params.matrix, &format->matrix_coefficients);
+    apply_if_present(params.transfer, &format->transfer_characteristics);
+    apply_if_present(params.primaries, &format->color_primaries);
+    apply_if_present(params.range, &format->pixel_range);
+    apply_if_present(params.chromaloc, &format->chroma_location);
+}
+
+void set_dst_colorspace(const zimg_image_format &src_format, zimg_image_format *dst_format, const ResizeColourParams &params) {
+    // Avoid copying matrix coefficients when restricted by color family.
+    if (dst_format->matrix_coefficients != ZIMG_MATRIX_RGB)
+        dst_format->matrix_coefficients = src_format.matrix_coefficients;
+
+    dst_format->transfer_characteristics = src_format.transfer_characteristics;
+    dst_format->color_primaries = src_format.color_primaries;
+
+    // Avoid propagating source pixel range and chroma location if color family changes.
+    if (dst_format->color_family == src_format.color_family) {
+        dst_format->pixel_range = src_format.pixel_range;
+
+        if (dst_format->color_family == ZIMG_COLOR_YUV &&
+            (dst_format->subsample_w || dst_format->subsample_h) &&
+            (src_format.subsample_w || src_format.subsample_h))
+        {
+            dst_format->chroma_location = src_format.chroma_location;
+        }
+    }
+
+    dst_format->field_parity = src_format.field_parity;
+    set_frame_params(params, dst_format);
+}
+
+/* The words for a pair of colorspaces zimg finds no conversion between, which name the
+   resolved values so the reader can see which one is missing. */
+std::string colorspace_error_message(const vszimgxx::zerror &e, const zimg_image_format &src_format, const zimg_image_format &dst_format) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "Resize error %d: %s (%d/%d/%d => %d/%d/%d). May need to specify additional colorspace parameters.",
+        e.code, e.msg, src_format.matrix_coefficients, src_format.transfer_characteristics, src_format.color_primaries,
+        dst_format.matrix_coefficients, dst_format.transfer_characteristics, dst_format.color_primaries);
+    return buf;
+}
+
+
 enum class FieldOp {
     NONE,
     DEINTERLACE,
@@ -461,14 +540,6 @@ struct vszimg_userdata {
 
 
 class vszimg {
-    struct frame_params {
-        std::optional<zimg_matrix_coefficients_e> matrix;
-        std::optional<zimg_transfer_characteristics_e> transfer;
-        std::optional<zimg_color_primaries_e> primaries;
-        std::optional<zimg_pixel_range_e> range;
-        std::optional<zimg_chroma_location_e> chromaloc;
-    };
-
     struct graph_data {
         vszimgxx::FilterGraph graph;
         zimg_image_format src_format;
@@ -489,48 +560,11 @@ class vszimg {
     VSVideoInfo m_vi{};
 
     vszimgxx::zfilter_graph_builder_params m_params;
-    double m_src_left = NAN, m_src_top = NAN, m_src_width = NAN, m_src_height = NAN; // Propagated to zimage_format.
+    double m_window[4] = { NAN, NAN, NAN, NAN }; // src_left, src_top, src_width, src_height; propagated to zimage_format.
 
-    frame_params m_frame_params;
-    frame_params m_frame_params_in;
+    ResizeColourArgs m_colour_args;
 
     FieldOp m_field_op = FieldOp::NONE;
-
-    template <class T, class Table>
-    static void lookup_enum_str(const VSMap *map, const char *key, const Table &enum_table, std::optional<T> *out, const VSAPI *vsapi) {
-        if (vsapi->mapNumElements(map, key) > 0) {
-            const char *enum_str = propGetScalar<const char *>(map, key, vsapi);
-            if (const auto *value = findEnum(enum_table, enum_str))
-                *out = static_cast<T>(*value);
-            else
-                throw std::runtime_error{ "bad value: "s + key };
-        }
-    }
-
-    template <class T, class Map>
-    static void lookup_enum(const VSMap *map, const char *key, const Map &enum_table, std::optional<T> *out, const VSAPI *vsapi) {
-        if (vsapi->mapNumElements(map, key) > 0) {
-            *out = static_cast<T>(propGetScalar<int>(map, key, vsapi));
-        } else {
-            std::string altkey = std::string{ key } + "_s";
-            lookup_enum_str(map, altkey.c_str(), enum_table, out, vsapi);
-        }
-    }
-
-    template <class T, class Map>
-    static bool lookup_enum_str_opt(const VSMap *map, const char *key, const Map &enum_table, T *out, const VSAPI *vsapi) {
-        std::optional<T> opt;
-        lookup_enum_str(map, key, enum_table, &opt, vsapi);
-        if (opt.has_value())
-            *out = opt.value();
-        return opt.has_value();
-    }
-
-    template <class T>
-    static void propagate_if_present(const std::optional<T> &in, T *out) {
-        if (in.has_value())
-            *out = in.value();
-    }
 
     vszimg(const VSMap *in, void *userData, VSCore *core, const VSAPI *vsapi)
     {
@@ -556,76 +590,17 @@ class vszimg {
                 m_vi.format = node_vi.format;
             }
 
-            lookup_enum(in, "matrix", resizeMatrixTable, &m_frame_params.matrix, vsapi);
-            lookup_enum(in, "transfer", resizeTransferTable, &m_frame_params.transfer, vsapi);
-            lookup_enum(in, "primaries", resizePrimariesTable, &m_frame_params.primaries, vsapi);
-            lookup_enum(in, "range", resizeRangeTable, &m_frame_params.range, vsapi);
-            lookup_enum(in, "chromaloc", resizeChromaLocTable, &m_frame_params.chromaloc, vsapi);
+            readResizeColourArgs(in, &m_colour_args, vsapi);
+            readResizeGraphParams(in, u.filter, &m_params, vsapi);
 
-            lookup_enum(in, "matrix_in", resizeMatrixTable, &m_frame_params_in.matrix, vsapi);
-            lookup_enum(in, "transfer_in", resizeTransferTable, &m_frame_params_in.transfer, vsapi);
-            lookup_enum(in, "primaries_in", resizePrimariesTable, &m_frame_params_in.primaries, vsapi);
-            lookup_enum(in, "range_in", resizeRangeTable, &m_frame_params_in.range, vsapi);
-            lookup_enum(in, "chromaloc_in", resizeChromaLocTable, &m_frame_params_in.chromaloc, vsapi);
-
-            m_params.cpu_type = ZIMG_CPU_AUTO_64B;
-            m_params.allow_approximate_gamma = propGetScalarDef<int>(in, "approximate_gamma", 1, vsapi);
-#if ZIMG_API_VERSION >= ZIMG_MAKE_API_VERSION(2, 5)
-            m_params.chromatic_adaptation = propGetScalarDef<int>(in, "chromatic_adaptation", 1, vsapi);
-#endif
-            m_params.resample_filter = u.filter;
-            m_params.filter_param_a = propGetScalarDef<double>(in, "filter_param_a", m_params.filter_param_a, vsapi);
-            m_params.filter_param_b = propGetScalarDef<double>(in, "filter_param_b", m_params.filter_param_b, vsapi);
-
-            if (lookup_enum_str_opt(in, "resample_filter_uv", g_resample_filter_table, &m_params.resample_filter_uv, vsapi)) {
-                m_params.filter_param_a_uv = propGetScalarDef<double>(in, "filter_param_a_uv", m_params.filter_param_a_uv, vsapi);
-                m_params.filter_param_b_uv = propGetScalarDef<double>(in, "filter_param_b_uv", m_params.filter_param_b_uv, vsapi);
-            } else {
-                m_params.resample_filter_uv = m_params.resample_filter;
-                m_params.filter_param_a_uv = m_params.filter_param_a;
-                m_params.filter_param_b_uv = m_params.filter_param_b;
-            }
-
-            lookup_enum_str_opt(in, "dither_type", g_dither_type_table, &m_params.dither_type, vsapi);
-            lookup_enum_str_opt(in, "cpu_type", g_cpu_type_table, &m_params.cpu_type, vsapi);
-
-            /* AUTO_64B does not select an ISA, it tells zimg it may assume 64-byte aligned
-               strides. VSFrame::alignment only reaches 64 on AVX-512 hardware; below that
-               frames are 32-byte aligned and the promise is false, so zimg's own
-               check_alignment fires on any stride that is an odd multiple of 32. Release
-               builds compile that assertion out, which is why the mismatch went unseen.
-               Promise only what the frames actually provide; the ISA is still auto-detected
-               either way. An explicit auto64 is clamped for the same reason -- it is a claim
-               about our frames, not a request the caller can make true. */
-            if (m_params.cpu_type == ZIMG_CPU_AUTO_64B && VSFrame::alignment < 64)
-                m_params.cpu_type = ZIMG_CPU_AUTO;
-
-            m_src_left = propGetScalarDef<double>(in, "src_left", NAN, vsapi);
-            m_src_top = propGetScalarDef<double>(in, "src_top", NAN, vsapi);
-            m_src_width = propGetScalarDef<double>(in, "src_width", NAN, vsapi);
-            m_src_height = propGetScalarDef<double>(in, "src_height", NAN, vsapi);
-            m_params.nominal_peak_luminance = propGetScalarDef<double>(in, "nominal_luminance", NAN, vsapi);
+            m_window[0] = propGetScalarDef<double>(in, "src_left", NAN, vsapi);
+            m_window[1] = propGetScalarDef<double>(in, "src_top", NAN, vsapi);
+            m_window[2] = propGetScalarDef<double>(in, "src_width", NAN, vsapi);
+            m_window[3] = propGetScalarDef<double>(in, "src_height", NAN, vsapi);
 
             // Basic compatibility check.
-            if (isConstantVideoFormat(&node_vi) && isConstantVideoFormat(&m_vi)) {
-                vszimgxx::zimage_format src_format, dst_format;
-
-                src_format.width = node_vi.width;
-                src_format.height = node_vi.height;
-                dst_format.width = m_vi.width;
-                dst_format.height = m_vi.height;
-
-                translate_vsformat(&node_vi.format, &src_format, vsapi);
-                translate_vsformat(&m_vi.format, &dst_format, vsapi);
-
-                if ((dst_format.color_family == ZIMG_COLOR_YUV || dst_format.color_family == ZIMG_COLOR_GREY)
-                    && dst_format.matrix_coefficients == ZIMG_MATRIX_UNSPECIFIED
-                    && src_format.color_family != ZIMG_COLOR_YUV
-                    && src_format.color_family != ZIMG_COLOR_GREY
-                    && !m_frame_params.matrix.has_value()) {
-                    throw std::runtime_error{ "Matrix must be specified when converting to YUV or GRAY from RGB" };
-                }
-            }
+            if (isConstantVideoFormat(&node_vi) && isConstantVideoFormat(&m_vi))
+                checkResizeConversion(node_vi.format, m_vi.format, m_colour_args, vsapi);
         } catch (...) {
             freeResources(core, vsapi);
             throw;
@@ -652,75 +627,29 @@ class vszimg {
         return *data_ptr;
     }
 
-    void set_frame_params(const frame_params &params, zimg_image_format *format) {
-        propagate_if_present(params.matrix, &format->matrix_coefficients);
-        propagate_if_present(params.transfer, &format->transfer_characteristics);
-        propagate_if_present(params.primaries, &format->color_primaries);
-        propagate_if_present(params.range, &format->pixel_range);
-        propagate_if_present(params.chromaloc, &format->chroma_location);
-    }
-
-    void set_dst_colorspace(const zimg_image_format &src_format, zimg_image_format *dst_format) {
-        // Avoid copying matrix coefficients when restricted by color family.
-        if (dst_format->matrix_coefficients != ZIMG_MATRIX_RGB)
-            dst_format->matrix_coefficients = src_format.matrix_coefficients;
-
-        dst_format->transfer_characteristics = src_format.transfer_characteristics;
-        dst_format->color_primaries = src_format.color_primaries;
-
-        // Avoid propagating source pixel range and chroma location if color family changes.
-        if (dst_format->color_family == src_format.color_family) {
-            dst_format->pixel_range = src_format.pixel_range;
-
-            if (dst_format->color_family == ZIMG_COLOR_YUV &&
-                (dst_format->subsample_w || dst_format->subsample_h) &&
-                (src_format.subsample_w || src_format.subsample_h))
-            {
-                dst_format->chroma_location = src_format.chroma_location;
-            }
-        }
-
-        dst_format->field_parity = src_format.field_parity;
-        set_frame_params(m_frame_params, dst_format);
-    }
-
     const VSFrame *real_get_frame(const VSFrame *src_frame, VSCore *core, const VSAPI *vsapi) {
         VSFrame *dst_frame = nullptr;
-        vszimgxx::zimage_format src_format, dst_format;
+        ResizeFrameFormats formats;
+        zimg_image_format &src_format = formats.src;
+        zimg_image_format &dst_format = formats.dst;
 
         try {
             const VSMap *src_props = vsapi->getFramePropertiesRO(src_frame);
             const VSVideoFormat *src_vsformat = vsapi->getVideoFrameFormat(src_frame);
             const VSVideoFormat *dst_vsformat = (m_vi.format.colorFamily != cfUndefined) ? &m_vi.format : src_vsformat;
 
-            src_format.width = vsapi->getFrameWidth(src_frame, 0);
-            src_format.height = vsapi->getFrameHeight(src_frame, 0);
-            dst_format.width = m_vi.width ? static_cast<unsigned>(m_vi.width) : src_format.width;
-            dst_format.height = m_vi.height ? static_cast<unsigned>(m_vi.height) : src_format.height;
+            const unsigned src_width = vsapi->getFrameWidth(src_frame, 0);
+            const unsigned src_height = vsapi->getFrameHeight(src_frame, 0);
+            resolveResizeFrameFormats(*src_vsformat, src_width, src_height, *dst_vsformat,
+                m_vi.width ? static_cast<unsigned>(m_vi.width) : src_width,
+                m_vi.height ? static_cast<unsigned>(m_vi.height) : src_height,
+                m_window, m_colour_args, src_props, m_field_op == FieldOp::DEINTERLACE, &formats, vsapi);
 
-            src_format.active_region.left = m_src_left;
-            src_format.active_region.top = m_src_top;
-            src_format.active_region.width = m_src_width;
-            src_format.active_region.height = m_src_height;
+            const bool interlaced = formats.interlaced;
+            if (m_field_op == FieldOp::DEINTERLACE && (interlaced || src_format.field_parity == ZIMG_FIELD_PROGRESSIVE))
+                vsapi->logMessage(mtFatal, "expected _Field when bobbing", core);
 
-            translate_vsformat(src_vsformat, &src_format, vsapi);
-            translate_vsformat(dst_vsformat, &dst_format, vsapi);
-
-            bool interlaced = false;
-
-            set_frame_params(m_frame_params_in, &src_format);
-            import_frame_props(src_props, &src_format, &interlaced, vsapi);
-            set_dst_colorspace(src_format, &dst_format);
-
-            if (m_field_op == FieldOp::DEINTERLACE) {
-                if (interlaced || src_format.field_parity == ZIMG_FIELD_PROGRESSIVE)
-                    vsapi->logMessage(mtFatal, "expected _Field when bobbing", core);
-
-                dst_format.height = src_format.height * 2;
-                dst_format.field_parity = ZIMG_FIELD_PROGRESSIVE;
-            }
-
-            if (src_format == dst_format && isSameVideoFormat(src_vsformat, dst_vsformat) && !is_shifted(src_format)) {
+            if (formats.passthrough) {
                 VSFrame *clone = vsapi->copyFrame(src_frame, core);
                 export_frame_props(dst_format, vsapi->getFramePropertiesRW(clone), vsapi);
                 return clone;
@@ -730,8 +659,8 @@ class vszimg {
             dst_frame = vsapi->newVideoFrame(dst_vsformat, dst_format.width, dst_format.height, src_frame, core);
 
             if (interlaced) {
-                vszimgxx::zimage_format src_format_t = src_format;
-                vszimgxx::zimage_format dst_format_t = dst_format;
+                zimg_image_format src_format_t = src_format;
+                zimg_image_format dst_format_t = dst_format;
 
                 src_format_t.height /= 2;
                 dst_format_t.height /= 2;
@@ -740,8 +669,8 @@ class vszimg {
                 dst_format_t.field_parity = ZIMG_FIELD_TOP;
                 std::shared_ptr<graph_data> graph_t = get_graph_data(src_format_t, dst_format_t);
 
-                vszimgxx::zimage_format src_format_b = src_format_t;
-                vszimgxx::zimage_format dst_format_b = dst_format_t;
+                zimg_image_format src_format_b = src_format_t;
+                zimg_image_format dst_format_b = dst_format_t;
                 src_format_b.field_parity = ZIMG_FIELD_BOTTOM;
                 dst_format_b.field_parity = ZIMG_FIELD_BOTTOM;
                 std::shared_ptr<graph_data> graph_b = get_graph_data(src_format_b, dst_format_b);
@@ -783,7 +712,7 @@ class vszimg {
                 /* A field keeps its frame's _SARNum and _SARDen, so the frame made from it
                    compares with that frame, which has twice the field's rows, and it is a
                    frame now, no longer a field. */
-                vszimgxx::zimage_format frame_format = src_format;
+                zimg_image_format frame_format = src_format;
                 frame_format.height *= 2;
                 frame_format.active_region.height *= 2;
                 propagate_sar(src_props, dst_props, frame_format, dst_format, vsapi);
@@ -796,16 +725,10 @@ class vszimg {
         } catch (const vszimgxx::zerror &e) {
             vsapi->freeFrame(dst_frame);
 
-            if (e.code == ZIMG_ERROR_NO_COLORSPACE_CONVERSION) {
-                char buf[256];
-
-                snprintf(buf, sizeof(buf), "Resize error %d: %s (%d/%d/%d => %d/%d/%d). May need to specify additional colorspace parameters.",
-                    e.code, e.msg, src_format.matrix_coefficients, src_format.transfer_characteristics, src_format.color_primaries,
-                    dst_format.matrix_coefficients, dst_format.transfer_characteristics, dst_format.color_primaries);
-                throw std::runtime_error{ buf };
-            } else {
+            if (e.code == ZIMG_ERROR_NO_COLORSPACE_CONVERSION)
+                throw std::runtime_error{ colorspace_error_message(e, src_format, dst_format) };
+            else
                 throw;
-            }
         } catch (...) {
             vsapi->freeFrame(dst_frame);
             throw;
@@ -881,7 +804,7 @@ public:
                    -- a kernel the driver would not compile, VRAM exhausted -- has already
                    set the error, and calling that unimplemented would send the reader
                    after an argument rather than the device. */
-                if (!createGPUResize(in, out, kernelName, u.op == FieldOp::DEINTERLACE, core, vsapi, decline) &&
+                if (!createGPUResize(in, out, kernelName, u.filter, u.op == FieldOp::DEINTERLACE, core, vsapi, decline) &&
                         !vsapi->mapGetError(out))
                     vsapi->mapSetError(out, ("Resize: "s + decline +
                         ", which the GPU path does not implement; insert GPUDownload to resize on the CPU").c_str());
@@ -959,6 +882,160 @@ fail:
 }
 
 } // namespace
+
+
+void readResizeColourArgs(const VSMap *in, ResizeColourArgs *args, const VSAPI *vsapi) {
+    lookup_enum(in, "matrix", resizeMatrixTable, &args->out.matrix, vsapi);
+    lookup_enum(in, "transfer", resizeTransferTable, &args->out.transfer, vsapi);
+    lookup_enum(in, "primaries", resizePrimariesTable, &args->out.primaries, vsapi);
+    lookup_enum(in, "range", resizeRangeTable, &args->out.range, vsapi);
+    lookup_enum(in, "chromaloc", resizeChromaLocTable, &args->out.chromaloc, vsapi);
+
+    lookup_enum(in, "matrix_in", resizeMatrixTable, &args->in.matrix, vsapi);
+    lookup_enum(in, "transfer_in", resizeTransferTable, &args->in.transfer, vsapi);
+    lookup_enum(in, "primaries_in", resizePrimariesTable, &args->in.primaries, vsapi);
+    lookup_enum(in, "range_in", resizeRangeTable, &args->in.range, vsapi);
+    lookup_enum(in, "chromaloc_in", resizeChromaLocTable, &args->in.chromaloc, vsapi);
+}
+
+void readResizeGraphParams(const VSMap *in, zimg_resample_filter_e filter, zimg_graph_builder_params *params, const VSAPI *vsapi) {
+    zimg_graph_builder_params_default(params, ZIMG_API_VERSION);
+    params->cpu_type = ZIMG_CPU_AUTO_64B;
+    params->allow_approximate_gamma = propGetScalarDef<int>(in, "approximate_gamma", 1, vsapi);
+#if ZIMG_API_VERSION >= ZIMG_MAKE_API_VERSION(2, 5)
+    params->chromatic_adaptation = propGetScalarDef<int>(in, "chromatic_adaptation", 1, vsapi);
+#endif
+    params->resample_filter = filter;
+    params->filter_param_a = propGetScalarDef<double>(in, "filter_param_a", params->filter_param_a, vsapi);
+    params->filter_param_b = propGetScalarDef<double>(in, "filter_param_b", params->filter_param_b, vsapi);
+
+    if (lookup_enum_str_opt(in, "resample_filter_uv", g_resample_filter_table, &params->resample_filter_uv, vsapi)) {
+        params->filter_param_a_uv = propGetScalarDef<double>(in, "filter_param_a_uv", params->filter_param_a_uv, vsapi);
+        params->filter_param_b_uv = propGetScalarDef<double>(in, "filter_param_b_uv", params->filter_param_b_uv, vsapi);
+    } else {
+        params->resample_filter_uv = params->resample_filter;
+        params->filter_param_a_uv = params->filter_param_a;
+        params->filter_param_b_uv = params->filter_param_b;
+    }
+
+    lookup_enum_str_opt(in, "dither_type", g_dither_type_table, &params->dither_type, vsapi);
+    lookup_enum_str_opt(in, "cpu_type", g_cpu_type_table, &params->cpu_type, vsapi);
+
+    /* AUTO_64B does not select an ISA, it tells zimg it may assume 64-byte aligned
+       strides. VSFrame::alignment only reaches 64 on AVX-512 hardware; below that
+       frames are 32-byte aligned and the promise is false, so zimg's own
+       check_alignment fires on any stride that is an odd multiple of 32. Release
+       builds compile that assertion out, which is why the mismatch went unseen.
+       Promise only what the frames actually provide; the ISA is still auto-detected
+       either way. An explicit auto64 is clamped for the same reason -- it is a claim
+       about our frames, not a request the caller can make true. */
+    if (params->cpu_type == ZIMG_CPU_AUTO_64B && VSFrame::alignment < 64)
+        params->cpu_type = ZIMG_CPU_AUTO;
+
+    params->nominal_peak_luminance = propGetScalarDef<double>(in, "nominal_luminance", NAN, vsapi);
+}
+
+void checkResizeConversion(const VSVideoFormat &src, const VSVideoFormat &dst, const ResizeColourArgs &args, const VSAPI *vsapi) {
+    vszimgxx::zimage_format src_format, dst_format;
+    translate_vsformat(&src, &src_format, vsapi);
+    translate_vsformat(&dst, &dst_format, vsapi);
+
+    if ((dst_format.color_family == ZIMG_COLOR_YUV || dst_format.color_family == ZIMG_COLOR_GREY)
+        && dst_format.matrix_coefficients == ZIMG_MATRIX_UNSPECIFIED
+        && src_format.color_family != ZIMG_COLOR_YUV
+        && src_format.color_family != ZIMG_COLOR_GREY
+        && !args.out.matrix.has_value()) {
+        throw std::runtime_error{ "Matrix must be specified when converting to YUV or GRAY from RGB" };
+    }
+}
+
+void resolveResizeFrameFormats(const VSVideoFormat &srcFmt, unsigned srcW, unsigned srcH,
+    const VSVideoFormat &dstFmt, unsigned dstW, unsigned dstH, const double window[4],
+    const ResizeColourArgs &args, const VSMap *props, bool deinterlace,
+    ResizeFrameFormats *out, const VSAPI *vsapi) {
+    zimg_image_format &src_format = out->src;
+    zimg_image_format &dst_format = out->dst;
+    zimg_image_format_default(&src_format, ZIMG_API_VERSION);
+    zimg_image_format_default(&dst_format, ZIMG_API_VERSION);
+
+    src_format.width = srcW;
+    src_format.height = srcH;
+    dst_format.width = dstW;
+    dst_format.height = dstH;
+
+    src_format.active_region.left = window[0];
+    src_format.active_region.top = window[1];
+    src_format.active_region.width = window[2];
+    src_format.active_region.height = window[3];
+
+    translate_vsformat(&srcFmt, &src_format, vsapi);
+    translate_vsformat(&dstFmt, &dst_format, vsapi);
+
+    bool interlaced = false;
+
+    set_frame_params(args.in, &src_format);
+    import_frame_props(props, &src_format, &interlaced, vsapi);
+    set_dst_colorspace(src_format, &dst_format, args.out);
+
+    if (deinterlace) {
+        dst_format.height = src_format.height * 2;
+        dst_format.field_parity = ZIMG_FIELD_PROGRESSIVE;
+    }
+
+    out->interlaced = interlaced;
+    out->passthrough = src_format == dst_format && isSameVideoFormat(&srcFmt, &dstFmt) && !is_shifted(src_format);
+}
+
+void exportResizeFrameProps(const zimg_image_format &dst, VSMap *props, const VSAPI *vsapi) {
+    export_frame_props(dst, props, vsapi);
+}
+
+std::string ResizeFormatCheck::check(const ResizeFrameFormats &formats) {
+    const zimg_image_format &src_format = formats.src;
+    const zimg_image_format &dst_format = formats.dst;
+
+    /* Building the graph is the whole check: zimg validates the formats and finds the
+       colorspace path while it builds, and nothing else would answer exactly as it does. */
+    auto accept = [&](const zimg_image_format &src, const zimg_image_format &dst) {
+        Accepted &slot = accepted[src.field_parity == ZIMG_FIELD_TOP ? 1 : src.field_parity == ZIMG_FIELD_BOTTOM ? 2 : 0];
+        if (slot.valid && slot.src == src && slot.dst == dst)
+            return;
+        slot.valid = false;
+        vszimgxx::FilterGraph::build(src, dst, &params);
+        slot.src = src;
+        slot.dst = dst;
+        slot.valid = true;
+    };
+
+    try {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (formats.interlaced) {
+            zimg_image_format src_format_t = src_format;
+            zimg_image_format dst_format_t = dst_format;
+            src_format_t.height /= 2;
+            dst_format_t.height /= 2;
+            src_format_t.field_parity = ZIMG_FIELD_TOP;
+            dst_format_t.field_parity = ZIMG_FIELD_TOP;
+            accept(src_format_t, dst_format_t);
+
+            zimg_image_format src_format_b = src_format_t;
+            zimg_image_format dst_format_b = dst_format_t;
+            src_format_b.field_parity = ZIMG_FIELD_BOTTOM;
+            dst_format_b.field_parity = ZIMG_FIELD_BOTTOM;
+            accept(src_format_b, dst_format_b);
+        } else {
+            accept(src_format, dst_format);
+        }
+    } catch (const vszimgxx::zerror &e) {
+        /* Worded as the scalar path's frame errors are. */
+        if (e.code == ZIMG_ERROR_NO_COLORSPACE_CONVERSION)
+            return std::string("Resize error: ") + colorspace_error_message(e, src_format, dst_format);
+        return "Resize error " + std::to_string(e.code) + ": " + e.msg;
+    } catch (const std::exception &e) {
+        return std::string("Resize error: ") + e.what();
+    }
+    return {};
+}
 
 
 void resizeInitialize(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {

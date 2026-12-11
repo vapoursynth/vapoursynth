@@ -714,19 +714,24 @@ def run_gpu():
         failures.append("white patch no adaptation  [gpu %r scalar %r declined=%r]" % (wr, ws, wd))
 
     # An interleaved frame whose height cannot split into whole fields per plane is a
-    # per-frame error, not a wrong picture.
+    # per-frame error, not a wrong picture -- the scalar path's own, in its words.
     planes = noise_planes(core.get_video_format(vs.YUV420P8), 640, 358, seed=59)
     planes = [np.ascontiguousarray(p, np.uint8).astype(np.float64) for p in planes]
     clip = make_clip(planes, vs.YUV420P8).std.SetFrameProps(_FieldBased=2)
-    try:
-        core.std.GPUDownload(core.resize.Bicubic(core.std.GPUUpload(clip), width=1280, height=716)).get_frame(0)
-        results.append(("interlaced odd height refuses", float("nan"), None, False))
-        failures.append("interlaced odd height refuses  [no error raised]")
-    except vs.Error as e:
-        ok = "divide" in str(e)
-        results.append(("interlaced odd height refuses", float("inf"), None, ok))
-        if not ok:
-            failures.append("interlaced odd height refuses  [wrong message: %s]" % e)
+
+    def first_error(node):
+        try:
+            node.get_frame(0)
+            return None
+        except vs.Error as e:
+            return " ".join(str(e).split())
+
+    gerr = first_error(core.std.GPUDownload(core.resize.Bicubic(core.std.GPUUpload(clip), width=1280, height=716)))
+    serr = first_error(core.resize.Bicubic(clip, width=1280, height=716))
+    ok = gerr is not None and gerr == serr
+    results.append(("interlaced odd height refuses", float("inf") if ok else float("nan"), None, ok))
+    if not ok:
+        failures.append("interlaced odd height refuses  [gpu %r scalar %r]" % (gerr, serr))
 
     width = max(len(r[0]) for r in results)
     for label, db, maxd, ok in results:
@@ -801,6 +806,27 @@ def run_audit():
         if not ok:
             failures.append(label)
 
+    def same_error(label, clip, **kw):
+        """What the scalar path refuses, the GPU path refuses in the same words and without
+        declining: both resolve the formats with the same code and ask zimg about them, so
+        pointing the reader at GPUDownload would only lead to the same error."""
+        errs = []
+        with LogCatcher() as log:
+            for gpu in (False, True):
+                try:
+                    if gpu:
+                        core.std.GPUDownload(core.resize.Bicubic(core.std.GPUUpload(clip), **kw)).get_frame(0)
+                    else:
+                        core.resize.Bicubic(clip, **kw).get_frame(0)
+                    errs.append(None)
+                except vs.Error as e:
+                    errs.append(" ".join(str(e).split()))
+            d = log.declines()
+        ok = errs[0] is not None and errs[0] == errs[1] and not d
+        print(f"  {label:<48}  {'ok' if ok else 'FAIL  scalar %r gpu %r declines=%r' % (errs[0], errs[1], d)}")
+        if not ok:
+            failures.append(label)
+
     g8 = core.std.BlankClip(format=vs.GRAY8, width=640, height=360, length=1)
     gs = core.std.BlankClip(format=vs.GRAYS, width=640, height=360, length=1)
     y8 = core.std.BlankClip(format=vs.YUV420P8, width=640, height=360, length=1)
@@ -813,10 +839,16 @@ def run_audit():
     # the GPU path implements; it used to be refused along with the whole colour argument set.
     handled("transfer_in alone", rgbs, transfer_in_s="709")
     handled("primaries_in alone", rgbs, primaries_in_s="709")
-    refuses("gray transfer no RGB", gs, "pass through RGB",
-            transfer_in_s="709", transfer_s="linear")
-    refuses("32 bit integer", core.std.BlankClip(format=core.query_video_format(
-        vs.GRAY, vs.INTEGER, 32).id, width=64, height=64, length=1), "wider than 16 bit")
+    # A grey clip converts its transfer through RGB and back into its own matrix, as zimg
+    # does, so it needs one; without, both paths fail the frame with zimg's words.
+    same_error("gray transfer no matrix", gs, transfer_in_s="709", transfer_s="linear")
+    handled("gray transfer with matrix", gs, matrix_in_s="709", transfer_in_s="709",
+            transfer_s="linear")
+    same_error("32 bit integer", core.std.BlankClip(format=core.query_video_format(
+        vs.GRAY, vs.INTEGER, 32).id, width=64, height=64, length=1))
+    same_error("stale YUV matrix tag on RGB", rgbs.std.SetFrameProps(_Matrix=1),
+               format=vs.RGBH)
+    same_error("bad matrix name", rgbs, matrix_s="nonsense")
 
     # chromatic_adaptation is accepted and ignored, matching the scalar path's real
     # behaviour at zimg API 2.4; the white patch pin guards both against it turning on.

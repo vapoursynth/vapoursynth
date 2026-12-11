@@ -29,6 +29,11 @@
    siting, ranges and field parity are just numbers through that function, so a chromaloc-only
    change needs no special case; the identity-window test notices the moved grid itself.
 
+   What each end of a frame IS -- its colorspace, range, siting and parity -- is resolved by
+   the scalar path's own code in vsresize.cpp, and zimg itself is asked whether it accepts the
+   pair, so both paths fail the same frames with the same words; this file only decides how
+   to compute what zimg's graph would.
+
    Weights are evaluated per output pixel, normalised by their own sum, out-of-bounds taps
    mirrored -- compute_filter's definition exactly, so this is the same resampling function
    rather than an approximation. Accuracy is measured against an independent float64
@@ -40,11 +45,13 @@
    Output is deliberately not bit identical: resampling in float and rounding once beats the
    scalar integer path's quantised intermediate. Rounding is half up where an axis resampled
    and half to even where the plane only converted format, decided per plane. Anything
-   unimplemented is a create error naming the reason, never a quiet download. Variable format
+   unimplemented is an error naming the reason -- at create for an argument, at the frame for
+   a value only the frame states -- never a quiet download. Variable format
    and dimensions are excluded by construction -- kernels compile from the clip's one format,
    pipelines are built for its one pair of dimensions. */
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -634,12 +641,15 @@ constexpr uint32_t FLAG_CURVES = 4;    /* decode -> (gamut) -> encode between ma
 constexpr uint32_t FLAG_GAMUT = 8;
 constexpr uint32_t FLAG_CL_IN = 16;    /* constant luminance replaces in-matrix + decode */
 constexpr uint32_t FLAG_CL_OUT = 32;   /* ... or encode + out-matrix */
-constexpr uint32_t FLAG_IN1_ZERO = 64; /* chroma that does not exist: grey sources */
+constexpr uint32_t FLAG_IN1_ZERO = 64; /* planes a grey source does not have: never read */
 constexpr uint32_t FLAG_IN2_ZERO = 128;
 /* The Rec.2100 display-referred HLG OOTF applied through the LUMINANCE rather than per
    channel -- what zimg selects whenever the primaries are known and gamma is exact. */
 constexpr uint32_t FLAG_B67L_IN = 256;
 constexpr uint32_t FLAG_B67L_OUT = 512;
+/* Grey becomes RGB by copying its one plane into all three, zimg's grey_to_rgb: its matrix
+   only says how the samples would be encoded, and is never applied. */
+constexpr uint32_t FLAG_IN_DUP = 1024;
 
 /* The curve implementations, shared prelude of the colour kernel. Transcribed from
    zimg/src/zimg/colorspace/gamma.cpp; guarding the negatives is not tidiness, pow is
@@ -770,6 +780,7 @@ const char colourMain[] =
     "    v0 = v0 * cb.inScale[0] + cb.inOffset[0];\n"
     "    v1 = v1 * cb.inScale[1] + cb.inOffset[1];\n"
     "    v2 = v2 * cb.inScale[2] + cb.inOffset[2];\n"
+    "    if ((cb.flags & 1024u) != 0u) { v1 = v0; v2 = v0; }\n"
     "\n"
     "    float r, g, b;\n"
     "    if ((cb.flags & 16u) != 0u) {\n"
@@ -934,9 +945,9 @@ std::string colourShaderSource(const char *srcT[3], const char *dstT[3], const b
    The spec: everything the arguments settle, resolved once at create. */
 
 /* What a colour conversion adds: a fused pointwise pass at the working size, between the
-   per-plane resample stages. The input side is a per-frame fact (the frame names its
-   matrix and transfer); the output side is settled by arguments -- or, for a conversion
-   that keeps the YUV encoding, by the same per-frame answer as the input. */
+   per-plane resample stages. Whether a frame converts, and how, follows from its resolved
+   formats and is decided per frame; what is settled here is whether any frame can, and
+   the plumbing that pass would run with. */
 struct ColourConfig {
     bool active = false;
     uint32_t workW = 0, workH = 0;
@@ -945,38 +956,13 @@ struct ColourConfig {
        ride an upscaling conversion and still be consumed by exactly one resample per
        plane: the stage that crosses from the windowed state to the unwindowed one. */
     double workActiveLeft = 0, workActiveTop = 0, workActiveWidth = 0, workActiveHeight = 0;
-    /* The working families: 4:4:4 float32, gray widened to YUV so the matrices have
-       three planes to read and write. */
-    int workInFamily = cfYUV, workOutFamily = cfYUV;
-    bool inMatActive = false, outMatActive = false;
-
-    /* The input matrix is a per-frame answer from _Matrix, whatever kind of matrix that
-       names -- ordinary, constant luminance, chromaticity derived or ICtCp -- with matrix_in
-       standing in for untagged frames, special kinds included, as on the scalar path.
-       MatFrameSame is an output that re-encodes with the input's per-frame answer, which is
-       what a transfer or gamut change on YUV means. */
-    enum MatKind { MatFrame, MatFrameSame, MatFixed, MatNclPrim, MatCL2020, MatCLPrim, MatICtCp };
-    MatKind outKind = MatFixed;   /* meaningful when outMatActive */
-    int64_t inMatrixFallback = VSC_MATRIX_UNSPECIFIED;   /* matrix_in */
-    int64_t outMatrixValue = VSC_MATRIX_RGB;             /* stated; also the tag */
-
-    bool doTransfer = false;
-    int outCurve = -1;                 /* stated transfer's curve */
-    int64_t outTransferValue = -1;     /* stated transfer's tag */
-    int64_t transferInFallback = -1;   /* transfer_in, for a frame naming none */
-
-    bool doGamut = false;
-    int64_t outPrimValue = -1;         /* stated primaries; also the tag */
-    int64_t primInFallback = -1;       /* primaries_in */
-
-    double peakLuminance = 100.0;
 
     /* Which planes need a resample stage on each side of the colour pass; the others are
        read from or written to the frames directly, with the numbering affine folded into
        the colour constants. All create-time facts: sizes and the window decide them,
        siting only moves shifts. */
     bool needIn[3] = {}, needOut[3] = {};
-    bool inZero[3] = {};               /* chroma a grey source does not have */
+    bool inZero[3] = {};               /* planes a grey source does not have */
 };
 
 enum class DitherMode { None, Ordered, Random };
@@ -1052,44 +1038,44 @@ struct ConversionSpec {
     VSVideoFormat srcFmt = {}, dstFmt = {};
     uint32_t srcW = 0, srcH = 0, dstW = 0, dstH = 0;
     double activeLeft = 0, activeTop = 0, activeWidth = 0, activeHeight = 0;
-    bool windowed = false;
+    /* The same window as the scalar path holds it, NaN where not given, for the shared
+       format resolution. */
+    double window[4] = { NAN, NAN, NAN, NAN };
     KernelSpec kernelY, kernelUV;
     bool uvDiffers = false;
-    int rangeOut = -1, rangeIn = -1;              /* VSC values; -1 unset */
-    int64_t chromaLocOut = -1, chromaLocIn = -1;  /* VSC values; -1 unset */
-    bool dropsChroma = false, fillsChroma = false;
-    bool sameFamily = true, bothSubsampledYUV = false;
+    bool fillsChroma = false;
     bool hFirst = true;  /* pass order; the window is create-time so this is too */
     /* Bob: the input is one field, stored whole, and the output is a progressive frame
        of twice the height -- the one resize whose two ends do not share a parity. */
     bool deinterlace = false;
     DitherMode dither = DitherMode::None;
-    /* matrix_in, transfer_in and primaries_in when nothing is converted: they say what the
-       source is, so with no output side asked for they are simply what an untagged frame
-       carries out. VSC values; -1 unset. Only the colour-inactive path uses these -- a
-       conversion decides its own tags. */
-    int64_t tagMatrixIn = -1, tagTransferIn = -1, tagPrimariesIn = -1;
+    /* The colour, range and siting arguments, read by the scalar path's code and resolved
+       against each frame's properties by it too. */
+    ResizeColourArgs colourArgs;
+    /* What zimg is asked to validate each frame's formats with, exactly as the scalar
+       path would build its graph. */
+    zimg_graph_builder_params zimgParams = {};
+    double peakLuminance = 100.0;
+    /* zimg's approximate gamma also decides how HLG is decoded and encoded. */
+    bool approximateGamma = true;
     ColourConfig colour;
 };
 
 /* Everything only the frame knows, resolved once per frame. */
 struct FrameState {
+    /* Both ends as the scalar path resolves them; also what the output's properties say. */
+    ResizeFrameFormats formats;
     int sitingW = sitingLeft, sitingH = sitingMiddle;        /* input chroma */
     int dstSitingW = sitingLeft, dstSitingH = sitingMiddle;  /* output chroma */
-    int64_t locOut = VSC_CHROMA_LEFT;  /* what _ChromaLocation the output carries */
     bool fullIn = false, fullOut = false;
-    bool ycgco = false;      /* the resolved input matrix is YCgCo */
-    bool ycgcoOut = false;   /* ... and the resolved output matrix, colour path only */
+    bool ycgco = false;      /* the input numbers chroma over YCgCo's span */
+    bool ycgcoOut = false;   /* ... and the output */
     Parity parity = Parity::Progressive;
     Parity dstParity = Parity::Progressive;  /* differs from parity exactly for bob */
-    /* The colour pass's constants and the tags it decides, built per frame since the
-       input side follows the frame's own properties. */
+    /* The colour pass runs this frame, with these constants: a conversion zimg would make,
+       or grey made RGB, which copies one plane into three either way. */
+    bool colourPass = false;
     ColourConstants consts = {};
-    int64_t colourMatrixTag = -1, colourTransferTag = -1, colourPrimariesTag = -1;
-    /* The frame resolved every colour leg to the same value in as out, so the colour
-       pass is skipped and the plane chains run the plain path; the tags above still
-       carry the resolved values. */
-    bool colourIdentity = false;
 };
 
 float rec709OetfHost(double x) {
@@ -1112,74 +1098,132 @@ bool zimgTransferOfValue(int64_t value, zimg::colorspace::TransferCharacteristic
     return false;
 }
 
-/* Builds the colour constants for one frame: which matrices, which curves, which affines.
-   All the host-side mathematics of a conversion lives here, in doubles, leaving the
-   kernel one fixed pipeline with identity defaults. The matrix KIND itself is per frame:
-   a clip tagged _Matrix=2020cl converts through constant luminance without any argument
-   saying so, exactly as the scalar path reads the tag. zimg's builders throw for
-   underivable combinations (XYZ primaries have no luma coefficients), which surfaces as
-   a frame error rather than a wrong picture. */
-bool resolveColourFrame(const ConversionSpec &spec, const VSMap *props, const VSAPI *vsapi,
-    FrameState *st, std::string &error) {
+/* zimg's API translates several H.273 codes into one internal value, and it is the internal
+   values that decide whether a frame converts at all: 470bg and 170m are one matrix, BT.601
+   and both BT.2020 transfers are BT.709's curve, 170m and 240m one set of primaries. */
+int64_t zimgMatrixClass(int64_t v) {
+    return v == VSC_MATRIX_BT470_BG ? VSC_MATRIX_ST170_M : v;
+}
+
+int64_t zimgTransferClass(int64_t v) {
+    if (v == VSC_TRANSFER_BT601 || v == VSC_TRANSFER_BT2020_10 || v == VSC_TRANSFER_BT2020_12)
+        return VSC_TRANSFER_BT709;
+    return v;
+}
+
+int64_t zimgPrimariesClass(int64_t v) {
+    return v == VSC_PRIMARIES_ST240_M ? VSC_PRIMARIES_ST170_M : v;
+}
+
+/* The matrices that are not one fixed 3x3: constant luminance, chromaticity derived ones
+   keyed on the primaries, and ICtCp, reached through LMS and keyed on the transfer. */
+enum class MatKind { Fixed, NclPrim, CL2020, CLPrim, ICtCp };
+
+MatKind matKindOf(int64_t v) {
+    switch (v) {
+    case VSC_MATRIX_BT2020_CL: return MatKind::CL2020;
+    case VSC_MATRIX_CHROMATICITY_DERIVED_CL: return MatKind::CLPrim;
+    case VSC_MATRIX_CHROMATICITY_DERIVED_NCL: return MatKind::NclPrim;
+    case VSC_MATRIX_ICTCP: return MatKind::ICtCp;
+    default: return MatKind::Fixed;
+    }
+}
+
+/* Decides from a frame's resolved formats what zimg's graph does with colour, and builds
+   the constants of the one fused pass doing the same: which matrices, which curves, which
+   affines, all in doubles on the host, leaving the kernel one fixed pipeline with identity
+   defaults. zimg has accepted the pair before this runs, so every value is one it knows and
+   every combination one it can convert; what can still fail is a value zimg knows and this
+   path does not implement, which is a frame error naming it. */
+bool resolveColourFrame(const ConversionSpec &spec, FrameState *st, std::string &error) {
     using namespace zimg::colorspace;
     const ColourConfig &cc = spec.colour;
+    const zimg_image_format &src = st->formats.src;
+    const zimg_image_format &dst = st->formats.dst;
+    const bool srcGrey = src.color_family == ZIMG_COLOR_GREY;
+    const bool srcYUV = src.color_family == ZIMG_COLOR_YUV;
+    const bool srcRGB = src.color_family == ZIMG_COLOR_RGB;
+    const bool dstGrey = dst.color_family == ZIMG_COLOR_GREY;
+    const bool dstYUV = dst.color_family == ZIMG_COLOR_YUV;
+    const bool dstRGB = dst.color_family == ZIMG_COLOR_RGB;
+    const int64_t srcMat = src.matrix_coefficients, dstMat = dst.matrix_coefficients;
+    const int64_t srcTransfer = src.transfer_characteristics, dstTransfer = dst.transfer_characteristics;
+    const int64_t srcPrim = src.color_primaries, dstPrim = dst.color_primaries;
+
+    /* zimg's API layer clears both colorspaces outright when the families and the raw
+       values agree -- its "basic no-op case" -- so nothing converts, and nothing is numbered
+       by its matrix either. */
+    const bool cleared = src.color_family == dst.color_family && srcMat == dstMat &&
+        srcTransfer == dstTransfer && srcPrim == dstPrim;
+
+    /* graphbuilder's needs_colorspace, on the translated values. Equal colorspaces convert
+       nothing, and with the curve and the primaries equal neither does a grey source, which
+       is copied into RGB or given neutral chroma, nor a YUV one becoming grey, which only
+       drops its chroma. A grey matrix is never applied: it only says how the samples would
+       be encoded. */
+    bool convert = false;
+    if (!cleared) {
+        const bool curveAndPrimariesSame =
+            zimgTransferClass(srcTransfer) == zimgTransferClass(dstTransfer) &&
+            zimgPrimariesClass(srcPrim) == zimgPrimariesClass(dstPrim);
+        const bool same = curveAndPrimariesSame && zimgMatrixClass(srcMat) == zimgMatrixClass(dstMat);
+        convert = !same && !(curveAndPrimariesSame && (srcGrey || (!srcRGB && dstGrey)));
+    }
+
+    /* Numbering without a conversion: the matrix is then the same one on both sides, or
+       belongs to a side with no chroma to number, and the cleared case numbers by none. */
+    st->ycgco = !cleared && zimgMatrixClass(srcMat) == VSC_MATRIX_YCGCO;
+    st->ycgcoOut = st->ycgco;
+
+    /* Grey becomes RGB by copying its one plane into three whether or not colour converts,
+       and that copy is the colour pass's. */
+    st->colourPass = convert || (srcGrey && dstRGB);
+    if (!st->colourPass)
+        return true;
+    if (!cc.active) {
+        /* resolveSpec prepares the pass for every pair of formats and arguments that can
+           lead here, so this is that promise failing rather than anything to decline. */
+        error = "Resize: internal error, a frame needs a colour pass this instance did not prepare";
+        return false;
+    }
+
     ColourConstants &cb = st->consts;
     cb = {};
-    int err;
+    if (srcGrey)
+        cb.flags |= FLAG_IN_DUP;
 
-    auto readProp = [&](const char *key, int64_t unspec, int64_t fallback) {
-        int64_t v = vsapi->mapGetInt(props, key, 0, &err);
-        if (err || v == unspec)
-            v = fallback;
-        return v;
-    };
     auto copyMat = [](float *out, const Matrix3x3 &m) {
         for (int r = 0; r < 3; r++)
             for (int c = 0; c < 3; c++)
                 out[r * 3 + c] = static_cast<float>(m[r][c]);
     };
-
-    int64_t inPrimValue = -1;
-    /* The soft probe leaves inPrimValue unset without erroring: the b67 OOTF selection
-       asks whether the primaries are KNOWN, which is a different question from needing
-       them. */
-    auto probeInPrimaries = [&](ColorPrimaries *out) -> bool {
-        const int64_t v = readProp("_Primaries", VSC_PRIMARIES_UNSPECIFIED,
-            cc.primInFallback >= 0 ? cc.primInFallback : VSC_PRIMARIES_UNSPECIFIED);
-        if (v == VSC_PRIMARIES_UNSPECIFIED || !primariesOfValue(v, out))
-            return false;
-        inPrimValue = v;
-        return true;
-    };
-    auto resolveInPrimaries = [&](ColorPrimaries *out) -> bool {
-        if (probeInPrimaries(out))
+    auto primariesOf = [&](int64_t v, ColorPrimaries *out) -> bool {
+        if (primariesOfValue(v, out))
             return true;
-        error = "Resize: this conversion needs primaries; pass primaries_in or set "
-                "_Primaries on the frame";
+        error = "Resize: primaries " + std::to_string(v) + " is not implemented on the compute path";
         return false;
     };
-    /* Where an output-side stage keyed on primaries takes them from: a gamut change has
-       already retagged them by then, so it reads the stated output primaries; otherwise
-       the frame's own, exactly as the scalar path reads the rewritten tag. */
-    auto resolveOutSidePrimaries = [&](ColorPrimaries *out) -> bool {
-        if (cc.doGamut)
-            return primariesOfValue(cc.outPrimValue, out);
-        return resolveInPrimaries(out);
+    auto curveOf = [&](int64_t v, int *out) -> bool {
+        *out = transferCurveOfValue(v);
+        if (*out >= 0)
+            return true;
+        error = "Resize: transfer " + std::to_string(v) + " is not implemented on the compute path";
+        return false;
     };
-    auto probeOutSidePrimaries = [&](ColorPrimaries *out) -> bool {
-        if (cc.doGamut)
-            return primariesOfValue(cc.outPrimValue, out);
-        return probeInPrimaries(out);
+    auto ictcpTransferOf = [&](int64_t v, TransferCharacteristics *out) -> bool {
+        if (zimgTransferOfValue(v, out))
+            return true;
+        error = "Resize: ICtCp needs an ST 2084 or ARIB B67 transfer";
+        return false;
     };
-    auto fillCL = [&](float *target, bool derived, bool inputSide) -> bool {
+    /* Constant luminance is scene referred whatever the rest of the conversion is: the
+       709 OETF, its weights from the matrix or derived from the primaries. */
+    auto fillCL = [&](float *target, MatKind kind, int64_t prim) -> bool {
         Matrix3x3 m;
-        if (derived) {
+        if (kind == MatKind::CLPrim) {
             ColorPrimaries p;
-            if (inputSide ? !resolveInPrimaries(&p) : !resolveOutSidePrimaries(&p)) {
-                if (error.empty())
-                    error = "Resize: the constant luminance coefficients could not be derived";
+            if (!primariesOf(prim, &p))
                 return false;
-            }
             m = ncl_rgb_to_yuv_matrix_from_primaries(p);
         } else {
             m = ncl_rgb_to_yuv_matrix(MatrixCoefficients::REC_2020_CL);
@@ -1195,236 +1239,107 @@ bool resolveColourFrame(const ConversionSpec &spec, const VSMap *props, const VS
         return true;
     };
 
-    /* What kind of matrix a per-frame value names. */
-    auto kindOfValue = [](int64_t v, ColourConfig::MatKind fallback) {
-        if (v == VSC_MATRIX_BT2020_CL)
-            return ColourConfig::MatCL2020;
-        if (v == VSC_MATRIX_CHROMATICITY_DERIVED_CL)
-            return ColourConfig::MatCLPrim;
-        if (v == VSC_MATRIX_CHROMATICITY_DERIVED_NCL)
-            return ColourConfig::MatNclPrim;
-        if (v == VSC_MATRIX_ICTCP)
-            return ColourConfig::MatICtCp;
-        return fallback;
-    };
+    const bool ycgcoIn = srcYUV && srcMat == VSC_MATRIX_YCGCO;
+    const bool ycgcoOut = dstYUV && dstMat == VSC_MATRIX_YCGCO;
 
-    bool ycgcoIn = false;
-    bool clIn = false, clOut = false, ictcpIn = false, ictcpOut = false;
-    int64_t inMatValue = -1, outMatValue = -1;
-    int64_t inTransferValue = -1;
-    Matrix3x3 postInLms = {}, preOutLms = {};
-    bool postInActive = false, preOutActive = false;
+    if (convert) {
+        try {
+            bool clIn = false, clOut = false, ictcpIn = false, ictcpOut = false;
+            /* The mid matrix in linear light: any gamut change, with the LMS legs of ICtCp
+               composed in on their sides. */
+            Matrix3x3 mid = {};
+            bool midActive = false;
 
-    /* Both ICtCp legs need the transfer settled before the matrices, since the matrices
-       are keyed on it; read it once up front and let the curve step reuse the answer. */
-    auto resolveInTransfer = [&]() -> bool {
-        if (inTransferValue >= 0)
-            return true;
-        inTransferValue = readProp("_Transfer", VSC_TRANSFER_UNSPECIFIED,
-            cc.transferInFallback >= 0 ? cc.transferInFallback : VSC_TRANSFER_UNSPECIFIED);
-        if (inTransferValue == VSC_TRANSFER_UNSPECIFIED) {
-            inTransferValue = -1;
-            error = "Resize: converting the transfer needs to know what the source "
-                    "is; pass transfer_in or set _Transfer on the frame";
-            return false;
-        }
-        if (transferCurveOfValue(inTransferValue) < 0) {
-            error = "Resize: transfer " + std::to_string(inTransferValue) +
-                    " is not implemented on the compute path";
-            return false;
-        }
-        return true;
-    };
-
-    /* zimg's API layer clears both colorspaces outright when the resolved source and
-       destination agree -- its "basic no-op case", which deliberately accepts even
-       unenumerated values -- so the scalar path runs no colour conversion for them,
-       however emphatically the arguments restate what the frame already is. Decided
-       here per frame on the raw values, before any implementability check, because the
-       clearing too happens before zimg translates the enums: FCC to FCC has to no-op,
-       not error. The input side of the comparison follows the frame's own tags, so the
-       answer is the frame's rather than the spec's, and a variable-tagged clip can
-       convert on one frame and pass through on the next exactly as it does in zimg. */
-    {
-        int64_t rawInMat = -1;
-        if (cc.inMatActive)
-            rawInMat = readProp("_Matrix", VSC_MATRIX_UNSPECIFIED, cc.inMatrixFallback);
-        const int64_t rawOutMat = !cc.outMatActive ? -1
-            : cc.outKind == ColourConfig::MatFrameSame ? rawInMat : cc.outMatrixValue;
-        const bool matSame = !(cc.inMatActive && cc.outMatActive) || rawInMat == rawOutMat;
-        const bool transferSame = !cc.doTransfer ||
-            readProp("_Transfer", VSC_TRANSFER_UNSPECIFIED,
-                cc.transferInFallback >= 0 ? cc.transferInFallback : VSC_TRANSFER_UNSPECIFIED) == cc.outTransferValue;
-        const bool primariesSame = !cc.doGamut ||
-            readProp("_Primaries", VSC_PRIMARIES_UNSPECIFIED,
-                cc.primInFallback >= 0 ? cc.primInFallback : VSC_PRIMARIES_UNSPECIFIED) == cc.outPrimValue;
-        if (spec.srcFmt.colorFamily == spec.dstFmt.colorFamily && matSame && transferSame && primariesSame) {
-            st->colourIdentity = true;
-            /* The same tags the conversion would have decided, from the same values; the
-               scalar path writes the destination format's colorspace into the props
-               whether or not a conversion ran. The numbering flags stay false: the
-               cleared state numbers YCgCo like anything else. */
-            st->colourMatrixTag = spec.dstFmt.colorFamily == cfRGB ? VSC_MATRIX_RGB
-                : cc.outMatActive ? rawOutMat : -1;
-            st->colourTransferTag = cc.doTransfer ? cc.outTransferValue : -1;
-            st->colourPrimariesTag = cc.doGamut ? cc.outPrimValue : -1;
-            return true;
-        }
-    }
-
-    try {
-        /* --- the input matrix, out of YUV or ICtCp */
-        if (cc.inMatActive) {
-            /* The frame's own _Matrix, matrix_in standing in only when the frame has none:
-               a tagged frame outranks the argument whatever kind either names, exactly as on
-               the scalar path, and a variable-tagged clip may change kind from frame to frame. */
-            int64_t v = readProp("_Matrix", VSC_MATRIX_UNSPECIFIED, cc.inMatrixFallback);
-            if (v == VSC_MATRIX_UNSPECIFIED) {
-                error = "Resize: this conversion needs a matrix; pass matrix_in or "
-                        "set _Matrix on the frame";
-                return false;
-            }
-            ColourConfig::MatKind kind = kindOfValue(v, ColourConfig::MatFrame);
-            inMatValue = v;
-
-            switch (kind) {
-            case ColourConfig::MatNclPrim: {
-                ColorPrimaries p;
-                if (!resolveInPrimaries(&p))
-                    return false;
-                copyMat(cb.inMat, ncl_yuv_to_rgb_matrix_from_primaries(p));
-                cb.flags |= FLAG_IN_MAT;
-                break;
-            }
-            case ColourConfig::MatCL2020:
-            case ColourConfig::MatCLPrim:
-                if (!fillCL(cb.cl, kind == ColourConfig::MatCLPrim, true))
-                    return false;
-                cb.flags |= FLAG_CL_IN;
-                clIn = true;
-                break;
-            case ColourConfig::MatICtCp: {
-                /* Rec.2100 reaches ICtCp through LMS: the near matrix takes the samples
-                   into gamma-encoded LMS, the curve step runs THERE, and the LMS to RGB
-                   leg rides the mid matrix. Only legal over BT.2020 primaries with the
-                   PQ or HLG curve -- is_valid_ictcp, enforced with real errors since the
-                   scalar path refuses it too. */
-                if (!resolveInTransfer())
-                    return false;
-                TransferCharacteristics tc;
-                if (!zimgTransferOfValue(inTransferValue, &tc)) {
-                    error = "Resize: ICtCp needs an ST 2084 or ARIB B67 transfer";
-                    return false;
-                }
-                ColorPrimaries p;
-                if (!resolveInPrimaries(&p))
-                    return false;
-                if (p != ColorPrimaries::REC_2020) {
-                    error = "Resize: ICtCp needs BT.2020 primaries";
-                    return false;
-                }
-                copyMat(cb.inMat, ictcp_to_lms_matrix(tc));
-                cb.flags |= FLAG_IN_MAT;
-                postInLms = ncl_yuv_to_rgb_matrix(MatrixCoefficients::REC_2100_LMS);
-                postInActive = true;
-                ictcpIn = true;
-                break;
-            }
-            default: {
-                MatrixCoefficients mc;
-                if (!matrixCoeffOfValue(v, &mc)) {
-                    error = "Resize: matrix " + std::to_string(v) +
-                            " is not implemented on the compute path";
-                    return false;
-                }
-                copyMat(cb.inMat, ncl_yuv_to_rgb_matrix(mc));
-                cb.flags |= FLAG_IN_MAT;
-                ycgcoIn = v == VSC_MATRIX_YCGCO;
-                break;
-            }
-            }
-        }
-
-        /* --- the output matrix kind, resolved before the curves because an ICtCp
-           output moves the encode into LMS. */
-        ColourConfig::MatKind outKind = cc.outKind;
-        if (cc.outMatActive) {
-            int64_t v;
-            if (outKind == ColourConfig::MatFrameSame) {
-                /* A transfer or gamut change that keeps the YUV encoding: back in
-                   through whatever the input resolved to. */
-                v = inMatValue;
-                outKind = kindOfValue(v, ColourConfig::MatFixed);
-            } else {
-                v = cc.outMatrixValue;
-                outKind = kindOfValue(v, outKind);
-            }
-            outMatValue = v;
-            clOut = outKind == ColourConfig::MatCL2020 || outKind == ColourConfig::MatCLPrim;
-            ictcpOut = outKind == ColourConfig::MatICtCp;
-            st->ycgcoOut = v == VSC_MATRIX_YCGCO;
-        }
-
-        /* --- the curves. A stage that would decode and re-encode the same curve with
-           nothing between is skipped rather than trusted to be near enough identity. */
-        const bool linearPassage = cc.doTransfer || cc.doGamut || clIn || clOut ||
-            ictcpIn || ictcpOut;
-        int curveIn = curveLinear, curveOut = curveLinear;
-        int64_t outTransferValue = cc.doTransfer ? cc.outTransferValue : -1;
-        if (linearPassage) {
-            const bool decodeNeeded = !clIn;
-            const bool encodeNeeded = !clOut;
-            const bool needFrameCurve = decodeNeeded || (encodeNeeded && !cc.doTransfer);
-            if (needFrameCurve) {
-                if (!resolveInTransfer())
-                    return false;
-                const int c = transferCurveOfValue(inTransferValue);
-                curveIn = decodeNeeded ? c : curveLinear;
-                curveOut = cc.doTransfer ? cc.outCurve : c;
-                if (outTransferValue < 0 && encodeNeeded)
-                    outTransferValue = inTransferValue;
-            } else {
-                curveIn = curveLinear;
-                curveOut = cc.doTransfer ? cc.outCurve : curveLinear;
-            }
-            if (clOut)
-                curveOut = curveLinear;
-            /* An ICtCp output must encode with PQ or HLG whatever the transfer argument
-               said; the create checks let only those through, and zimg refuses the rest
-               the same way. */
-            if (ictcpOut) {
-                TransferCharacteristics tc;
-                if (!zimgTransferOfValue(outTransferValue, &tc)) {
-                    error = "Resize: ICtCp needs an ST 2084 or ARIB B67 transfer";
-                    return false;
-                }
-            }
-            const bool identity = curveIn == curveOut && !cc.doGamut && !clIn && !clOut &&
-                !ictcpIn && !ictcpOut;
-            if (!identity) {
-                cb.flags |= FLAG_CURVES;
-                cb.curveIn = static_cast<uint32_t>(curveIn);
-                cb.curveOut = static_cast<uint32_t>(curveOut);
-                cb.curveScaleIn = static_cast<float>(curveScaleOf(curveIn, cc.peakLuminance).toLinear);
-                cb.curveScaleOut = static_cast<float>(curveScaleOf(curveOut, cc.peakLuminance).toGamma);
-
-                /* HLG decodes and encodes through the luminance-weighted OOTF whenever
-                   the side's primaries are known -- zimg's use_display_referred_b67 with
-                   exact gamma -- and per channel otherwise. ICtCp's LMS legs force
-                   BT.2020, so they always take the luminance form, weights and all. */
-                if (curveIn == curveAribB67) {
+            /* --- out of YUV or ICtCp. RGB has no matrix to undo, and grey was copied. */
+            if (srcYUV) {
+                const MatKind kind = matKindOf(srcMat);
+                switch (kind) {
+                case MatKind::NclPrim: {
                     ColorPrimaries p;
-                    if (ictcpIn ? (p = ColorPrimaries::REC_2020, true) : probeInPrimaries(&p)) {
+                    if (!primariesOf(srcPrim, &p))
+                        return false;
+                    copyMat(cb.inMat, ncl_yuv_to_rgb_matrix_from_primaries(p));
+                    cb.flags |= FLAG_IN_MAT;
+                    break;
+                }
+                case MatKind::CL2020:
+                case MatKind::CLPrim:
+                    if (!fillCL(cb.cl, kind, srcPrim))
+                        return false;
+                    cb.flags |= FLAG_CL_IN;
+                    clIn = true;
+                    break;
+                case MatKind::ICtCp: {
+                    /* Rec.2100 reaches ICtCp through LMS: the near matrix takes the samples
+                       into gamma-encoded LMS, the curve step runs THERE, and the LMS to RGB
+                       leg rides the mid matrix. */
+                    TransferCharacteristics tc;
+                    if (!ictcpTransferOf(srcTransfer, &tc))
+                        return false;
+                    copyMat(cb.inMat, ictcp_to_lms_matrix(tc));
+                    cb.flags |= FLAG_IN_MAT;
+                    mid = ncl_yuv_to_rgb_matrix(MatrixCoefficients::REC_2100_LMS);
+                    midActive = true;
+                    ictcpIn = true;
+                    break;
+                }
+                case MatKind::Fixed: {
+                    MatrixCoefficients mc;
+                    if (!matrixCoeffOfValue(srcMat, &mc)) {
+                        error = "Resize: matrix " + std::to_string(srcMat) +
+                                " is not implemented on the compute path";
+                        return false;
+                    }
+                    copyMat(cb.inMat, ncl_yuv_to_rgb_matrix(mc));
+                    cb.flags |= FLAG_IN_MAT;
+                    break;
+                }
+                }
+            }
+
+            /* The output kind is settled before the curves, because an ICtCp output moves
+               the encode into LMS and constant luminance carries its own. */
+            const MatKind outKind = dstRGB ? MatKind::Fixed : matKindOf(dstMat);
+            if (!dstRGB) {
+                clOut = outKind == MatKind::CL2020 || outKind == MatKind::CLPrim;
+                ictcpOut = outKind == MatKind::ICtCp;
+            }
+
+            /* --- the curves. zimg only passes through linear light for a transfer or
+               primaries change, or for a matrix that works there; a decode and re-encode of
+               the same curve with nothing between is skipped rather than trusted to be
+               near enough identity, which also covers transfers zimg treats as one curve. */
+            const bool doTransfer = zimgTransferClass(srcTransfer) != zimgTransferClass(dstTransfer);
+            const bool doGamut = zimgPrimariesClass(srcPrim) != zimgPrimariesClass(dstPrim);
+            const bool special = clIn || clOut || ictcpIn || ictcpOut;
+            if (doTransfer || doGamut || special) {
+                int curveIn = curveLinear, curveOut = curveLinear;
+                if (!clIn && !curveOf(srcTransfer, &curveIn))
+                    return false;
+                if (!clOut && !curveOf(dstTransfer, &curveOut))
+                    return false;
+                if (curveIn != curveOut || doGamut || special) {
+                    cb.flags |= FLAG_CURVES;
+                    cb.curveIn = static_cast<uint32_t>(curveIn);
+                    cb.curveOut = static_cast<uint32_t>(curveOut);
+                    cb.curveScaleIn = static_cast<float>(curveScaleOf(curveIn, spec.peakLuminance).toLinear);
+                    cb.curveScaleOut = static_cast<float>(curveScaleOf(curveOut, spec.peakLuminance).toGamma);
+
+                    /* HLG decodes and encodes through the luminance-weighted OOTF when the
+                       side's primaries are known and gamma is exact -- zimg's
+                       use_display_referred_b67 -- and per channel otherwise. ICtCp's LMS legs
+                       are BT.2020 by definition, weights and all. */
+                    ColorPrimaries p;
+                    if (curveIn == curveAribB67 && !spec.approximateGamma &&
+                            (ictcpIn ? (p = ColorPrimaries::REC_2020, true) : primariesOfValue(srcPrim, &p))) {
                         const Matrix3x3 m = ncl_rgb_to_yuv_matrix_from_primaries(p);
                         cb.ootfIn[0] = static_cast<float>(m[0][0]);
                         cb.ootfIn[1] = static_cast<float>(m[0][1]);
                         cb.ootfIn[2] = static_cast<float>(m[0][2]);
                         cb.flags |= FLAG_B67L_IN;
                     }
-                }
-                if (curveOut == curveAribB67) {
-                    ColorPrimaries p;
-                    if (ictcpOut ? (p = ColorPrimaries::REC_2020, true) : probeOutSidePrimaries(&p)) {
+                    if (curveOut == curveAribB67 && !spec.approximateGamma &&
+                            (ictcpOut ? (p = ColorPrimaries::REC_2020, true) : primariesOfValue(dstPrim, &p))) {
                         const Matrix3x3 m = ncl_rgb_to_yuv_matrix_from_primaries(p);
                         cb.ootfOut[0] = static_cast<float>(m[0][0]);
                         cb.ootfOut[1] = static_cast<float>(m[0][1]);
@@ -1433,101 +1348,70 @@ bool resolveColourFrame(const ConversionSpec &spec, const VSMap *props, const VS
                     }
                 }
             }
-        }
 
-        /* --- the mid matrix in linear light: any gamut change, with the LMS legs of
-           ICtCp composed in on their sides. Composed WITHOUT the white point adaptation,
-           because that is what the scalar path does: zimg reads chromatic_adaptation
-           only from API 2.5 up and this build declares 2.4, so the field vsresize fills
-           is never looked at. Measured rather than inferred, and a shared colour shift
-           beats a visible one between the two paths. */
-        Matrix3x3 mid = {};
-        bool midActive = false;
-        if (postInActive) {
-            mid = postInLms;
-            midActive = true;
-        }
-        if (cc.doGamut) {
-            ColorPrimaries inP, outP;
-            if (!resolveInPrimaries(&inP))
-                return false;
-            if (!primariesOfValue(cc.outPrimValue, &outP)) {
-                error = "Resize: primaries " + std::to_string(cc.outPrimValue) +
-                        " is not implemented on the compute path";
-                return false;
+            /* Composed WITHOUT the white point adaptation, because that is what the scalar
+               path does: zimg reads chromatic_adaptation only from API 2.5 up and this build
+               declares 2.4, so the field vsresize fills is never looked at. Measured rather
+               than inferred, and a shared colour shift beats a visible one between the two
+               paths. */
+            if (doGamut) {
+                ColorPrimaries inP, outP;
+                if (!primariesOf(srcPrim, &inP) || !primariesOf(dstPrim, &outP))
+                    return false;
+                const Matrix3x3 g = gamut_xyz_to_rgb_matrix(outP) * gamut_rgb_to_xyz_matrix(inP);
+                mid = midActive ? g * mid : g;
+                midActive = true;
             }
-            const Matrix3x3 g = gamut_xyz_to_rgb_matrix(outP) * gamut_rgb_to_xyz_matrix(inP);
-            mid = midActive ? g * mid : g;
-            midActive = true;
-        }
 
-        /* --- the output matrix, into YUV or ICtCp */
-        if (cc.outMatActive) {
-            switch (outKind) {
-            case ColourConfig::MatNclPrim: {
-                ColorPrimaries p;
-                if (!resolveOutSidePrimaries(&p)) {
-                    if (error.empty())
-                        error = "Resize: a chromaticity derived matrix needs primaries; "
-                                "pass primaries_in or set _Primaries on the frame";
-                    return false;
+            /* --- into YUV, ICtCp or grey, whose one plane is the luma of the conversion. */
+            if (!dstRGB) {
+                switch (outKind) {
+                case MatKind::NclPrim: {
+                    ColorPrimaries p;
+                    if (!primariesOf(dstPrim, &p))
+                        return false;
+                    copyMat(cb.outMat, ncl_rgb_to_yuv_matrix_from_primaries(p));
+                    cb.flags |= FLAG_OUT_MAT;
+                    break;
                 }
-                copyMat(cb.outMat, ncl_rgb_to_yuv_matrix_from_primaries(p));
-                cb.flags |= FLAG_OUT_MAT;
-                break;
+                case MatKind::CL2020:
+                case MatKind::CLPrim:
+                    if (!fillCL(cb.clOut, outKind, dstPrim))
+                        return false;
+                    cb.flags |= FLAG_CL_OUT;
+                    break;
+                case MatKind::ICtCp: {
+                    TransferCharacteristics tc;
+                    if (!ictcpTransferOf(dstTransfer, &tc))
+                        return false;
+                    copyMat(cb.outMat, lms_to_ictcp_matrix(tc));
+                    cb.flags |= FLAG_OUT_MAT;
+                    const Matrix3x3 toLms = ncl_rgb_to_yuv_matrix(MatrixCoefficients::REC_2100_LMS);
+                    mid = midActive ? toLms * mid : toLms;
+                    midActive = true;
+                    break;
+                }
+                case MatKind::Fixed: {
+                    MatrixCoefficients mc;
+                    if (!matrixCoeffOfValue(dstMat, &mc)) {
+                        error = "Resize: matrix " + std::to_string(dstMat) +
+                                " is not implemented on the compute path";
+                        return false;
+                    }
+                    copyMat(cb.outMat, ncl_rgb_to_yuv_matrix(mc));
+                    cb.flags |= FLAG_OUT_MAT;
+                    break;
+                }
+                }
             }
-            case ColourConfig::MatCL2020:
-            case ColourConfig::MatCLPrim:
-                if (!fillCL(cb.clOut, outKind == ColourConfig::MatCLPrim, false))
-                    return false;
-                cb.flags |= FLAG_CL_OUT;
-                break;
-            case ColourConfig::MatICtCp: {
-                TransferCharacteristics tc;
-                if (!zimgTransferOfValue(outTransferValue, &tc)) {
-                    error = "Resize: ICtCp needs an ST 2084 or ARIB B67 transfer";
-                    return false;
-                }
-                ColorPrimaries p;
-                if (!resolveOutSidePrimaries(&p)) {
-                    if (error.empty())
-                        error = "Resize: ICtCp needs BT.2020 primaries";
-                    return false;
-                }
-                if (p != ColorPrimaries::REC_2020) {
-                    error = "Resize: ICtCp needs BT.2020 primaries";
-                    return false;
-                }
-                copyMat(cb.outMat, lms_to_ictcp_matrix(tc));
-                cb.flags |= FLAG_OUT_MAT;
-                preOutLms = ncl_rgb_to_yuv_matrix(MatrixCoefficients::REC_2100_LMS);
-                preOutActive = true;
-                break;
+            if (midActive) {
+                copyMat(cb.gamut, mid);
+                cb.flags |= FLAG_GAMUT;
             }
-            default: {
-                MatrixCoefficients mc;
-                if (!matrixCoeffOfValue(outMatValue, &mc)) {
-                    error = "Resize: matrix " + std::to_string(outMatValue) +
-                            " is not implemented on the compute path";
-                    return false;
-                }
-                copyMat(cb.outMat, ncl_rgb_to_yuv_matrix(mc));
-                cb.flags |= FLAG_OUT_MAT;
-                break;
-            }
-            }
+        } catch (const std::exception &e) {
+            error = std::string("Resize: the colour constants could not be built: ") + e.what();
+            return false;
         }
-        if (preOutActive) {
-            mid = midActive ? preOutLms * mid : preOutLms;
-            midActive = true;
-        }
-        if (midActive) {
-            copyMat(cb.gamut, mid);
-            cb.flags |= FLAG_GAMUT;
-        }
-    } catch (const std::exception &e) {
-        error = std::string("Resize: the colour constants could not be built: ") + e.what();
-        return false;
     }
 
     /* The numbering affines for planes the colour pass touches directly; staged planes
@@ -1545,11 +1429,13 @@ bool resolveColourFrame(const ConversionSpec &spec, const VSMap *props, const VS
         }
         if (!cc.needOut[p] && p < spec.dstFmt.numPlanes) {
             const bool chroma = spec.dstFmt.colorFamily == cfYUV && p != 0;
-            const ScaleOffset so = affineFromUnity(spec.dstFmt, chroma, st->fullOut, st->ycgcoOut);
+            const ScaleOffset so = affineFromUnity(spec.dstFmt, chroma, st->fullOut, ycgcoOut);
             cb.outScale[p] = so.scale;
             cb.outOffset[p] = so.offset;
         }
-        cb.roundEven[p] = (!cc.needIn[p] && !cc.needOut[p] && !cc.inZero[p]) ? 1 : 0;
+        /* A grey source's three planes are all its one plane, so they round as it does. */
+        const int from = srcGrey ? 0 : p;
+        cb.roundEven[p] = (!cc.needIn[from] && !cc.needOut[p] && !cc.inZero[from]) ? 1 : 0;
         /* The colour pipeline's own output is float mathematics, so any direct integer
            store is a lossy conversion by definition; staged planes dither in their out
            chain instead. */
@@ -1564,116 +1450,71 @@ bool resolveColourFrame(const ConversionSpec &spec, const VSMap *props, const VS
         cb.flags |= FLAG_IN1_ZERO;
     if (cc.inZero[2])
         cb.flags |= FLAG_IN2_ZERO;
-    /* The input chains' affines read this too, so it has to reflect the RESOLVED matrix
-       rather than only what the frame said. */
+    /* The input chains' affines read these too. */
     st->ycgco = ycgcoIn;
-
-    /* The tags the conversion decides rather than carries. A curve or primaries the
-       fallback arguments resolved is stated too: the scalar path propagates the resolved
-       value, not the raw property. */
-    st->colourMatrixTag = spec.dstFmt.colorFamily == cfRGB ? VSC_MATRIX_RGB
-        : cc.outMatActive ? outMatValue : -1;
-    st->colourTransferTag = cc.doTransfer ? cc.outTransferValue
-        : inTransferValue >= 0 ? inTransferValue : -1;
-    st->colourPrimariesTag = cc.doGamut ? cc.outPrimValue
-        : inPrimValue >= 0 ? inPrimValue : -1;
+    st->ycgcoOut = ycgcoOut;
     return true;
 }
 
-bool resolveFrameState(const ConversionSpec &spec, const VSMap *props, const VSAPI *vsapi,
-    FrameState *st, std::string &error) {
-    int err;
+bool resolveFrameState(const ConversionSpec &spec, ResizeFormatCheck &check, const VSMap *props,
+    const VSAPI *vsapi, FrameState *st, std::string &error) {
+    /* Both ends exactly as the scalar path resolves them, and worded as it words a frame
+       property no path accepts. */
+    try {
+        resolveResizeFrameFormats(spec.srcFmt, spec.srcW, spec.srcH, spec.dstFmt, spec.dstW,
+            spec.dstH, spec.window, spec.colourArgs, props, spec.deinterlace, &st->formats, vsapi);
+    } catch (const std::exception &e) {
+        error = std::string("Resize error: ") + e.what();
+        return false;
+    }
+    const ResizeFrameFormats &f = st->formats;
+
+    /* Bobbing needs a frame that IS one field. The scalar path phrases this as a fatal log,
+       which aborts the process; unreachable through resize.Bob, since the SeparateFields it
+       builds on always states _Field. */
+    if (spec.deinterlace && (f.interlaced || f.src.field_parity == ZIMG_FIELD_PROGRESSIVE)) {
+        error = "Resize: deinterlacing needs a frame that is a single field; set "
+                "_Field, or use SeparateFields first";
+        return false;
+    }
+
+    /* A frame the scalar path copies is never shown to zimg, so it is not checked either;
+       anything else fails here exactly when, and as, the scalar path fails. */
+    if (!f.passthrough) {
+        std::string verdict = check.check(f);
+        if (!verdict.empty()) {
+            error = verdict;
+            return false;
+        }
+    }
 
     /* _Field names the frame as a single field, stored whole; _FieldBased says it holds
-       two interleaved ones. The scalar path reads them in this order and never both. */
-    const int64_t f = vsapi->mapGetInt(props, "_Field", 0, &err);
-    if (!err) {
-        if (f != 0 && f != 1) {
-            error = "Resize: bad _Field value: " + std::to_string(f);
+       two interleaved ones. A copied frame is copied whatever it holds. */
+    if (f.interlaced && !f.passthrough) {
+        /* Two fields, and then the chroma subsampling on top, both have to come out whole
+           -- on each side with its own subsampling, since a conversion changes it. */
+        if (spec.srcH % (2u << spec.srcFmt.subSamplingH) ||
+            spec.dstH % (2u << spec.dstFmt.subSamplingH)) {
+            error = "Resize: a field based frame needs a height that divides evenly "
+                    "into two fields on every plane";
             return false;
         }
-        st->parity = f == 1 ? Parity::TopField : Parity::BottomField;
+        st->parity = Parity::Interlaced;
+    } else if (f.src.field_parity == ZIMG_FIELD_TOP) {
+        st->parity = Parity::TopField;
+    } else if (f.src.field_parity == ZIMG_FIELD_BOTTOM) {
+        st->parity = Parity::BottomField;
     } else {
-        const int64_t fb = vsapi->mapGetInt(props, "_FieldBased", 0, &err);
-        if (!err && fb != VSC_FIELD_PROGRESSIVE) {
-            if (fb != VSC_FIELD_BOTTOM && fb != VSC_FIELD_TOP) {
-                error = "Resize: bad _FieldBased value: " + std::to_string(fb);
-                return false;
-            }
-            /* Two fields, and then the chroma subsampling on top, both have to come out
-               whole -- on each side with its own subsampling, since a conversion changes
-               it. */
-            if (spec.srcH % (2u << spec.srcFmt.subSamplingH) ||
-                spec.dstH % (2u << spec.dstFmt.subSamplingH)) {
-                error = "Resize: a field based frame needs a height that divides evenly "
-                        "into two fields on every plane";
-                return false;
-            }
-            st->parity = Parity::Interlaced;
-        }
+        st->parity = Parity::Progressive;
     }
-    if (spec.deinterlace) {
-        /* Bobbing needs a frame that IS one field. The scalar path phrases this as a
-           fatal log, which aborts the process; unreachable through resize.Bob, since the
-           SeparateFields it builds on always states _Field. */
-        if (st->parity != Parity::TopField && st->parity != Parity::BottomField) {
-            error = "Resize: deinterlacing needs a frame that is a single field; set "
-                    "_Field, or use SeparateFields first";
-            return false;
-        }
-        st->dstParity = Parity::Progressive;
-    } else {
-        st->dstParity = st->parity;
-    }
+    st->dstParity = spec.deinterlace ? Parity::Progressive : st->parity;
 
-    /* chromaloc_in stands in for a frame that states none, and left sited is what a
-       subsampled format means when neither does. The frame outranks the argument, as
-       with every other tag. */
-    int64_t locIn = vsapi->mapGetInt(props, "_ChromaLocation", 0, &err);
-    if (err || locIn < 0)
-        locIn = spec.chromaLocIn >= 0 ? spec.chromaLocIn : VSC_CHROMA_LEFT;
-    if (locIn > VSC_CHROMA_BOTTOM) {
-        error = "Resize: bad _ChromaLocation value: " + std::to_string(locIn);
-        return false;
-    }
-    splitChromaLocation(locIn, &st->sitingW, &st->sitingH);
+    splitChromaLocation(f.src.chroma_location, &st->sitingW, &st->sitingH);
+    splitChromaLocation(f.dst.chroma_location, &st->dstSitingW, &st->dstSitingH);
+    st->fullIn = f.src.pixel_range == ZIMG_RANGE_FULL;
+    st->fullOut = f.dst.pixel_range == ZIMG_RANGE_FULL;
 
-    /* RGB is full range and everything else limited unless the frame says otherwise. */
-    bool fullIn = spec.rangeIn >= 0 ? spec.rangeIn == VSC_RANGE_FULL
-        : spec.srcFmt.colorFamily == cfRGB;
-    const int64_t r = vsapi->mapGetInt(props, "_Range", 0, &err);
-    if (!err) {
-        if (r != VSC_RANGE_FULL && r != VSC_RANGE_LIMITED) {
-            error = "Resize: bad _Range value: " + std::to_string(r);
-            return false;
-        }
-        fullIn = r == VSC_RANGE_FULL;
-    }
-    st->fullIn = fullIn;
-    /* Unstated, the output keeps the source's numbering while the colour family does;
-       across a family change the scalar path takes the destination family's own default
-       instead of carrying. */
-    st->fullOut = spec.rangeOut >= 0 ? spec.rangeOut == VSC_RANGE_FULL
-        : spec.sameFamily ? fullIn : spec.dstFmt.colorFamily == cfRGB;
-
-    /* Not resolved from _Matrix or matrix_in here, deliberately: zimg's API layer clears
-       the whole colorspace when source and destination agree -- the "basic no-op case" --
-       so on its scalar path a conversion that never touches the matrix numbers YCgCo
-       chroma over 224 like any other matrix, and the 219 luma span applies only where a
-       colour conversion actually runs (resolveColourFrame makes that same decision for
-       the colour path below). Reading the frame's tag here looked like the obvious thing
-       and quietly diverged from the CPU output. */
-    st->ycgco = false;
-
-    /* Where the output's chroma sits: stated, carried between two subsampled YUV
-       formats, or the destination format's own default. */
-    st->locOut = spec.chromaLocOut >= 0 ? spec.chromaLocOut
-        : spec.bothSubsampledYUV ? locIn : VSC_CHROMA_LEFT;
-    splitChromaLocation(st->locOut, &st->dstSitingW, &st->dstSitingH);
-
-    if (spec.colour.active && !resolveColourFrame(spec, props, vsapi, st, error))
-        return false;
-    return true;
+    return resolveColourFrame(spec, st, error);
 }
 
 /* ------------------------------------------------------------------------------------------
@@ -1753,7 +1594,15 @@ struct PlanePlan {
     PassPlan pass[3];
     bool share = false;
     Surface from, to;   /* what readsFrame and writesFrame refer to */
+    /* 1 resamples with the chroma kernel: only YUV chroma does. zimg resizes RGB's three
+       planes together, with the luma kernel, at either end of a conversion. */
+    int kernelClass = 0;
 };
+
+/* Which kernel a plane of a family resamples with, as a PlanePlan's kernelClass. */
+int kernelClassOf(const VSVideoFormat &fmt, int plane) {
+    return plane != 0 && fmt.colorFamily == cfYUV ? 1 : 0;
+}
 
 struct FramePlan {
     /* The colour path's input chains, source planes to WorkIn; empty otherwise. */
@@ -1906,7 +1755,7 @@ FramePlan planFrame(const ConversionSpec &spec, const FrameState &st) {
     const bool interlaced = st.parity == Parity::Interlaced;
     const ColourConfig &cc = spec.colour;
 
-    if (cc.active && !st.colourIdentity) {
+    if (st.colourPass) {
         fp.colourActive = true;
         fp.workW = cc.workW;
         fp.workH = cc.workH;
@@ -1933,8 +1782,9 @@ FramePlan planFrame(const ConversionSpec &spec, const FrameState &st) {
             PlanePlan &pp = fp.inChain[p];
             pp.from = { Surface::SrcPlane, p };
             pp.to = { Surface::WorkIn, p };
+            pp.kernelClass = kernelClassOf(spec.srcFmt, p);
             const int cls = p == 0 ? 0 : 1;
-            const KernelSpec &k = cls == 0 ? spec.kernelY : spec.kernelUV;
+            const KernelSpec &k = pp.kernelClass == 0 ? spec.kernelY : spec.kernelUV;
             const uint32_t srcPW = p == 0 ? spec.srcW : spec.srcW >> spec.srcFmt.subSamplingW;
             const uint32_t srcPH = p == 0 ? spec.srcH : spec.srcH >> spec.srcFmt.subSamplingH;
             const ChainGeom g = chainGeometry(k, cls, interlaced,
@@ -1998,8 +1848,9 @@ FramePlan planFrame(const ConversionSpec &spec, const FrameState &st) {
             PlanePlan &pp = fp.plane[p];
             pp.from = { Surface::WorkOut, p };
             pp.to = { Surface::DstPlane, p };
+            pp.kernelClass = kernelClassOf(spec.dstFmt, p);
             const int cls = p == 0 ? 0 : 1;
-            const KernelSpec &k = cls == 0 ? spec.kernelY : spec.kernelUV;
+            const KernelSpec &k = pp.kernelClass == 0 ? spec.kernelY : spec.kernelUV;
             const uint32_t dstPW = p == 0 ? spec.dstW : spec.dstW >> spec.dstFmt.subSamplingW;
             const uint32_t dstPH = p == 0 ? spec.dstH : spec.dstH >> spec.dstFmt.subSamplingH;
             const ChainGeom g = chainGeometry(k, cls, interlaced,
@@ -2042,8 +1893,9 @@ FramePlan planFrame(const ConversionSpec &spec, const FrameState &st) {
         PlanePlan &pp = fp.plane[p];
         pp.from = { Surface::SrcPlane, p };
         pp.to = { Surface::DstPlane, p };
+        pp.kernelClass = kernelClassOf(spec.dstFmt, p);
         const int cls = p == 0 ? 0 : 1;
-        const KernelSpec &k = cls == 0 ? spec.kernelY : spec.kernelUV;
+        const KernelSpec &k = pp.kernelClass == 0 ? spec.kernelY : spec.kernelUV;
         const bool chroma = spec.dstFmt.colorFamily == cfYUV && p != 0;
         const uint32_t dstPW = p == 0 ? spec.dstW : spec.dstW >> spec.dstFmt.subSamplingW;
         const uint32_t dstPH = p == 0 ? spec.dstH : spec.dstH >> spec.dstFmt.subSamplingH;
@@ -2134,9 +1986,9 @@ FramePlan planFrame(const ConversionSpec &spec, const FrameState &st) {
 }
 
 /* ------------------------------------------------------------------------------------------
-   Frame properties, the host-side half. Mirrors export_frame_props and propagate_sar for
-   the scope this path accepts; the values written are the same ones the plan computed
-   with, which is what keeps the tags and the numbers agreeing. */
+   Frame properties, the host-side half: the colour properties by the scalar path's own
+   export from the formats the plan computed with, which is what keeps the tags and the
+   numbers agreeing, and propagate_sar mirrored for the scope this path accepts. */
 
 void finishResizeProps(const ConversionSpec &spec, const FrameState &st, VSFrame *dst,
     const VSFrame *src, const VSAPI *vsapi) {
@@ -2144,41 +1996,10 @@ void finishResizeProps(const ConversionSpec &spec, const FrameState &st, VSFrame
     VSMap *props = vsapi->getFramePropertiesRW(dst);
     int err;
 
-    /* The tag only means something on subsampled YUV, and the scalar side drops it
-       otherwise rather than carrying a value that describes nothing. */
-    if (spec.dstFmt.colorFamily == cfYUV &&
-        (spec.dstFmt.subSamplingW || spec.dstFmt.subSamplingH))
-        vsapi->mapSetInt(props, "_ChromaLocation", st.locOut, maReplace);
-    else
-        vsapi->mapDeleteKey(props, "_ChromaLocation");
-
-    vsapi->mapSetInt(props, "_Range", st.fullOut ? VSC_RANGE_FULL : VSC_RANGE_LIMITED, maReplace);
-
-    /* UNSPECIFIED in the source means "not stated", so the format's own default stands --
-       which for matrix is RGB on an RGB clip and unspecified everywhere else. A tag a
-       conversion decided is stated outright instead of carried. */
-    auto carry = [&](const char *key, int64_t unspecified, int64_t fallback) {
-        int64_t v = vsapi->mapGetInt(srcProps, key, 0, &err);
-        if (err || v == unspecified)
-            v = fallback;
-        vsapi->mapSetInt(props, key, v, maReplace);
-    };
-    if (st.colourMatrixTag >= 0)
-        vsapi->mapSetInt(props, "_Matrix", st.colourMatrixTag, maReplace);
-    else
-        carry("_Matrix", VSC_MATRIX_UNSPECIFIED,
-            spec.tagMatrixIn >= 0 ? spec.tagMatrixIn
-            : (spec.dstFmt.colorFamily == cfRGB ? VSC_MATRIX_RGB : VSC_MATRIX_UNSPECIFIED));
-    if (st.colourTransferTag >= 0)
-        vsapi->mapSetInt(props, "_Transfer", st.colourTransferTag, maReplace);
-    else
-        carry("_Transfer", VSC_TRANSFER_UNSPECIFIED,
-            spec.tagTransferIn >= 0 ? spec.tagTransferIn : VSC_TRANSFER_UNSPECIFIED);
-    if (st.colourPrimariesTag >= 0)
-        vsapi->mapSetInt(props, "_Primaries", st.colourPrimariesTag, maReplace);
-    else
-        carry("_Primaries", VSC_PRIMARIES_UNSPECIFIED,
-            spec.tagPrimariesIn >= 0 ? spec.tagPrimariesIn : VSC_PRIMARIES_UNSPECIFIED);
+    exportResizeFrameProps(st.formats.dst, props, vsapi);
+    /* A frame the scalar path copies keeps every other property as it was. */
+    if (st.formats.passthrough)
+        return;
 
     int64_t sarNum = vsapi->mapGetInt(srcProps, "_SARNum", 0, &err);
     if (err)
@@ -2261,6 +2082,10 @@ struct GPUResizeData {
     VSVulkanBufferInfo ditherInfo = {};
 
     PipeSet pipes;
+
+    /* zimg's verdict on each frame's formats, so this path fails the frames the scalar
+       path fails; built once the spec is known. */
+    std::unique_ptr<ResizeFormatCheck> formatCheck;
 
     void destroyPipeSet(PipeSet &ps) {
         auto destroy = [&](ResizePipeline &p) {
@@ -2435,9 +2260,9 @@ std::string pastStorageRange(const std::string &what, VkDeviceSize bytes, VkDevi
         std::to_string(limit) + " bytes as one storage buffer";
 }
 
-bool resolveSpec(const VSMap *in, const char *kernelName, bool deinterlace,
-    const VSVideoInfo *vi, VSCore *core, const VSAPI *vsapi, ConversionSpec *out,
-    std::string &decline, std::string &error);
+bool resolveSpec(const VSMap *in, const char *kernelName, zimg_resample_filter_e filter,
+    bool deinterlace, const VSVideoInfo *vi, VSCore *core, const VSAPI *vsapi,
+    ConversionSpec *out, std::string &decline, std::string &error);
 
 const VSFrame *VS_CC gpuResizeGetFrame(int n, int activationReason, void *instanceData, void **,
     VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
@@ -2466,7 +2291,7 @@ const VSFrame *VS_CC gpuResizeGetFrame(int n, int activationReason, void *instan
 
     FrameState st;
     std::string stateError;
-    if (!resolveFrameState(spec, vsapi->getFramePropertiesRO(src), vsapi, &st, stateError))
+    if (!resolveFrameState(spec, *d->formatCheck, vsapi->getFramePropertiesRO(src), vsapi, &st, stateError))
         return fail(stateError);
 
     const FramePlan fp = planFrame(spec, st);
@@ -2655,8 +2480,7 @@ const VSFrame *VS_CC gpuResizeGetFrame(int n, int activationReason, void *instan
         const VkBuffer toBuf = surfaceBuffer(pp.to, &toStride);
         if (bindFailed)
             return;
-        const int p = pp.to.plane;
-        const int cls = (p == 0 || pset.numClasses == 1) ? 0 : 1;
+        const int cls = pset.numClasses == 1 ? 0 : pp.kernelClass;
 
         for (int i = 0; i < pp.count; i++) {
             const PassPlan &ps = pp.pass[i];
@@ -2787,43 +2611,19 @@ std::string lowercased(const char *s) {
     return r;
 }
 
-/* An enum argument in both spellings, resolved the way lookup_enum in vsresize.cpp
-   resolves it: the integer form wins and the string is only consulted when absent. */
-enum class ArgLookup { Absent, Resolved, Unsupported };
-
-template<size_t N>
-ArgLookup lookupSharedEnum(const VSMap *in, const char *key,
-    const ResizeEnumEntry (&table)[N], const VSAPI *vsapi, int64_t *value) {
-    if (present(in, key, vsapi)) {
-        *value = vsapi->mapGetInt(in, key, 0, nullptr);
-        for (const ResizeEnumEntry &e : table)
-            if (e.value == *value)
-                return ArgLookup::Resolved;
-        return ArgLookup::Unsupported;
-    }
-    const std::string strKey = std::string(key) + "_s";
-    if (!present(in, strKey.c_str(), vsapi))
-        return ArgLookup::Absent;
-    const std::string name = vsapi->mapGetData(in, strKey.c_str(), 0, nullptr);
-    if (const int *v = findResizeEnum(table, name)) {
-        *value = *v;
-        return ArgLookup::Resolved;
-    }
-    return ArgLookup::Unsupported;
-}
-
 /* Builds the spec from the argument map, or declines with a reason; an argument no path
-   accepts sets error instead, for the caller to report as final. Touches no Vulkan state
-   and owns nothing. */
-bool resolveSpec(const VSMap *in, const char *kernelName, bool deinterlace,
-    const VSVideoInfo *vi, VSCore *core, const VSAPI *vsapi, ConversionSpec *out,
-    std::string &decline, std::string &error) {
+   accepts sets error instead, the final message for the caller to report. Touches no
+   Vulkan state and owns nothing. */
+bool resolveSpec(const VSMap *in, const char *kernelName, zimg_resample_filter_e filter,
+    bool deinterlace, const VSVideoInfo *vi, VSCore *core, const VSAPI *vsapi,
+    ConversionSpec *out, std::string &decline, std::string &error) {
     auto give_up = [&](const std::string &reason) {
         decline = reason;
         return false;
     };
-    auto fail = [&](const std::string &reason) {
-        error = reason;
+    /* What no path accepts, in the scalar path's words where it has any. */
+    auto fail = [&](const std::string &message) {
+        error = message;
         return false;
     };
 
@@ -2833,67 +2633,37 @@ bool resolveSpec(const VSMap *in, const char *kernelName, bool deinterlace,
     ConversionSpec spec;
     spec.srcFmt = vi->format;
     spec.dstFmt = vi->format;
-    if (present(in, "format", vsapi)) {
-        const int id = vsapi->mapGetIntSaturated(in, "format", 0, nullptr);
-        if (!vsapi->getVideoFormatByID(&spec.dstFmt, static_cast<uint32_t>(id), core) ||
-            spec.dstFmt.colorFamily == cfUndefined)
-            return give_up("an unknown output format");
+    /* Zero, like no format at all, keeps the source's. */
+    const int64_t formatId = present(in, "format", vsapi) ? vsapi->mapGetInt(in, "format", 0, nullptr) : 0;
+    if (formatId < INT_MIN || formatId > INT_MAX)
+        return fail("Resize error: value for key \"format\" out of range");
+    if (formatId != 0 && (!vsapi->getVideoFormatByID(&spec.dstFmt, static_cast<uint32_t>(formatId), core) ||
+            spec.dstFmt.colorFamily == cfUndefined))
+        return fail("Resize error: Invalid format id.");
+
+    /* The colour arguments and zimg's parameters, read by the scalar path's own code so a
+       name it refuses is refused here in its words, and its creation-time checks, which a
+       resident clip would otherwise never meet: they refuse formats zimg has no pixel type
+       for as well. */
+    try {
+        readResizeColourArgs(in, &spec.colourArgs, vsapi);
+        readResizeGraphParams(in, filter, &spec.zimgParams, vsapi);
+        checkResizeConversion(spec.srcFmt, spec.dstFmt, spec.colourArgs, vsapi);
+    } catch (const std::exception &e) {
+        return fail(std::string("Resize error: ") + e.what());
     }
 
-    for (const VSVideoFormat *f : { &spec.srcFmt, &spec.dstFmt }) {
-        if (f->colorFamily != cfGray && f->colorFamily != cfYUV && f->colorFamily != cfRGB)
-            return give_up("an unsupported colour family");
-        /* Nothing stores video as wider integers; they only exist as intermediates
-           inside filters that widen, and PEAK would shift by the type's width. */
-        if (f->sampleType == stInteger && f->bytesPerSample > 2)
-            return give_up("a wider than 16 bit integer sample");
-    }
-
-    /* Dropping chroma is not a conversion -- the output simply has nowhere to put it --
-       and growing it out of grey fills in neutral; both stay inside the no-matrix world.
-       Everything else between families is a colour conversion. */
-    spec.dropsChroma = spec.dstFmt.colorFamily == cfGray && spec.srcFmt.colorFamily == cfYUV;
+    /* Growing chroma out of grey fills in neutral when no colour converts. */
     spec.fillsChroma = spec.srcFmt.colorFamily == cfGray && spec.dstFmt.colorFamily == cfYUV;
-    spec.sameFamily = spec.srcFmt.colorFamily == spec.dstFmt.colorFamily;
 
-    int64_t v;
-    switch (lookupSharedEnum(in, "range", resizeRangeTable, vsapi, &v)) {
-    case ArgLookup::Resolved: spec.rangeOut = static_cast<int>(v); break;
-    case ArgLookup::Unsupported: return give_up("a range this path does not recognise");
-    case ArgLookup::Absent: break;
-    }
-    switch (lookupSharedEnum(in, "range_in", resizeRangeTable, vsapi, &v)) {
-    case ArgLookup::Resolved: spec.rangeIn = static_cast<int>(v); break;
-    case ArgLookup::Unsupported: return give_up("a range_in this path does not recognise");
-    case ArgLookup::Absent: break;
-    }
-    switch (lookupSharedEnum(in, "chromaloc", resizeChromaLocTable, vsapi, &v)) {
-    case ArgLookup::Resolved: spec.chromaLocOut = v; break;
-    case ArgLookup::Unsupported: return give_up("a chroma location this path does not recognise");
-    case ArgLookup::Absent: break;
-    }
-    switch (lookupSharedEnum(in, "chromaloc_in", resizeChromaLocTable, vsapi, &v)) {
-    case ArgLookup::Resolved: spec.chromaLocIn = v; break;
-    case ArgLookup::Unsupported: return give_up("a chromaloc_in this path does not recognise");
-    case ArgLookup::Absent: break;
-    }
-
-    int ditherErr;
-    const char *ditherType = vsapi->mapGetData(in, "dither_type", 0, &ditherErr);
-    if (!ditherErr) {
-        const std::string d = ditherType;
-        if (d == "none")
-            spec.dither = DitherMode::None;
-        else if (d == "ordered")
-            spec.dither = DitherMode::Ordered;
-        else if (d == "random")
-            spec.dither = DitherMode::Random;
-        else if (d == "error_diffusion")
-            /* Error diffusion is a serial recurrence over the whole image; the scalar
-               implementation is the right one for it. */
-            return give_up("error diffusion dithering");
-        else
-            return give_up("a dither_type this path does not recognise");
+    switch (spec.zimgParams.dither_type) {
+    case ZIMG_DITHER_NONE: spec.dither = DitherMode::None; break;
+    case ZIMG_DITHER_ORDERED: spec.dither = DitherMode::Ordered; break;
+    case ZIMG_DITHER_RANDOM: spec.dither = DitherMode::Random; break;
+    default:
+        /* Error diffusion is a serial recurrence over the whole image; the scalar
+           implementation is the right one for it. */
+        return give_up("error diffusion dithering");
     }
     /* Asking for a specific CPU is a statement about where the work should run. */
     if (present(in, "cpu_type", vsapi))
@@ -2903,9 +2673,9 @@ bool resolveSpec(const VSMap *in, const char *kernelName, bool deinterlace,
     if (!makeKernelSpec(lowercased(kernelName),
             optFloat(in, "filter_param_a", NAN, vsapi),
             optFloat(in, "filter_param_b", NAN, vsapi), &spec.kernelY, invalid))
-        return invalid.empty() ? give_up("the kernel or its parameters are not implemented") : fail(invalid);
-    /* zimg's own quirk, kept deliberately: the uv kernel is chosen by plane index, so on
-       RGB it applies to green and blue. Matching resize matters more than the name. */
+        return invalid.empty() ? give_up("the kernel or its parameters are not implemented") : fail("Resize: " + invalid);
+    /* Only YUV chroma resamples with it: zimg resizes RGB's three planes together with the
+       luma kernel, which kernelClassOf follows at each end of a conversion. */
     int uvErr;
     const char *uvName = vsapi->mapGetData(in, "resample_filter_uv", 0, &uvErr);
     if (uvErr) {
@@ -2913,7 +2683,7 @@ bool resolveSpec(const VSMap *in, const char *kernelName, bool deinterlace,
     } else if (!makeKernelSpec(uvName,
             optFloat(in, "filter_param_a_uv", NAN, vsapi),
             optFloat(in, "filter_param_b_uv", NAN, vsapi), &spec.kernelUV, invalid)) {
-        return invalid.empty() ? give_up("the chroma kernel or its parameters are not implemented") : fail(invalid);
+        return invalid.empty() ? give_up("the chroma kernel or its parameters are not implemented") : fail("Resize: " + invalid);
     }
     spec.uvDiffers = !(spec.kernelUV == spec.kernelY);
 
@@ -2923,9 +2693,9 @@ bool resolveSpec(const VSMap *in, const char *kernelName, bool deinterlace,
     const int dstWArg = present(in, "width", vsapi) ? vsapi->mapGetIntSaturated(in, "width", 0, nullptr) : 0;
     const int dstHArg = present(in, "height", vsapi) ? vsapi->mapGetIntSaturated(in, "height", 0, nullptr) : 0;
     if (dstWArg < 0)
-        return fail("value for key \"width\" out of range");
+        return fail("Resize error: value for key \"width\" out of range");
     if (dstHArg < 0)
-        return fail("value for key \"height\" out of range");
+        return fail("Resize error: value for key \"height\" out of range");
     spec.srcW = static_cast<uint32_t>(vi->width);
     spec.srcH = static_cast<uint32_t>(vi->height);
     spec.dstW = dstWArg > 0 ? static_cast<uint32_t>(dstWArg) : spec.srcW;
@@ -2937,25 +2707,20 @@ bool resolveSpec(const VSMap *in, const char *kernelName, bool deinterlace,
     /* An output the chroma planes cannot be cut from. */
     if ((spec.dstW & ((1u << spec.dstFmt.subSamplingW) - 1)) ||
         (spec.dstH & ((1u << spec.dstFmt.subSamplingH) - 1)))
-        return fail("image dimensions must be divisible by subsampling factor");
+        return fail("Resize error " + std::to_string(ZIMG_ERROR_IMAGE_NOT_DIVISIBLE) +
+            ": image dimensions must be divisible by subsampling factor");
 
-    spec.activeLeft = optFloat(in, "src_left", 0.0, vsapi);
-    spec.activeTop = optFloat(in, "src_top", 0.0, vsapi);
-    spec.activeWidth = optFloat(in, "src_width", vi->width, vsapi);
-    spec.activeHeight = optFloat(in, "src_height", vi->height, vsapi);
+    /* NaN is unset, to zimg as to the scalar path: the whole image. */
+    spec.window[0] = optFloat(in, "src_left", NAN, vsapi);
+    spec.window[1] = optFloat(in, "src_top", NAN, vsapi);
+    spec.window[2] = optFloat(in, "src_width", NAN, vsapi);
+    spec.window[3] = optFloat(in, "src_height", NAN, vsapi);
+    spec.activeLeft = std::isnan(spec.window[0]) ? 0.0 : spec.window[0];
+    spec.activeTop = std::isnan(spec.window[1]) ? 0.0 : spec.window[1];
+    spec.activeWidth = std::isnan(spec.window[2]) ? vi->width : spec.window[2];
+    spec.activeHeight = std::isnan(spec.window[3]) ? vi->height : spec.window[3];
     if (spec.activeWidth <= 0 || spec.activeHeight <= 0)
-        return fail("active window must be positive");
-    /* What remains is NaN, which the scalar path reads as the whole image, so it is only
-       this path that cannot take it. */
-    if (!(spec.activeWidth > 0) || !(spec.activeHeight > 0))
-        return give_up("bad source window");
-    spec.windowed = spec.activeLeft != 0 || spec.activeTop != 0 ||
-        spec.activeWidth != vi->width || spec.activeHeight != vi->height;
-
-    spec.bothSubsampledYUV = spec.dstFmt.colorFamily == cfYUV &&
-        (spec.dstFmt.subSamplingW || spec.dstFmt.subSamplingH) &&
-        spec.srcFmt.colorFamily == cfYUV &&
-        (spec.srcFmt.subSamplingW || spec.srcFmt.subSamplingH);
+        return fail("Resize: active window must be positive");
 
     /* Same cost model the scalar path uses to order its passes: whichever order makes
        the intermediate smaller wins, which for a downscale means shrinking the larger
@@ -2965,182 +2730,20 @@ bool resolveSpec(const VSMap *in, const char *kernelName, bool deinterlace,
     const double vFirstCost = std::max(yscale, 1.0) + yscale * std::max(xscale, 1.0) * 2.0;
     spec.hFirst = hFirstCost < vFirstCost;
 
-    /* ---- colour. Which conversion, if any, these arguments ask for; everything the
-       fused pass cannot mean yet declines here so the scalar graph answers instead. */
-    auto lookupColour = [&](const char *key, const auto &table, int64_t unspec,
-        int64_t *value, ArgLookup *res, const char *what) -> bool {
-        *res = lookupSharedEnum(in, key, table, vsapi, value);
-        if (*res == ArgLookup::Unsupported) {
-            decline = std::string("a ") + what + " this path does not recognise";
-            return false;
-        }
-        /* Naming "unspec" outright means the same as saying nothing. */
-        if (*res == ArgLookup::Resolved && *value == unspec)
-            *res = ArgLookup::Absent;
-        return true;
-    };
-    int64_t matrixVal = -1, matrixInVal = -1, transferVal = -1, transferInVal = -1,
-        primariesVal = -1, primariesInVal = -1;
-    ArgLookup matrixArg, matrixInArg, transferArg, transferInArg, primariesArg, primariesInArg;
-    if (!lookupColour("matrix", resizeMatrixTable, VSC_MATRIX_UNSPECIFIED, &matrixVal, &matrixArg, "matrix") ||
-        !lookupColour("matrix_in", resizeMatrixTable, VSC_MATRIX_UNSPECIFIED, &matrixInVal, &matrixInArg, "matrix_in") ||
-        !lookupColour("transfer", resizeTransferTable, VSC_TRANSFER_UNSPECIFIED, &transferVal, &transferArg, "transfer") ||
-        !lookupColour("transfer_in", resizeTransferTable, VSC_TRANSFER_UNSPECIFIED, &transferInVal, &transferInArg, "transfer_in") ||
-        !lookupColour("primaries", resizePrimariesTable, VSC_PRIMARIES_UNSPECIFIED, &primariesVal, &primariesArg, "primaries") ||
-        !lookupColour("primaries_in", resizePrimariesTable, VSC_PRIMARIES_UNSPECIFIED, &primariesInVal, &primariesInArg, "primaries_in"))
-        return false;
+    spec.peakLuminance = std::isnan(spec.zimgParams.nominal_peak_luminance) ? 100.0
+        : spec.zimgParams.nominal_peak_luminance;
+    spec.approximateGamma = spec.zimgParams.allow_approximate_gamma != 0;
 
-    const bool srcYuvish = spec.srcFmt.colorFamily == cfYUV || spec.srcFmt.colorFamily == cfGray;
-    const bool dstYuvish = spec.dstFmt.colorFamily == cfYUV || spec.dstFmt.colorFamily == cfGray;
-    const bool toRGB = srcYuvish && spec.dstFmt.colorFamily == cfRGB;
-    const bool toYUV = spec.srcFmt.colorFamily == cfRGB && dstYuvish;
-    const bool bothRGB = spec.srcFmt.colorFamily == cfRGB && spec.dstFmt.colorFamily == cfRGB;
-    const bool bothYUV = spec.srcFmt.colorFamily == cfYUV && spec.dstFmt.colorFamily == cfYUV;
-    const bool needsTransfer = transferArg == ArgLookup::Resolved;
-    const bool needsGamut = primariesArg == ArgLookup::Resolved;
-    /* One YUV matrix to another is out through RGB and back in. The matrix argument
-       makes it a conversion outright; a transfer or gamut change without one still
-       passes through RGB, re-encoding with the same per-frame matrix it decoded with. */
-    const bool yuvToYuvMatrix = bothYUV && matrixArg == ArgLookup::Resolved;
-    const bool yuvToYuvSame = bothYUV && !yuvToYuvMatrix && (needsTransfer || needsGamut);
-    const bool yuvToYuv = yuvToYuvMatrix || yuvToYuvSame;
-
-    /* The _in arguments state what the source is; they ask for nothing on their own. So
-       an output tag that no conversion decided falls back to them rather than to
-       unspecified, which is the rule the scalar path follows for a frame carrying no tag
-       of its own. True whether or not anything else here converts. */
-    if (matrixInArg == ArgLookup::Resolved)
-        spec.tagMatrixIn = matrixInVal;
-    if (transferInArg == ArgLookup::Resolved)
-        spec.tagTransferIn = transferInVal;
-    if (primariesInArg == ArgLookup::Resolved)
-        spec.tagPrimariesIn = primariesInVal;
-
-    if (!(toRGB || toYUV || yuvToYuv || needsTransfer || needsGamut)) {
-        if (!spec.sameFamily && !spec.dropsChroma && !spec.fillsChroma)
-            return give_up("a colour family conversion");
-        /* Nothing is converted and the only arguments that can still be here are the _in
-           ones, so the output is what it would be with no argument at all, retagged.
-           Declining these turned `matrix_in_s=...` on an ordinary 4:2:0 to 4:4:4 resize
-           into a hard error. The one combination left to refuse is the one the scalar
-           path refuses too, with "RGB color family cannot have YUV matrix coefficients". */
-        if (matrixInArg == ArgLookup::Resolved && spec.srcFmt.colorFamily == cfRGB &&
-                matrixInVal != VSC_MATRIX_RGB)
-            return give_up("matrix_in names something other than RGB on an RGB source");
-    } else {
-        if ((needsTransfer || needsGamut) && !(toRGB || toYUV || bothRGB || yuvToYuv))
-            return give_up("a transfer or primaries conversion that does not pass through RGB");
-
+    /* ---- colour. Whether a frame converts is decided per frame from its resolved
+       formats, but which calls can lead to a colour pass at all is known here: an RGB end
+       facing one that is not -- grey made RGB is a copy, which the pass makes too -- or an
+       output colorspace argument. Without either, the output inherits the source's
+       colorspace whatever the frame says, and nothing can convert. */
+    const ResizeColourParams &outArgs = spec.colourArgs.out;
+    if ((spec.srcFmt.colorFamily == cfRGB) != (spec.dstFmt.colorFamily == cfRGB) ||
+        outArgs.matrix || outArgs.transfer || outArgs.primaries) {
         ColourConfig cc;
         cc.active = true;
-        cc.workInFamily = spec.srcFmt.colorFamily == cfRGB ? cfRGB : cfYUV;
-        cc.workOutFamily = spec.dstFmt.colorFamily == cfRGB ? cfRGB : cfYUV;
-        cc.inMatActive = toRGB || yuvToYuv;
-        cc.outMatActive = toYUV || yuvToYuv;
-
-        /* Which kind of matrix an argument value names; ordinary values additionally
-           have to be implemented. The per-frame path makes the same decision from
-           _Matrix in resolveColourFrame. */
-        auto argKind = [](int64_t v, ColourConfig::MatKind *kind) {
-            if (v == VSC_MATRIX_BT2020_CL)
-                *kind = ColourConfig::MatCL2020;
-            else if (v == VSC_MATRIX_CHROMATICITY_DERIVED_CL)
-                *kind = ColourConfig::MatCLPrim;
-            else if (v == VSC_MATRIX_CHROMATICITY_DERIVED_NCL)
-                *kind = ColourConfig::MatNclPrim;
-            else if (v == VSC_MATRIX_ICTCP)
-                *kind = ColourConfig::MatICtCp;
-            else {
-                zimg::colorspace::MatrixCoefficients mc;
-                if (!matrixCoeffOfValue(v, &mc))
-                    return false;
-                *kind = ColourConfig::MatFixed;
-            }
-            return true;
-        };
-
-        if (cc.inMatActive) {
-            /* Whatever kind matrix_in names it is the fallback for frames without _Matrix and
-               nothing more; the frame outranks it, special kinds included, as on the scalar
-               path. Resolved here only so a value this path does not implement declines. */
-            if (matrixInArg == ArgLookup::Resolved) {
-                ColourConfig::MatKind kind;
-                if (!argKind(matrixInVal, &kind))
-                    return give_up("a matrix_in this path does not implement");
-                cc.inMatrixFallback = matrixInVal;
-            }
-        } else if (matrixInArg == ArgLookup::Resolved && matrixInVal != VSC_MATRIX_RGB) {
-            return give_up("matrix_in names something other than RGB on an RGB source");
-        }
-
-        if (cc.outMatActive) {
-            if (yuvToYuvSame) {
-                cc.outKind = ColourConfig::MatFrameSame;
-            } else {
-                if (toYUV && matrixArg != ArgLookup::Resolved)
-                    return give_up("no matrix for a conversion to YUV");
-                ColourConfig::MatKind k;
-                if (!argKind(matrixVal, &k))
-                    return give_up("a matrix this path does not implement");
-                cc.outKind = k;
-                cc.outMatrixValue = matrixVal;
-            }
-        } else if (matrixArg == ArgLookup::Resolved && matrixVal != VSC_MATRIX_RGB) {
-            return give_up("a matrix named on a call that stays in RGB");
-        }
-
-        /* A special matrix -- constant luminance, chromaticity derived or ICtCp -- makes
-           the _in fallback arguments meaningful on their own, since those stages read
-           the transfer and primaries as inputs. */
-        auto isSpecialValue = [](int64_t v) {
-            return v == VSC_MATRIX_BT2020_CL || v == VSC_MATRIX_CHROMATICITY_DERIVED_CL ||
-                v == VSC_MATRIX_CHROMATICITY_DERIVED_NCL || v == VSC_MATRIX_ICTCP;
-        };
-        const bool clSpecialNamed =
-            (matrixInArg == ArgLookup::Resolved && isSpecialValue(matrixInVal)) ||
-            (matrixArg == ArgLookup::Resolved && isSpecialValue(matrixVal));
-
-        if (needsTransfer) {
-            const int c = transferCurveOfValue(transferVal);
-            if (c < 0)
-                return give_up("a transfer this path does not implement");
-            cc.doTransfer = true;
-            cc.outCurve = c;
-            cc.outTransferValue = transferVal;
-        }
-        if (transferInArg == ArgLookup::Resolved) {
-            if (transferCurveOfValue(transferInVal) < 0)
-                return give_up("a transfer_in this path does not implement");
-            cc.transferInFallback = transferInVal;
-            /* Naming only the input curve with nothing that decodes is a tag change with
-               no pixels behind it; alongside a gamut, constant luminance or ICtCp stage
-               it says what to linearise from. */
-            if (!needsTransfer && !needsGamut && !clSpecialNamed)
-                return give_up("transfer_in without transfer");
-        }
-
-        if (needsGamut) {
-            zimg::colorspace::ColorPrimaries p;
-            if (!primariesOfValue(primariesVal, &p))
-                return give_up("primaries this path does not implement");
-            cc.doGamut = true;
-            cc.outPrimValue = primariesVal;
-            /* chromatic_adaptation is accepted and ignored: zimg reads it only from API
-               2.5 up, so the scalar path quietly does the same thing. The white patch
-               test pins both paths to the no-adaptation answer. */
-        }
-        /* primaries_in without primaries used to be declined here. It converts no gamut
-           -- that needs the output side named -- so all it does is say what the source
-           is, which settles the input tag that then carries out, and feeds a
-           chromaticity-derived matrix if one is in play. The block below already does
-           both; declining first only stopped it. */
-        if (primariesInArg == ArgLookup::Resolved) {
-            zimg::colorspace::ColorPrimaries p;
-            if (!primariesOfValue(primariesInVal, &p))
-                return give_up("primaries_in this path does not implement");
-            cc.primInFallback = primariesInVal;
-        }
-        cc.peakLuminance = optFloat(in, "nominal_luminance", 100.0, vsapi);
 
         /* The colour pass runs at the smaller of the two sizes on each axis, which is
            what leaves every axis resampled exactly once: a downscale does all of it
@@ -3192,10 +2795,11 @@ bool resolveSpec(const VSMap *in, const char *kernelName, bool deinterlace,
 
 /* Builds a GPU resize node into out and returns true, or returns false, in which case
    either decline names an argument the compute path does not model and out is untouched,
-   or the path failed at something it does implement and the final message is already in
-   out. */
-bool createGPUResize(const VSMap *in, VSMap *out, const char *kernelName, bool deinterlace,
-    VSCore *core, const VSAPI *vsapi, std::string &decline) {
+   or the final message is already in out: the path failed at something it does
+   implement, or the arguments are wrong for any path. */
+bool createGPUResize(const VSMap *in, VSMap *out, const char *kernelName,
+    zimg_resample_filter_e filter, bool deinterlace, VSCore *core, const VSAPI *vsapi,
+    std::string &decline) {
     VSNode *node = vsapi->mapGetNode(in, "clip", 0, nullptr);
     const VSVideoInfo *vi = vsapi->getVideoInfo(node);
 
@@ -3223,12 +2827,13 @@ bool createGPUResize(const VSMap *in, VSMap *out, const char *kernelName, bool d
     if (!isConstantVideoFormat(vi))
         return give_up("a variable format or variable dimension clip");
     std::string error;
-    if (!resolveSpec(in, kernelName, deinterlace, vi, core, vsapi, &d->pipes.spec, decline, error)) {
+    if (!resolveSpec(in, kernelName, filter, deinterlace, vi, core, vsapi, &d->pipes.spec, decline, error)) {
         if (!error.empty())
-            return hard_error(error);
+            vsapi->mapSetError(out, error.c_str());
         vsapi->freeNode(node);
         return false;
     }
+    d->formatCheck = std::make_unique<ResizeFormatCheck>(d->pipes.spec.zimgParams);
     d->vi = *vi;
     d->vi.width = static_cast<int>(d->pipes.spec.dstW);
     d->vi.height = static_cast<int>(d->pipes.spec.dstH);
