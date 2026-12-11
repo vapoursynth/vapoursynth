@@ -631,8 +631,9 @@ Classes and Functions
 
       Per plane of *node*, (band, ring_bytes): how many rows the filters
       running together work on at a time, the plane's height when *node* runs
-      alone and 0 for a plane shared with a requested frame, and the bytes of
-      the rows kept between them.
+      alone, -1 when its size varies, which makes the plane whole at the size
+      of each frame, and 0 for a plane shared with a requested frame, and the
+      bytes of the rows kept between them.
 
    .. py:method:: reason(node, frame=None)
 

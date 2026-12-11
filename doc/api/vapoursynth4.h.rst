@@ -3763,11 +3763,17 @@ struct VSAPI
 
          * other_readers: something outside the filters running together reads
            it as well, or they read it at another frame too, so its cache
-           computes it once for all of them.
+           computes it once for all of them. That includes a filter that isn't
+           cheap below one computed again in every tree reading it, a chain of
+           cheap filters longer than a tree computes again, and a cheap filter
+           that a consumer takes as a whole frame anyway or that more than one
+           consumer beside the tree reads.
 
          * request_pattern: a consumer requests it in another pattern than
            rpStrictSpatial or rpNoFrameReuse (see VSRequestPattern_), as for an
-           input shorter than the output, which repeats its last frame.
+           input shorter than the output, which repeats its last frame. A cheap
+           filter is only kept out for it when more than two frames of the
+           consumer show the frame.
 
          * cache_override: SetVideoCache keeps its cache.
 
@@ -3801,9 +3807,10 @@ struct VSAPI
       * "bands" and "ring_bytes"
 
          Per plane of *node*: how many rows the filters running together work
-         on at a time, the plane's height when *node* runs alone and 0 for a
-         plane shared with a requested frame; and the bytes of the rows kept
-         between them.
+         on at a time, the plane's height when *node* runs alone, -1 when its
+         size varies, which makes the plane whole at the size of each frame,
+         and 0 for a plane shared with a requested frame; and the bytes of the
+         rows kept between them.
 
       Like the other functions declared with VS_GRAPH_API it requires the API
       version to match the header's exactly (see
@@ -4033,8 +4040,17 @@ Some of the core's own filters, which only copy, compute a point operation or a
 3x3 kernel, are cheap enough that computing their rows again beats reading
 them from a cache: the core runs them together with every tree that reads them,
 even where other frames or other consumers read the same rows, and so does it
-with frame and plane maps, which compute nothing. A tree recomputes at most 16
-such filters, and what they read that isn't cheap is requested as a frame.
+with frame and plane maps, which compute nothing. A tree computes at most 16
+filters again that way, counting everything below the one read elsewhere, and a
+chain longer than that is a frame of its own. What they read that isn't cheap is
+requested as a frame, by each of those trees, so the core keeps that filter's
+cache on for as long as they do. A frame that more than two frames of its
+consumer show, such as a still under a longer clip or a frame Loop or
+FreezeFrames repeats, is requested as a frame as well, and computed once. So is
+a cheap filter that more than one consumer beside the tree reads, and one a
+consumer takes as a whole frame whatever happens: a filter that isn't tiled,
+also through frame and plane maps, or a tiled one reading it whole or through
+another plane. Computing it again would only repeat what that frame holds.
 That is what lets the usual reinterlacing chain of SeparateFields, SelectEvery,
 DoubleWeave and SelectEvery run as one tree, each field being read by two woven
 frames.

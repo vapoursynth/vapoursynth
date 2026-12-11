@@ -710,6 +710,15 @@ static void VS_CC splitPlanesCreate(const VSMap *in, VSMap *out, void *userData,
     for (int i = 0; i < numPlanes; i++) {
         vsapi->mapSetInt(map, "planes", i, maReplace);
         VSMap *tmp = vsapi->invoke(vsapi->getPluginByID(VSH_STD_PLUGIN_ID, core), "ShufflePlanes", map);
+        /* ShufflePlanes refuses what this doesn't check, a clip whose size varies. */
+        if (const char *error = vsapi->mapGetError(tmp)) {
+            const std::string message = std::string("SplitPlanes: ") + error;
+            vsapi->freeMap(tmp);
+            vsapi->freeMap(map);
+            vsapi->clearMap(out);
+            vsapi->mapSetError(out, message.c_str());
+            return;
+        }
         vsapi->mapConsumeNode(out, "clip", vsapi->mapGetNode(tmp, "clip", 0, nullptr), maAppend);
         vsapi->freeMap(tmp);
     }
@@ -880,10 +889,10 @@ static void VS_CC separateFieldsCreate(const VSMap *in, VSMap *out, void *userDa
     }
     VSTileInput input = { vsapi->mapGetNode(frames, "clip", 0, nullptr) };
     vsapi->freeMap(frames);
+    /* Row y of a field is row 2y or 2y + 1 of the frame, both among the two rows the rate maps it to. */
     for (VSTileWindow &window : input.windows) {
         window.rateNum = 2;
         window.rateDen = 1;
-        window.haloBottom = 1;
     }
     vsapi->freeNode(d->node);
     d->node = input.node;
@@ -916,7 +925,9 @@ static int VS_CC doubleWeaveMapFrame(int n, [[maybe_unused]] int *input, [[maybe
 }
 
 /* Which of the two fields is the top one: the one _Field says, or by the frame's parity and tff,
-   left in frameState for doubleWeaveProcess as the input it comes from. */
+   left in frameState for doubleWeaveProcess as the input it comes from. The last frame weaves the
+   clip's last field with itself, the frame after it being that field again, and is top field
+   first whatever its parity, as it always was. */
 static int VS_CC doubleWeaveBeginFrame(int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const DoubleWeaveData *d = static_cast<const DoubleWeaveData *>(instanceData);
     int err;
@@ -939,7 +950,8 @@ static int VS_CC doubleWeaveBeginFrame(int n, [[maybe_unused]] const VSVideoInfo
     }
     *frameState = reinterpret_cast<void *>(static_cast<uintptr_t>(top));
     vsapi->mapDeleteKey(outputProps, "_Field");
-    vsapi->mapSetInt(outputProps, "_FieldBased", 1 + (top == 0), maReplace);
+    const bool sameField = n >= d->vi.numFrames - 1;
+    vsapi->mapSetInt(outputProps, "_FieldBased", 1 + (top == 0 || sameField), maReplace);
     return 1;
 }
 

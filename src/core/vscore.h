@@ -1037,7 +1037,18 @@ private:
     bool cacheOverride = false;
     std::atomic<bool> cacheEnabled = false;
     bool cacheLastOnly = false;
+    /* Set by requestedAgainByTrees, until the consumers change or no tree has said so again
+       while the node's one consumer asked to run together with it treeCacheLapse times. */
+    bool cacheForTrees = false;
+    int cacheForTreesRefusals = 0;
+    static constexpr int treeCacheLapse = 64;
+    /* How many consumer edges take the node's frames whole, see framesTaken. */
+    int frameTakers = 0;
     VSCache cache;
+
+    bool takesFramesOf(const VSNode *source) const;
+    void changeFrameTakers(int delta);
+    void passOnFrameTakers(int delta);
 
     void registerCache();
     void unregisterCache();
@@ -1098,8 +1109,10 @@ public:
     /* Whether consumer, a tiled node or a frame or plane map in a tiled node's tree, may make this
        tiled node's, frame map's or plane map's frames part of its own instead of requesting them:
        nothing caches them and consumer is the only consumer, never requesting a frame twice.
-       Consumers and cache modes change as the graph grows, so this is asked anew for every frame. */
-    bool fusableInto(const VSNode *consumer);
+       Consumers and cache modes change as the graph grows, so this is asked anew for every frame.
+       counts says the tree computes consumer once, not again beside other trees: a cache only
+       requestedAgainByTrees keeps then lapses after treeCacheLapse such asks in a row. */
+    bool fusableInto(const VSNode *consumer, bool counts);
 
     /* For a tiled node, frame map or plane map read by several consumers, each requesting with
        rpStrictSpatial or rpNoFrameReuse, and whose cache no SetVideoCache override keeps: how many
@@ -1110,9 +1123,24 @@ public:
 
     /* Why neither fusableInto nor sharedConsumerEdges accepts the node, as getTiledPlan reports
        it: "not_tiled" for a node made some other way, "linear", "cache_override" for a
-       SetVideoCache override keeping its cache, and else "request_pattern", a consumer requesting
-       its frames in another pattern than rpStrictSpatial or rpNoFrameReuse. */
+       SetVideoCache override keeping its cache, "other_readers" for a cache requestedAgainByTrees
+       keeps, and else "request_pattern", a consumer requesting its frames in another pattern than
+       rpStrictSpatial or rpNoFrameReuse. */
     const char *fusionRefusal();
+
+    /* Told by a tiled node's tree that computes a consumer of this node again in every tree
+       reading that consumer (see addInput in vstiled.cpp), and so requests this node's frames
+       once for each of those trees whatever its consumers' request patterns say: its cache stays
+       on, for every frame, until its consumers change or it lapses (fusableInto). A SetVideoCache
+       override still decides. */
+    void requestedAgainByTrees();
+
+    /* Whether some consumer requests the node's frames whole whatever tiled trees do: a filter
+       not made as a tiled filter or map, a tiled filter that says so for this input
+       (VSFusableFilter::takesFrames), or a map whose own frames are taken that way. Computing
+       the node again in a tree then repeats what that frame holds. Nothing tells of frames
+       requested from outside the graph, as an output's are. */
+    bool framesTaken();
 
     /* The time spent in the node's filter, a tiled node's covering the filters that computed rows
        together with it as well (getUnitMembers). Resetting it resets those too. */

@@ -34,6 +34,11 @@ struct VSFusableFilter {
 
     const Kind kind;
     std::vector<VSNode *> inputs; /* the references are the node's dependencies */
+    /* Per input of a tiled node, whether it requests that input's frames whole whatever tree it
+       is part of: one making whole frames does, and one reading the input whole or through another
+       plane. Empty for a map, which requests its inputs' frames only when its own are requested
+       (see VSNode::framesTaken). */
+    std::vector<char> takesFrames;
     VSFilterBeginFrame beginFrame = nullptr;
     VSFilterFree freeFunc = nullptr;
     void *instanceData = nullptr;

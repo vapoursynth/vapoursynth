@@ -2998,8 +2998,10 @@ cdef class TiledPlan(object):
         for node, frame, reason in self.externals:
             lines.append(f'\trequests {node.node_name} frame {frame}: {reason}')
         for plane, (band, ring_bytes) in enumerate(self.planes):
-            if band:
+            if band > 0:
                 lines.append(f'\tplane {plane}: {band} rows at a time, {ring_bytes} bytes of rings')
+            elif band < 0:
+                lines.append(f'\tplane {plane}: the whole plane at once, at the size of each frame')
             else:
                 lines.append(f'\tplane {plane}: shared with a requested frame')
         return '\n'.join(lines) + '\n'

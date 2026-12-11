@@ -37,6 +37,7 @@
 
 // Internal filter headers
 #include "internalfilters.h"
+#include "vstiled.h"
 
 using namespace vsh;
 
@@ -1098,6 +1099,10 @@ VSNode::~VSNode() {
 
     cache.clear();
 
+    /* A map still counted as having its frames taken takes that back from its inputs. */
+    if (frameTakers > 0)
+        passOnFrameTakers(-1);
+
     for (auto &iter : dependencies) {
         iter.source->removeConsumer(this, iter.requestPattern);
         iter.source->release();
@@ -1127,49 +1132,121 @@ void VSNode::unregisterCache() {
 
 void VSNode::updateCacheState() {
     if (!cacheOverride) {
-        cacheEnabled = (consumers.size() != 1) || (consumers.size() == 1 && consumers[0].requestPattern != rpStrictSpatial && consumers[0].requestPattern != rpNoFrameReuse);
-        cacheLastOnly = (consumers.size() == 1) && (consumers[0].requestPattern == rpFrameReuseLastOnly);
+        cacheEnabled = cacheForTrees || (consumers.size() != 1) || (consumers.size() == 1 && consumers[0].requestPattern != rpStrictSpatial && consumers[0].requestPattern != rpNoFrameReuse);
+        cacheLastOnly = !cacheForTrees && (consumers.size() == 1) && (consumers[0].requestPattern == rpFrameReuseLastOnly);
 
         if (!cacheEnabled)
             cache.clear();
     }
 }
 
+/* Whether this node, as a consumer of source, requests its frames whole whatever tree it is part
+   of. A map only does while its own frames are taken, which passOnFrameTakers tells its inputs. */
+bool VSNode::takesFramesOf(const VSNode *source) const {
+    if (!fusable)
+        return true;
+    for (size_t i = 0; i < fusable->inputs.size() && i < fusable->takesFrames.size(); i++)
+        if (fusable->inputs[i] == source && fusable->takesFrames[i])
+            return true;
+    return false;
+}
+
+bool VSNode::framesTaken() {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    VS_LOCK_HELD(vsLockNodeCache);
+    return frameTakers > 0;
+}
+
+void VSNode::changeFrameTakers(int delta) {
+    bool before, after;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        VS_LOCK_HELD(vsLockNodeCache);
+        before = frameTakers > 0;
+        frameTakers += delta;
+        after = frameTakers > 0;
+    }
+    if (before != after)
+        passOnFrameTakers(after ? 1 : -1);
+}
+
+/* A map requests the frames of its inputs when its own are requested, so its inputs' frames are
+   taken while its own are. Called with no lock held: each node counts under its own, and two
+   changes passing each other only leave a count off until both have arrived. */
+void VSNode::passOnFrameTakers(int delta) {
+    if (!fusable || fusable->kind == VSFusableFilter::Kind::Tiled)
+        return;
+    for (const VSFilterDependency &dependency : dependencies)
+        dependency.source->changeFrameTakers(delta);
+}
+
 void VSNode::addConsumer(VSNode *consumer, int strictSpatial) {
+    bool before, after;
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
         VS_LOCK_HELD(vsLockNodeCache);
         consumers.push_back({consumer, strictSpatial});
+        cacheForTrees = false;
+        before = frameTakers > 0;
+        if (consumer->takesFramesOf(this))
+            frameTakers++;
+        after = frameTakers > 0;
 
         updateCacheState();
     }
     registerCache();
+    if (before != after)
+        passOnFrameTakers(after ? 1 : -1);
 }
 
 void VSNode::removeConsumer(VSNode *consumer, int strictSpatial) {
+    bool before, after;
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
         VS_LOCK_HELD(vsLockNodeCache);
+        before = frameTakers > 0;
         for (auto iter = consumers.begin(); iter != consumers.end(); ++iter) {
             if (iter->source == consumer && iter->requestPattern == strictSpatial) {
                 consumers.erase(iter);
+                if (consumer->takesFramesOf(this))
+                    frameTakers--;
                 break;
             }
         }
+        after = frameTakers > 0;
+        cacheForTrees = false;
 
         updateCacheState();
     }
     registerCache();
+    if (before != after)
+        passOnFrameTakers(after ? 1 : -1);
 }
 
 
-bool VSNode::fusableInto(const VSNode *consumer) {
+bool VSNode::fusableInto(const VSNode *consumer, bool counts) {
     if (!fusable)
         return false;
-    std::lock_guard<std::mutex> lock(cacheMutex);
-    VS_LOCK_HELD(vsLockNodeCache);
-    return !cacheEnabled && !cacheLinear && consumers.size() == 1 && consumers[0].source == consumer &&
-        (consumers[0].requestPattern == rpStrictSpatial || consumers[0].requestPattern == rpNoFrameReuse);
+    bool lapsed = false;
+    bool result;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        VS_LOCK_HELD(vsLockNodeCache);
+        const bool only = !cacheLinear && consumers.size() == 1 && consumers[0].source == consumer &&
+            (consumers[0].requestPattern == rpStrictSpatial || consumers[0].requestPattern == rpNoFrameReuse);
+        /* The trees that had the cache kept on reassert it for every frame they make. One that
+           computes the consumer once asking this often in a row with none of them in between means
+           they are gone, and the node may run together with its consumer again. */
+        if (only && counts && cacheForTrees && !cacheOverride && ++cacheForTreesRefusals >= treeCacheLapse) {
+            cacheForTrees = false;
+            updateCacheState();
+            lapsed = true;
+        }
+        result = !cacheEnabled && only;
+    }
+    if (lapsed)
+        registerCache();
+    return result;
 }
 
 size_t VSNode::sharedConsumerEdges() {
@@ -1194,7 +1271,22 @@ const char *VSNode::fusionRefusal() {
         return "linear";
     if (cacheOverride && cacheEnabled)
         return "cache_override";
+    if (cacheForTrees)
+        return "other_readers";
     return "request_pattern";
+}
+
+void VSNode::requestedAgainByTrees() {
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        VS_LOCK_HELD(vsLockNodeCache);
+        cacheForTreesRefusals = 0;
+        if (cacheForTrees)
+            return;
+        cacheForTrees = true;
+        updateCacheState();
+    }
+    registerCache();
 }
 
 void VSNode::getFrame(const PVSFrameContext &ct) {

@@ -202,6 +202,7 @@ __all__ = [
 
     # Nodes
     'RawNode', 'VideoNode', 'AudioNode',
+    'TiledPlan',
 
     'Core', '_CoreProxy', 'core',
 
@@ -1140,6 +1141,11 @@ class VideoNode(RawNode):
     @property
     def gpu_resident(self) -> bool: ...
 
+    def tiled_plan(self, n: int = 0) -> Union['TiledPlan', None]: ...
+
+    @property
+    def unit_members(self) -> Tuple[Tuple['VideoNode', int], ...]: ...
+
     def set_output(
         self, index: int = 0, alpha: Union['VideoNode', None] = None, alt_output: Literal[0, 1, 2] = 0
     ) -> None: ...
@@ -1166,6 +1172,27 @@ class VideoNode(RawNode):
     ) -> Iterator[VideoFrame]: ...
 
 #include <plugins/bound/VideoNode>
+
+
+class TiledPlan:
+    @property
+    def node(self) -> VideoNode: ...
+
+    @property
+    def frame(self) -> int: ...
+
+    @property
+    def nodes(self) -> Tuple[Tuple[VideoNode, int, bool], ...]: ...
+
+    @property
+    def externals(self) -> Tuple[Tuple[VideoNode, int, str], ...]: ...
+
+    @property
+    def planes(self) -> Tuple[Tuple[int, int], ...]: ...
+
+    def __contains__(self, other: object) -> bool: ...
+
+    def reason(self, node: RawNode, frame: Union[int, None] = None) -> Union[str, None]: ...
 
 
 class AudioNode(RawNode):

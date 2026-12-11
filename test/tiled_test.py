@@ -31,6 +31,8 @@ SIZES = [(96, 262), (40, 130)]
 FORMATS = [vs.GRAY8, vs.YUV420P8, vs.YUV420P10, vs.YUV444P16, vs.YUV444PS, vs.YUV420PH]
 
 CONV3 = [1, 2, 1, 2, 4, 2, 1, 2, 1]
+# what a tree may compute again of the filters other trees read too (maxRecomputed in vstiled.cpp)
+RECOMPUTED = 16
 
 
 def noise(fmt, width, height, length=3, seed=1):
@@ -1142,6 +1144,243 @@ class TiledTest(unittest.TestCase):
         self.assertEqual(len(plan.nodes), 3)
         self.assertEqual(plan.reason(chain[7]), 'ring_limit')
         self.assertEqual(plan.planes, ((8, 4 * 2**20),))
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_band_stays_within_its_cap(self):
+        # The band doubles from the most rows a reader reads around its own while the budget
+        # allows, never past 64 rows, also from a start that isn't a power of two: two 7-tap
+        # vertical convolutions start at 6, which doubles to 48.
+        src = core.std.BlankClip(format=vs.GRAY8, width=1024, height=1080)
+        v = core.std.Convolution(core.std.Convolution(src, matrix=[1] * 7, mode='v'), matrix=[1] * 7, mode='v')
+        self.assertEqual([band for band, _ in v.tiled_plan().planes], [48])
+
+    def test_plan_of_a_filter_whose_size_varies(self):
+        # It makes each plane whole, at the size of each frame, which the plan reports as -1, and a
+        # plane it passes through is shared with the input frame.
+        var = core.std.Splice([core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=2),
+                               core.std.BlankClip(format=vs.YUV420P8, width=32, height=32, length=2)], mismatch=True)
+        self.assertEqual(core.std.Invert(var).tiled_plan().planes, ((-1, 0), (-1, 0), (-1, 0)))
+        self.assertEqual(core.std.Invert(var, planes=[0]).tiled_plan().planes, ((-1, 0), (0, 0), (0, 0)))
+        self.assertIn('plane 0: the whole plane at once', str(core.std.Invert(var).tiled_plan()))
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_node_below_a_recomputed_one_is_computed_once(self):
+        # A node that isn't cheap, read by a cheap consumer that other trees read as well, so that
+        # every tree computes it again, is requested as a frame whichever reader reaches it first:
+        # running together with the tree that reached it through another reader, it would also be
+        # requested by the trees computing the cheap consumer again, and computed twice.
+        core.num_threads = 1
+        for cheap_first in (True, False):
+            with self.subTest(cheap_first=cheap_first):
+                base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=66, length=4)
+                x = core.std.Expr(base, 'x 1 +')
+                costly_reader = core.std.Maximum(x)
+                cheap_reader = core.std.Invert(x)
+                out = core.std.Merge(cheap_reader, costly_reader) if cheap_first else core.std.Merge(costly_reader, cheap_reader)
+                other = core.std.Binarize(cheap_reader)
+                plan = out.tiled_plan()
+                self.assertIn(cheap_reader, plan)
+                self.assertEqual(plan.reason(x), 'other_readers')
+                for n in range(2):
+                    out.get_frame(n)
+                    other.get_frame(n)
+                self.assertNotIn('Expr', [member.node_name for member, _ in out.unit_members])
+                self.assertGreater(x.timings, 0)
+
+        # the same with a cheap node between the two, which the consumer that isn't recomputed
+        # plans first: it is planned anew as recomputed, and the Expr below it is a frame
+        for cheap_first in (True, False):
+            with self.subTest(between=True, cheap_first=cheap_first):
+                base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=66, length=4)
+                x = core.std.Expr(base, 'x 1 +')
+                c1 = core.std.Invert(x)
+                c2 = core.std.Invert(c1)
+                inner = core.std.Merge(c2, c1) if cheap_first else core.std.Merge(c1, c2)
+                out = core.std.Merge(inner, core.std.Minimum(x))
+                other = core.std.Binarize(c2)
+                self.assertEqual(out.tiled_plan().reason(x), 'other_readers')
+                self.assertEqual(other.tiled_plan().reason(x), 'other_readers')
+                for n in range(2):
+                    out.get_frame(n)
+                    other.get_frame(n)
+                self.assertNotIn('Expr', [member.node_name for member, _ in out.unit_members])
+        # a filter only frame properties are taken from computes no rows, so it stays in the tree
+        base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=66, length=4)
+        props = core.std.Expr(base, 'x 2 *')
+        copied = core.std.CopyFrameProps(base, props)
+        readers = [core.std.Maximum(copied), core.std.Minimum(copied)]
+        self.assertIn((props.node_name, 0, True), [(node.node_name, frame, props_only) for node, frame, props_only in readers[0].tiled_plan().nodes])
+
+    def counted(self, length, fmt=vs.YUV420P8):
+        """A clip that isn't tiled and counts the frames it computes, in calls[0]."""
+        calls = [0]
+        blank = core.std.BlankClip(format=fmt, width=64, height=64, length=length)
+
+        def fill(n, f):
+            calls[0] += 1
+            return f
+        return core.std.ModifyFrame(blank, blank, fill), calls
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_frame_shown_often_is_computed_once(self):
+        # Cheap filters and maps are computed again where two frames of their consumer read them,
+        # as the fields of a frame are, but a frame more than two frames show (a still under a
+        # longer clip, a frame Loop or FreezeFrames repeats) stays a requested frame, which its
+        # cache computes once.
+        core.num_threads = 1
+        base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=12)
+        still = core.std.Invert(base[:1])
+        self.assertEqual(core.std.Merge(base, still).tiled_plan(5).reason(still), 'request_pattern')
+        self.assertIn(still, core.std.Merge(base[:2], still).tiled_plan(1))
+        looped = core.std.Limiter(base[:4])
+        self.assertEqual(core.std.Invert(core.std.Loop(looped, 3)).tiled_plan(5).reason(looped), 'request_pattern')
+        self.assertIn(looped, core.std.Invert(core.std.Loop(looped, 2)).tiled_plan(5))
+        frozen = core.std.Limiter(base)
+        out = core.std.Invert(core.std.FreezeFrames(frozen, first=[2], last=[9], replacement=[4]))
+        self.assertEqual(out.tiled_plan(5).reason(frozen), 'request_pattern')
+        self.assertIn(frozen, out.tiled_plan(11))
+        fields = core.std.Limiter(base)
+        self.assertIn(fields, core.std.SeparateFields(fields, tff=True).tiled_plan(5))
+        source, calls = self.counted(4)
+        out = core.std.Merge(base, source[0])
+        for n in range(out.num_frames):
+            out.get_frame(n)
+        self.assertEqual(calls[0], 1)
+        source, calls = self.counted(4)
+        out = core.std.Invert(core.std.Loop(core.std.Limiter(source), 3))
+        for n in range(out.num_frames):
+            out.get_frame(n)
+        self.assertEqual(calls[0], 4)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_frames_below_recomputed_filters_are_computed_once(self):
+        # What a tree requests below a filter it computes again is requested by every tree doing
+        # so, so the core keeps the cache of such a node on, whose one consumer never asks twice.
+        core.num_threads = 1
+        source, calls = self.counted(6)
+        y = core.std.ShufflePlanes(source, 0, vs.GRAY)
+        readers = [core.std.Maximum(y), core.std.Minimum(y)]
+        for n in range(6):
+            for reader in readers:
+                reader.get_frame(n)
+        self.assertEqual(calls[0], 6)
+        source, calls = self.counted(6)
+        fields = core.std.SeparateFields(core.std.SetFieldBased(source, 2))
+        for n in range(fields.num_frames):
+            fields.get_frame(n)
+        self.assertEqual(calls[0], 6)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_recomputing_is_bounded(self):
+        # What a tree computes again counts every filter below the one other trees read as well,
+        # not only that one, and a chain past the bound is a frame of its own, at every frame.
+        def chain(length):
+            clips = [core.std.BlankClip(format=vs.YUV420P8, width=64, height=66, length=8)]
+            for _ in range(length):
+                clips.append(core.std.Invert(clips[-1]))
+            return clips[-1]
+        within, beyond = chain(RECOMPUTED), chain(RECOMPUTED + 1)
+        readers = [core.std.Maximum(within), core.std.Minimum(within), core.std.Maximum(beyond), core.std.Minimum(beyond)]
+        self.assertEqual(len(readers[0].tiled_plan().nodes), RECOMPUTED + 1)
+        self.assertEqual(readers[2].tiled_plan().reason(beyond), 'other_readers')
+        self.assertEqual(len(readers[2].tiled_plan().nodes), 1)
+        # read at two frames, the chain counts twice
+        two = chain(RECOMPUTED // 2 + 1)
+        plan = core.std.Merge(two[:-1], two[1:]).tiled_plan(3)
+        self.assertEqual([plan.reason(two, 3), plan.reason(two, 4)], ['other_readers', 'other_readers'])
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_frame_made_anyway_is_not_computed_again(self):
+        # A cheap filter another consumer takes as a whole frame whatever trees do (a filter that
+        # isn't tiled, also through a map, or a tiled one reading it through another plane) is
+        # requested as that frame by its tiled readers, not computed again, and computed again
+        # once that consumer is gone.
+        base = core.std.BlankClip(format=vs.YUV444P8, width=64, height=64, length=4)
+        mask = core.std.Maximum(core.std.Maximum(core.std.BlankClip(base, format=vs.GRAY8)))
+        merged = core.std.MaskedMerge(base, core.std.Invert(base), mask)
+        reader = core.std.Limiter(mask)
+        self.assertEqual(merged.tiled_plan().reason(mask), 'other_plane')
+        self.assertEqual(reader.tiled_plan().reason(mask), 'other_readers')
+        cheap = core.std.Invert(base)
+        stats = core.std.PlaneStats(core.std.ShufflePlanes(cheap, 0, vs.GRAY))
+        reader = core.std.Limiter(cheap)
+        self.assertEqual(reader.tiled_plan().reason(cheap), 'other_readers')
+        del stats
+        self.assertIn(cheap, reader.tiled_plan())
+        # two readers beside the tree's own, or one map given it three times, would each compute it
+        cheap = core.std.Invert(base)
+        readers = [core.std.Limiter(cheap), core.std.Maximum(cheap), core.std.Minimum(cheap)]
+        self.assertEqual(readers[0].tiled_plan().reason(cheap), 'other_readers')
+        cheap = core.std.Invert(base)
+        self.assertEqual(core.std.Limiter(core.std.Splice([cheap, cheap, cheap])).tiled_plan().reason(cheap), 'other_readers')
+        # a frame SelectEvery shows three times is requested by each of them
+        cheap = core.std.Invert(core.std.BlankClip(base, length=12))
+        often = core.std.Limiter(core.std.SelectEvery(cheap, 2, [0, 1, 0, 1, 0, 1]))
+        self.assertEqual([often.tiled_plan(n).reason(cheap) for n in (0, 2, 4)], ['request_pattern'] * 3)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_cache_kept_for_trees_lapses(self):
+        # The cache kept on below a filter several trees compute again stays on while they do, and
+        # lapses once the filter has one reader again, after which what is below runs with it.
+        base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=200)
+        costly = core.std.Expr(base, 'x 1 +')
+        cheap = core.std.Invert(costly)
+        out = core.std.Expr(cheap, 'x 2 +')
+        self.assertIn(costly, out.tiled_plan())
+        other = core.std.CropRel(cheap, left=2)
+        for n in range(100):
+            out.get_frame(n)
+            other.get_frame(n)
+        self.assertEqual(out.tiled_plan().reason(costly), 'other_readers')
+        del other
+        self.assertEqual(out.tiled_plan().reason(costly), 'other_readers')
+        for n in range(100):
+            out.get_frame(n)
+        self.assertIn(costly, out.tiled_plan())
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_one_chain_past_the_bound_leaves_the_others(self):
+        def chain(length):
+            clips = [core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=8)]
+            for _ in range(length):
+                clips.append(core.std.Invert(clips[-1]))
+            return clips[-1]
+        for long_first in (True, False):
+            with self.subTest(long_first=long_first):
+                long, short = chain(RECOMPUTED + 4), chain(1)
+                others = [core.std.Limiter(long), core.std.Limiter(short)]
+                plan = (core.std.Merge(long, short) if long_first else core.std.Merge(short, long)).tiled_plan()
+                self.assertEqual(plan.reason(long), 'other_readers')
+                self.assertIn(short, plan)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_reader_of_properties_alone_decides_nothing_about_rows(self):
+        # FlipVertical reads its input whole, but one only properties are taken from reads no rows,
+        # so the Expr another filter reads runs in the tree.
+        base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=4)
+        x = core.std.Expr(base, 'x 1 +')
+        out = core.std.Expr(core.std.CopyFrameProps(core.std.Expr(x, 'x 2 +'), core.std.FlipVertical(x)), 'x 3 +')
+        self.assertIn(x, out.tiled_plan())
+        self.assertSameAsWholeFrames(lambda keep: core.std.Expr(core.std.CopyFrameProps(
+            keep(core.std.Expr(keep(core.std.Expr(noise(vs.YUV420P8, 64, 64), 'x 1 +')), 'x 2 +')), core.std.FlipVertical(noise(vs.YUV420P8, 64, 64, seed=2))), 'x 3 +'))
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_separatefields_keeps_two_rows_for_each_it_writes(self):
+        fields = core.std.SeparateFields(core.std.Invert(core.std.BlankClip(format=vs.GRAY8, width=1024, height=1080)), tff=True)
+        self.assertEqual(fields.tiled_plan().planes, ((64, 128 * 1024),))
+
+    def test_splitplanes_refuses_a_size_that_varies(self):
+        var = core.std.Splice([core.std.BlankClip(format=vs.YUV420P8, width=64, height=48, length=2),
+                               core.std.BlankClip(format=vs.YUV420P8, width=32, height=24, length=2)], mismatch=True)
+        with self.assertRaisesRegex(vs.Error, 'SplitPlanes'):
+            core.std.SplitPlanes(var)
+
+    def test_doubleweave_last_frame_is_top_field_first(self):
+        # The last frame weaves the last field with itself and has always been top field first.
+        clip = core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=2)
+        for tff in (True, False):
+            woven = core.std.DoubleWeave(core.std.SeparateFields(clip, tff=tff), tff=tff)
+            self.assertEqual([woven.get_frame(n).props['_FieldBased'] for n in range(woven.num_frames)][-1], 2)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_ring_limit_cuts_where_the_rings_are_largest(self):
