@@ -76,6 +76,26 @@ class ZimgTest(unittest.TestCase):
             self.assertNotIn("_Field", props)
             self.assertEqual(props["_FieldBased"], vs.FIELD_PROGRESSIVE)
 
+    # A grey frame converts its transfer through RGB and back into its own matrix, so one
+    # without a matrix fails, also after a frame of the same clip that has one was resized:
+    # what was made for that frame must not be reused for it.
+    def test_gray_without_matrix_fails_in_any_order(self):
+        gray = core.std.BlankClip(format=vs.GRAYS, width=64, height=64, length=1)
+        clip = core.std.SetFrameProps(gray, _Matrix=vs.MATRIX_BT709) + gray
+
+        def linear():
+            return self.download(core.resize.Bicubic(self.upload(clip), transfer_in_s="709", transfer_s="linear"))
+
+        first = linear()
+        with self.assertRaises(vs.Error) as alone:
+            first.get_frame(1)
+        first.get_frame(0)
+        later = linear()
+        later.get_frame(0)
+        with self.assertRaises(vs.Error) as after:
+            later.get_frame(1)
+        self.assertEqual(str(after.exception), str(alone.exception))
+
 
 try:
     from gputestsupport import HAVE_GPU, DECLINE_MARKERS
