@@ -96,6 +96,33 @@ class ZimgTest(unittest.TestCase):
             later.get_frame(1)
         self.assertEqual(str(after.exception), str(alone.exception))
 
+    # A grey frame converting no colour never looks at its matrix: frames tagged differently only
+    # there share a graph and each keeps its own tag.
+    def test_gray_matrix_tags_on_a_plain_resize(self):
+        gray = core.std.BlankClip(format=vs.GRAY8, width=64, height=64, length=1, color=100)
+        clip = core.std.Interleave([core.std.SetFrameProps(gray, _Matrix=vs.MATRIX_BT709),
+                                    core.std.SetFrameProps(gray, _Matrix=vs.MATRIX_ST170_M)])
+        out = self.download(core.resize.Bicubic(self.upload(clip), 128, 128))
+        frames = [out.get_frame(n) for n in (0, 1, 0)]
+        self.assertEqual([f.props["_Matrix"] for f in frames], [vs.MATRIX_BT709, vs.MATRIX_ST170_M, vs.MATRIX_BT709])
+        self.assertEqual(bytes(frames[0][0]), bytes(frames[1][0]))
+
+    # An interleaved frame is resized as two fields of equal height, each whole on every plane,
+    # so an odd height in or out fails instead of losing the last source row or leaving the last
+    # output row unwritten. A frame that is copied is copied whatever it holds.
+    def test_field_based_height_must_split_into_fields(self):
+        def resized(fmt, h_in, h_out=None):
+            clip = core.std.SetFrameProps(core.std.BlankClip(format=fmt, width=64, height=h_in, length=1), _FieldBased=vs.FIELD_TOP)
+            return self.download(core.resize.Bicubic(self.upload(clip), 128, h_out) if h_out else core.resize.Bicubic(self.upload(clip)))
+
+        resized(vs.GRAY8, 60, 120).get_frame(0)
+        resized(vs.YUV420P8, 60, 120).get_frame(0)
+        resized(vs.GRAY8, 59).get_frame(0)
+        for fmt, h_in, h_out in ((vs.GRAY8, 59, 120), (vs.GRAY8, 60, 119), (vs.YUV420P8, 62, 120), (vs.YUV420P8, 60, 118)):
+            with self.subTest(fmt=fmt, h_in=h_in, h_out=h_out):
+                with self.assertRaisesRegex(vs.Error, "divides evenly into two fields"):
+                    resized(fmt, h_in, h_out).get_frame(0)
+
 
 try:
     from gputestsupport import HAVE_GPU, DECLINE_MARKERS

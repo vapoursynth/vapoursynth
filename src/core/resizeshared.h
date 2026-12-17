@@ -98,7 +98,9 @@ struct ResizeFrameFormats {
 /* window is src_left, src_top, src_width and src_height, NaN where not given. For Bob
    the output is made a progressive frame of twice the source's height; whether the
    source is a single field, as Bob needs, is left to the caller. Throws std::exception
-   for a property no path accepts, such as a bad _Range. */
+   for a property no path accepts, such as a bad _Range, and for an interleaved frame
+   that is not copied, whose height on either side does not split into two fields whole
+   on every plane. */
 void resolveResizeFrameFormats(const VSVideoFormat &srcFmt, unsigned srcW, unsigned srcH,
     const VSVideoFormat &dstFmt, unsigned dstW, unsigned dstH, const double window[4],
     const ResizeColourArgs &args, const VSMap *props, bool deinterlace,
@@ -111,7 +113,8 @@ void exportResizeFrameProps(const zimg_image_format &dst, VSMap *props, const VS
 /* zimg's verdict on a frame's formats, for a path that does not run zimg's graph: it
    builds the graphs the scalar path would, so the same frames fail with the same words.
    Accepted pairs are remembered per field parity, as the scalar path caches its graphs,
-   so a clip whose properties do not change builds once. */
+   so a clip whose properties do not change builds once, and a refused pair leaves the
+   last accepted one in place. */
 class ResizeFormatCheck {
     struct Accepted {
         bool valid = false;

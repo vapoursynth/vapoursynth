@@ -1491,14 +1491,8 @@ bool resolveFrameState(const ConversionSpec &spec, ResizeFormatCheck &check, con
     /* _Field names the frame as a single field, stored whole; _FieldBased says it holds
        two interleaved ones. A copied frame is copied whatever it holds. */
     if (f.interlaced && !f.passthrough) {
-        /* Two fields, and then the chroma subsampling on top, both have to come out whole
-           -- on each side with its own subsampling, since a conversion changes it. */
-        if (spec.srcH % (2u << spec.srcFmt.subSamplingH) ||
-            spec.dstH % (2u << spec.dstFmt.subSamplingH)) {
-            error = "Resize: a field based frame needs a height that divides evenly "
-                    "into two fields on every plane";
-            return false;
-        }
+        /* Two fields, each whole on every plane on both sides, which the shared resolution
+           above refuses frames without, in the scalar path's words. */
         st->parity = Parity::Interlaced;
     } else if (f.src.field_parity == ZIMG_FIELD_TOP) {
         st->parity = Parity::TopField;

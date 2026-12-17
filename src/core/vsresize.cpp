@@ -391,7 +391,7 @@ T get_field_buffer(const T &buffer, unsigned num_planes, zimg_field_parity_e par
 
 /* Whether two formats are the same image, which makes a frame one the scalar path copies. A grey
    image's matrix is left out: it only takes part in converting a transfer or primaries, which
-   would differ as well. Graphs are cached by same_graph_format, which keeps it. */
+   would differ as well. Graphs are cached by same_graph, which keeps it where that happens. */
 bool operator==(const zimg_image_format &a, const zimg_image_format &b) {
     bool ret = true;
 
@@ -426,11 +426,22 @@ bool operator==(const zimg_image_format &a, const zimg_image_format &b) {
     return ret;
 }
 
-/* What a graph is built for, so what it and a format check are cached by: the formats exactly, a
-   grey image's matrix included. zimg converts a grey image's transfer and primaries through RGB
-   and finds no path without one, which reusing what was made for a frame that has one would hide. */
-bool same_graph_format(const zimg_image_format &a, const zimg_image_format &b) {
-    return a == b && a.matrix_coefficients == b.matrix_coefficients;
+/* Whether the graph built for one pair of formats is the one another pair needs, which is what
+   graphs and format checks are cached by: the same images, and the same grey matrices where
+   either pair converts colour. zimg converts a grey image's transfer and primaries through RGB
+   and finds no path without a matrix, which reusing what was made for a frame that has one would
+   hide; a pair converting nothing never looks at it, so frames tagged differently only there
+   share a graph. */
+bool same_graph(const zimg_image_format &builtSrc, const zimg_image_format &builtDst, const zimg_image_format &src, const zimg_image_format &dst) {
+    if (!(builtSrc == src) || !(builtDst == dst))
+        return false;
+    const auto converts = [](const zimg_image_format &from, const zimg_image_format &to) {
+        return from.matrix_coefficients != to.matrix_coefficients || from.transfer_characteristics != to.transfer_characteristics ||
+            from.color_primaries != to.color_primaries;
+    };
+    if (!converts(builtSrc, builtDst) && !converts(src, dst))
+        return true;
+    return builtSrc.matrix_coefficients == src.matrix_coefficients && builtDst.matrix_coefficients == dst.matrix_coefficients;
 }
 
 bool is_shifted(const zimg_image_format &fmt) {
@@ -627,7 +638,7 @@ class vszimg {
         // unimplemented in libc++ (macOS). The lock is only held briefly on the cache-hit path,
         // and it also dedupes the (rare) graph rebuild across threads.
         std::lock_guard<std::mutex> lock(m_graph_mutex);
-        if (!*data_ptr || !same_graph_format((*data_ptr)->src_format, src_format) || !same_graph_format((*data_ptr)->dst_format, dst_format))
+        if (!*data_ptr || !same_graph((*data_ptr)->src_format, (*data_ptr)->dst_format, src_format, dst_format))
             *data_ptr = std::make_shared<graph_data>(src_format, dst_format, m_params);
 
         return *data_ptr;
@@ -990,6 +1001,13 @@ void resolveResizeFrameFormats(const VSVideoFormat &srcFmt, unsigned srcW, unsig
 
     out->interlaced = interlaced;
     out->passthrough = src_format == dst_format && isSameVideoFormat(&srcFmt, &dstFmt) && !is_shifted(src_format);
+
+    /* Both paths resize an interleaved frame as two fields of equal height, each whole on every
+       plane, so a height on either side that does not split that way fails here for both, rather
+       than losing the last source row or leaving the last output row unwritten. A frame that is
+       copied is copied whatever it holds. */
+    if (interlaced && !out->passthrough && (srcH % (2u << srcFmt.subSamplingH) || dstH % (2u << dstFmt.subSamplingH)))
+        throw std::runtime_error("a field based frame needs a height that divides evenly into two fields on every plane");
 }
 
 void exportResizeFrameProps(const zimg_image_format &dst, VSMap *props, const VSAPI *vsapi) {
@@ -1004,9 +1022,9 @@ std::string ResizeFormatCheck::check(const ResizeFrameFormats &formats) {
        colorspace path while it builds, and nothing else would answer exactly as it does. */
     auto accept = [&](const zimg_image_format &src, const zimg_image_format &dst) {
         Accepted &slot = accepted[src.field_parity == ZIMG_FIELD_TOP ? 1 : src.field_parity == ZIMG_FIELD_BOTTOM ? 2 : 0];
-        if (slot.valid && same_graph_format(slot.src, src) && same_graph_format(slot.dst, dst))
+        if (slot.valid && same_graph(slot.src, slot.dst, src, dst))
             return;
-        slot.valid = false;
+        /* A pair zimg refuses throws here and leaves the last accepted one in place. */
         vszimgxx::FilterGraph::build(src, dst, &params);
         slot.src = src;
         slot.dst = dst;
