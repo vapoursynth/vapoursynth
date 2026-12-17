@@ -590,14 +590,16 @@ Classes and Functions
    .. py:method:: tiled_plan(n = 0)
 
       Plans frame *n* the way requesting it would, without requesting or
-      computing anything, and returns a :class:`TiledPlan` telling which
+      computing anything or changing how frames are made, and returns a
+      :class:`TiledPlan` telling which
       filters it runs together with and why the frames of the others are
       requested instead. None when the node's filter is no tiled filter, the
       only kind that runs others together with itself. See getTiledPlan in the
       C API documentation, which lists the reasons.
 
       Like the inspection API it needs the core the module was built for, but
-      it works on any core, and its reasons may change along with the planner.
+      it works whether the core was created with graph inspection enabled or
+      not, and its reasons may change along with the planner.
 
       Added: R83
 

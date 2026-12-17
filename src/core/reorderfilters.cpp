@@ -548,20 +548,16 @@ static void VS_CC duplicateFramesCreate(const VSMap *in, VSMap *out, void *userD
 // DeleteFrames
 
 typedef struct {
-    std::vector<int> del;
-    int num_delete;
+    /* For each deleted frame, in order, how many frames are kept before it, which never decreases:
+       frame n is the input's frame n plus how many of these are at most n. */
+    std::vector<int> keptBefore;
 } DeleteFramesDataExtra;
 
 typedef SingleNodeData<DeleteFramesDataExtra> DeleteFramesData;
 
 static int VS_CC deleteFramesMapFrame(int n, [[maybe_unused]] int *input, void *instanceData) {
     const DeleteFramesData *d = reinterpret_cast<const DeleteFramesData *>(instanceData);
-    for (int i = 0; i < d->num_delete; i++)
-        if (n >= d->del[i])
-            n++;
-        else
-            break;
-    return n;
+    return n + static_cast<int>(std::upper_bound(d->keptBefore.begin(), d->keptBefore.end(), n) - d->keptBefore.begin());
 }
 
 static void VS_CC deleteFramesCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
@@ -570,29 +566,33 @@ static void VS_CC deleteFramesCreate(const VSMap *in, VSMap *out, void *userData
     d->node = vsapi->mapGetNode(in, "clip", 0, 0);
     VSVideoInfo vi = *vsapi->getVideoInfo(d->node);
 
-    d->num_delete = vsapi->mapNumElements(in, "frames");
+    const int num_delete = vsapi->mapNumElements(in, "frames");
 
-    d->del.resize(d->num_delete);
+    std::vector<int> del(num_delete);
 
-    for (int i = 0; i < d->num_delete; i++) {
-        d->del[i] = vsapi->mapGetIntSaturated(in, "frames", i, 0);
+    for (int i = 0; i < num_delete; i++) {
+        del[i] = vsapi->mapGetIntSaturated(in, "frames", i, 0);
 
-        if (d->del[i] < 0 || (vi.numFrames && d->del[i] >= vi.numFrames))
+        if (del[i] < 0 || (vi.numFrames && del[i] >= vi.numFrames))
             RETERROR("DeleteFrames: out of bounds frame number");
     }
 
-    std::sort(d->del.begin(), d->del.end());
+    std::sort(del.begin(), del.end());
 
-    for (int i = 0; i < d->num_delete - 1; i++) {
-        if (d->del[i] == d->del[i + 1])
+    for (int i = 0; i < num_delete - 1; i++) {
+        if (del[i] == del[i + 1])
             RETERROR("DeleteFrames: can't delete a frame more than once");
     }
 
     if (vi.numFrames) {
-        vi.numFrames -= d->num_delete;
+        vi.numFrames -= num_delete;
         if (vi.numFrames <= 0)
             RETERROR("DeleteFrames: can't delete all frames");
     }
+
+    d->keptBefore.resize(num_delete);
+    for (int i = 0; i < num_delete; i++)
+        d->keptBefore[i] = del[i] - i;
 
     VSFilterDependency deps[] = {{d->node, rpNoFrameReuse}};
     createFrameMap(out, "DeleteFrames", &vi, deps, 1, deleteFramesMapFrame, nullptr, filterFree<DeleteFramesData>, d.get(), core, vsapi);

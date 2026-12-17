@@ -197,6 +197,17 @@ class TiledTest(unittest.TestCase):
         self.assertEqual([a.timings, b.timings], [0, 0])
         self.assertEqual([node.node_name for node, _ in out.unit_members], ['Median', 'Invert', 'Minimum', 'Invert'])
 
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_filters_computing_no_rows_are_no_unit_members(self):
+        # A crop keeping one of two stacked clips reads no rows of the filter making the other one,
+        # which runs together with it all the same, computing nothing.
+        for crop, kept in ((dict(bottom=128), 'Invert'), (dict(top=128), 'Median')):
+            with self.subTest(kept):
+                src = core.std.BlankClip(format=vs.GRAY8, width=128, height=128, length=1)
+                out = core.std.CropRel(core.std.StackVertical([core.std.Invert(src), core.std.Median(src)]), **crop)
+                out.get_frame(0)
+                self.assertEqual([node.node_name for node, _ in out.unit_members], [kept, 'StackVertical'])
+
     def test_pointwise(self):
         def check(src, f):
             integer = f.sample_type == vs.INTEGER
@@ -398,6 +409,16 @@ class TiledTest(unittest.TestCase):
                         self.assertEqual((got.props['_DurationNum'], got.props['_DurationDen']), duration, f'frame {n}')
                     else:
                         self.assertEqual((got.props['_DurationNum'], got.props['_DurationDen']), (1, 24), f'frame {n}')
+
+    def test_deleteframes_skips_every_run(self):
+        # Frames deleted at the start, in runs, alone and at the end: frame n is the nth frame kept,
+        # the first one after each run too, requested itself or read by a tiled filter.
+        src = noise(vs.GRAY8, 16, 16, length=40)
+        deleted = [39, 0, 1, 2, 5, 9, 10, 11, 12, 20, 22, 24, 37, 38]
+        kept = [n for n in range(40) if n not in deleted]
+        mapped = core.std.DeleteFrames(src, frames=deleted)
+        for out in (mapped, core.std.Invert(mapped)):
+            self.assertEqual([frame.props['N'] for frame in out.frames()], kept)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_frame_maps_are_seen_through(self):
@@ -1270,6 +1291,39 @@ class TiledTest(unittest.TestCase):
             fields.get_frame(n)
         self.assertEqual(calls[0], 6)
 
+    def test_frames_below_a_reader_of_properties_alone_are_computed_once(self):
+        # So is what they request through a frame map only properties are taken from.
+        core.num_threads = 1
+        blank = core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=8)
+        for between in (lambda clip: core.std.SetFrameProps(clip, Foo=1), lambda clip: core.std.AssumeFPS(clip, fpsnum=30)):
+            source, calls = self.counted(8)
+            x = core.std.Invert(core.std.CopyFrameProps(core.std.Invert(blank), between(source)))
+            out = core.std.Merge(x, core.std.Trim(x, 1))
+            for n in range(out.num_frames):
+                out.get_frame(n)
+            self.assertEqual(calls[0], 8)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_filter_also_requested_from_outside_is_one_frame(self):
+        # Two tiled filters of one tree read the mask, whose frames are requested from outside the
+        # graph as well, as vspipe does for an alpha output: from then on it is one cached frame for
+        # all of them, until its consumers change, as when a script inspects a clip it builds on.
+        core.num_threads = 1
+        source, calls = self.counted(6, vs.GRAY8)
+        blank = core.std.BlankClip(format=vs.GRAY8, width=64, height=64, length=6)
+        mask = core.std.Expr(source, 'x 128 > 255 0 ?')
+        main = core.std.MaskedMerge(core.std.MaskedMerge(blank, core.std.Invert(blank), mask), core.std.Median(blank), mask)
+        self.assertIn(mask, main.tiled_plan())
+        mask.get_frame(0)
+        self.assertEqual(main.tiled_plan().reason(mask), 'other_readers')
+        for n in range(6):
+            main.get_frame(n)
+            mask.get_frame(n)
+        self.assertEqual(calls[0], 6)
+        inspected = core.std.Expr(blank, 'x 1 +')
+        inspected.get_frame(0)
+        self.assertIn(inspected, core.std.Merge(core.std.Invert(inspected), core.std.Median(inspected)).tiled_plan())
+
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_recomputing_is_bounded(self):
         # What a tree computes again counts every filter below the one other trees read as well,
@@ -1337,6 +1391,25 @@ class TiledTest(unittest.TestCase):
         for n in range(100):
             out.get_frame(n)
         self.assertIn(costly, out.tiled_plan())
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_tiled_plan_changes_nothing(self):
+        # Planning frames without making them leaves the cache kept on below a filter several trees
+        # computed again as it is, so the next frame made is made as it would have been.
+        base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=8)
+        costly = core.std.Expr(base, 'x 1 +')
+        cheap = core.std.Invert(costly)
+        out = core.std.Expr(cheap, 'x 2 +')
+        other = core.std.CropRel(cheap, left=2)
+        out.get_frame(0)
+        other.get_frame(0)
+        del other
+        for _ in range(100):
+            out.tiled_plan(1)
+        self.assertEqual(out.tiled_plan(1).reason(costly), 'other_readers')
+        costly.timings = 0
+        out.get_frame(1)
+        self.assertGreater(costly.timings, 0)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_one_chain_past_the_bound_leaves_the_others(self):

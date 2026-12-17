@@ -1042,8 +1042,12 @@ private:
     bool cacheForTrees = false;
     int cacheForTreesRefusals = 0;
     static constexpr int treeCacheLapse = 64;
-    /* How many consumer edges take the node's frames whole, see framesTaken. */
+    /* How many consumer edges take the node's frames whole, see framesTaken, and one more while
+       requestedOutside. */
     int frameTakers = 0;
+    /* Set by the first frame requested from outside the graph (getFrame), as an output's are,
+       until the consumers change: whoever requested it takes the node's frames whole as well. */
+    bool requestedOutside = false;
     VSCache cache;
 
     bool takesFramesOf(const VSNode *source) const;
@@ -1115,17 +1119,18 @@ public:
     bool fusableInto(const VSNode *consumer, bool counts);
 
     /* For a tiled node, frame map or plane map read by several consumers, each requesting with
-       rpStrictSpatial or rpNoFrameReuse, and whose cache no SetVideoCache override keeps: how many
-       consumer edges it has, an edge being one consumer's dependency on it. A tree holding every one
-       of those edges at the same frame computes each of its rows once for all of them (see
-       vstiled.cpp). 0 otherwise. Asked anew for every frame, like fusableInto. */
+       rpStrictSpatial or rpNoFrameReuse, whose cache no SetVideoCache override keeps and whose
+       frames nothing requests from outside the graph (requestedOutside): how many consumer edges
+       it has, an edge being one consumer's dependency on it. A tree holding every one of those
+       edges at the same frame computes each of its rows once for all of them (see vstiled.cpp).
+       0 otherwise. Asked anew for every frame, like fusableInto. */
     size_t sharedConsumerEdges();
 
     /* Why neither fusableInto nor sharedConsumerEdges accepts the node, as getTiledPlan reports
        it: "not_tiled" for a node made some other way, "linear", "cache_override" for a
        SetVideoCache override keeping its cache, "other_readers" for a cache requestedAgainByTrees
-       keeps, and else "request_pattern", a consumer requesting its frames in another pattern than
-       rpStrictSpatial or rpNoFrameReuse. */
+       keeps or frames requested from outside the graph, and else "request_pattern", a consumer
+       requesting its frames in another pattern than rpStrictSpatial or rpNoFrameReuse. */
     const char *fusionRefusal();
 
     /* Told by a tiled node's tree that computes a consumer of this node again in every tree
@@ -1137,9 +1142,9 @@ public:
 
     /* Whether some consumer requests the node's frames whole whatever tiled trees do: a filter
        not made as a tiled filter or map, a tiled filter that says so for this input
-       (VSFusableFilter::takesFrames), or a map whose own frames are taken that way. Computing
-       the node again in a tree then repeats what that frame holds. Nothing tells of frames
-       requested from outside the graph, as an output's are. */
+       (VSFusableFilter::takesFrames), or a map whose own frames are taken that way, and frames
+       requested from outside the graph, as an output's are (requestedOutside). Computing the node
+       again in a tree then repeats what that frame holds. */
     bool framesTaken();
 
     /* The time spent in the node's filter, a tiled node's covering the filters that computed rows

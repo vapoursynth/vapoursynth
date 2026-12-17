@@ -426,6 +426,9 @@ struct Plan {
        trees of the frames around. */
     std::vector<Recomputed> overBudget;
     bool wentOverBudget = false; /* in this walk */
+    /* Made for explainTiledPlan, which changes nothing about how frames are made: its asks don't
+       count toward a cache kept for trees lapsing (VSNode::fusableInto). */
+    bool explaining = false;
 };
 
 /* The entry for frame `frame` of node in list, null when there is none. */
@@ -463,8 +466,8 @@ Ref addExternal(Plan &plan, VSNode *node, int frame, const char *reason) {
     return Ref::external(static_cast<int>(found - plan.externals.data()));
 }
 
-int addTiled(Plan &plan, VSNode *node, int n, bool read, const Recomputed *recomputing);
-void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, const std::vector<char> &readsWhole, bool read, const Recomputed *recomputing, const std::vector<const char *> *requested = nullptr);
+int addTiled(Plan &plan, VSNode *node, int n, bool read, const Recomputed *recomputing, bool belowRecomputed);
+void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, const std::vector<char> &readsWhole, bool read, const Recomputed *recomputing, bool belowRecomputed, const std::vector<const char *> *requested = nullptr);
 
 /* Whether a node is cheap enough to compute again in every tree that reads it, rather than have it
    cached: a frame or plane map, which computes nothing, or a tiled node flagged internalCheapRows. */
@@ -528,6 +531,21 @@ bool showsOften(const VSFrameMapFilter *map, VSNode *node, int n, int input, int
     return others >= 2;
 }
 
+/* Whether more than two frames of a consumer read the frame being planned, which keeps a cheap
+   source from being computed again (see addInput). It is known outright for the inputs of tiled
+   nodes and plane maps. A frame map is asked (showsOften) only where the answer decides
+   something, since asking takes dozens of mapFrame calls, each a search through the frames a
+   DeleteFrames or a Splice of many clips was given. */
+struct ReadOften {
+    bool known = false; /* the answer, when there is no frame map to ask */
+    const VSFrameMapFilter *map = nullptr; /* else the one to ask, about its frame n of node showing frame mapped of input */
+    VSNode *node = nullptr;
+    int n = 0;
+    int input = 0;
+    int mapped = 0;
+    bool operator()() const { return map ? showsOften(map, node, n, input, mapped) : known; }
+};
+
 /* Plans frame `frame` of source, an input of consumer, which is in the tree: source joins the tree
    when it is fusable and the limits allow, a frame or plane map along with what it takes its
    frames from, and otherwise the frame is an external. A source several consumers read can join
@@ -558,16 +576,20 @@ bool showsOften(const VSFrameMapFilter *map, VSNode *node, int n, int input, int
 
    A reader of the properties alone (read false) has no rows computed for it, so what it would
    make of the source's rows, read whole or computed again, is left to the readers of its rows,
-   also where an earlier walk found one and has the source planned as read from the start. */
-Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool readsWhole, const char *keptOut, bool read, const Recomputed *recomputing, bool readOften) {
+   also where an earlier walk found one and has the source planned as read from the start. It
+   clears recomputing, but not belowRecomputed: what is planned below it is still planned by every
+   tree computing the node above again. */
+Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool readsWhole, const char *keptOut, bool read, const Recomputed *recomputing, bool belowRecomputed, const ReadOften &readOften) {
     /* A frame past the end of source is its last one, as a request for it would be: an input
        shorter than its consumer repeats its last frame, which a recomputed one does in the tree. */
     frame = source->clampFrameNumber(frame);
-    const bool consumerOnce = !recomputing; /* the tree computes consumer once, not again beside other trees */
+    belowRecomputed = belowRecomputed || recomputing;
+    const bool consumerOnce = !belowRecomputed; /* the tree computes consumer once, not again beside other trees */
     /* Kept out below a node the tree computes again, the frame is requested by every tree that
-       does. recomputing is the node above here, whatever it is set to further down. */
-    const auto external = [&plan, source, frame, recomputing](const char *reason) {
-        if (recomputing)
+       does. belowRecomputed, as captured here, is about the nodes above, whatever it and
+       recomputing are set to further down. */
+    const auto external = [&plan, source, frame, belowRecomputed](const char *reason) {
+        if (belowRecomputed)
             plan.requestedAgain.push_back(source);
         return addExternal(plan, source, frame, reason);
     };
@@ -633,16 +655,18 @@ Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool reads
         else
             recomputed = true;
     }
-    if (!keptOut && !recomputed && !source->fusableInto(consumer, consumerOnce) && !(consumerEdges = source->sharedConsumerEdges())) {
+    if (!keptOut && !recomputed && !source->fusableInto(consumer, consumerOnce && !plan.explaining) && !(consumerEdges = source->sharedConsumerEdges())) {
         refusal = source->fusionRefusal();
-        if (cheap && !readOften && !source->framesTaken() && (!strcmp(refusal, "request_pattern") || !strcmp(refusal, "other_readers")))
+        if (cheap && (!strcmp(refusal, "request_pattern") || !strcmp(refusal, "other_readers")) && !source->framesTaken() && !readOften())
             recomputed = true;
         else
             keptOut = refusal;
     }
     const Recomputed self = { source, frame, refusal };
-    if (recomputed)
+    if (recomputed) {
         recomputing = &self;
+        belowRecomputed = true; /* for what is planned below it */
+    }
     /* Maps and nodes only giving properties compute nothing, so they don't count. */
     if (!keptOut && recomputing && tiled && read) {
         if (plan.recomputed < maxRecomputed) {
@@ -665,7 +689,7 @@ Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool reads
             planNode.node = source;
             planNode.desc = planes;
             planNode.frame = frame;
-            addInputs(plan, planNode, planes->readsInput, std::vector<char>(planes->inputs.size(), readsWhole), read, recomputing);
+            addInputs(plan, planNode, planes->readsInput, std::vector<char>(planes->inputs.size(), readsWhole), read, recomputing, belowRecomputed);
             plan.nodes.push_back(std::move(planNode));
             index = static_cast<int>(plan.nodes.size()) - 1;
         } else if (VSFrameMapFilter *map = as<VSFrameMapFilter>(desc)) {
@@ -679,18 +703,18 @@ Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool reads
                 planNode.node = source;
                 planNode.desc = map;
                 planNode.frame = frame;
-                planNode.inputs.push_back(addInput(plan, source, map->inputs[input], mapped, readsWhole, nullptr, read, recomputing, showsOften(map, source, frame, input, mapped)));
+                planNode.inputs.push_back(addInput(plan, source, map->inputs[input], mapped, readsWhole, nullptr, read, recomputing, belowRecomputed, ReadOften{ false, map, source, frame, input, mapped }));
                 plan.nodes.push_back(std::move(planNode));
                 index = static_cast<int>(plan.nodes.size()) - 1;
             } else {
                 keptOut = "bad_map";
             }
         } else if (!read) {
-            index = addTiled(plan, source, frame, false, recomputing);
+            index = addTiled(plan, source, frame, false, recomputing, belowRecomputed);
         } else if (readsWhole) {
             keptOut = "whole_plane";
         } else {
-            index = addTiled(plan, source, frame, true, recomputing);
+            index = addTiled(plan, source, frame, true, recomputing, belowRecomputed);
         }
         if (index >= 0) {
             PlanNode &node = plan.nodes[index];
@@ -710,7 +734,7 @@ Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool reads
    anything reads the rows of planNode itself, without which nothing below it is read either, and
    requested, when given, why some are requested as frames whatever they are when their rows are
    read; one only giving properties stays free to join. */
-void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, const std::vector<char> &readsWhole, bool read, const Recomputed *recomputing, const std::vector<const char *> *requested) {
+void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, const std::vector<char> &readsWhole, bool read, const Recomputed *recomputing, bool belowRecomputed, const std::vector<const char *> *requested) {
     const std::vector<VSNode *> &inputs = planNode.desc->inputs;
     VSNode *node = planNode.node;
     const int n = planNode.frame;
@@ -718,34 +742,34 @@ void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, c
 
     /* A node making whole frames reads every input whole, which only a frame holds. */
     const VSTiledFilter *filter = as<VSTiledFilter>(planNode.desc);
-    std::vector<const char *> keptOut(numInputs, filter && filter->wholeFrames ? "whole_frames" : fusionEnabled() ? nullptr : "fusion_disabled");
-    if (requested && read)
-        for (size_t i = 0; i < numInputs; i++)
-            if (!keptOut[i] && reads[i])
-                keptOut[i] = (*requested)[i];
+    const char *const keptOutAll = filter && filter->wholeFrames ? "whole_frames" : fusionEnabled() ? nullptr : "fusion_disabled";
 
     /* An input shorter than the node shows its last frame to every frame of the node from there
        on, which is often when those are more than two. */
     const int numFrames = node->getVideoInfo().numFrames;
     planNode.inputs.reserve(numInputs);
     for (size_t i = 0; i < numInputs; i++) {
+        const char *keptOut = keptOutAll;
+        if (!keptOut && requested && read && reads[i])
+            keptOut = (*requested)[i];
         const int length = inputs[i]->getVideoInfo().numFrames;
         const bool readOften = n >= length - 1 && numFrames - length >= 2;
-        planNode.inputs.push_back(addInput(plan, node, inputs[i], n, readsWhole[i] != 0, keptOut[i], read && reads[i], recomputing, readOften));
+        planNode.inputs.push_back(addInput(plan, node, inputs[i], n, readsWhole[i] != 0, keptOut, read && reads[i], recomputing, belowRecomputed, ReadOften{ readOften }));
     }
 }
 
 /* Plans frame n of node, a tiled node, and what it reads; read false when nothing reads its rows,
    recomputing the nearest node above that other trees compute again, which has them compute its
-   rows as well (see addInput), null when there is none. Returns its plan index. */
-int addTiled(Plan &plan, VSNode *node, int n, bool read, const Recomputed *recomputing) {
+   rows as well (see addInput), null when there is none, and belowRecomputed whether there is one
+   above a reader of properties alone, which clears recomputing. Returns its plan index. */
+int addTiled(Plan &plan, VSNode *node, int n, bool read, const Recomputed *recomputing, bool belowRecomputed) {
     (read ? plan.planned : plan.propsOnly)++;
     const VSTiledFilter *filter = as<VSTiledFilter>(node->getFusable());
     PlanNode planNode;
     planNode.node = node;
     planNode.desc = node->getFusable();
     planNode.frame = n;
-    addInputs(plan, planNode, filter->readsInput, filter->readsWhole, read, recomputing, &filter->requested);
+    addInputs(plan, planNode, filter->readsInput, filter->readsWhole, read, recomputing, belowRecomputed, &filter->requested);
     plan.nodes.push_back(std::move(planNode));
     return static_cast<int>(plan.nodes.size()) - 1;
 }
@@ -881,9 +905,10 @@ struct Producer {
     int plane = 0; /* of the node, which plane maps can make another than the output's */
     int width = 0; /* of that plane */
     int height = 0;
-    std::vector<Source> inputs;
-    std::vector<const TileWindow *> windows; /* per input, the window it is read through */
-    std::vector<VSTileBuffer> src;
+    /* Its inputs, the windows they are read through and, once placed, their buffers: count of each
+       from first on in the run's inputs, windows and src, which every producer of the run shares. */
+    size_t first = 0;
+    size_t count = 0;
     VSTileBuffer dst = {};
     size_t offset = 0; /* of its ring in the frame's ring memory */
     int ringRows = 0;
@@ -924,6 +949,11 @@ struct PlaneRun {
     const Plan *plan = nullptr;
     FrameRun *frame = nullptr; /* the frame being made, null when the plane is only laid out */
     std::vector<Producer> producers;
+    /* Every producer's inputs, windows and input buffers (see Producer::first) in a few vectors per
+       plane rather than three for every producer, as every frame lays its planes out twice. */
+    std::vector<Source> inputs;
+    std::vector<const TileWindow *> windows;
+    std::vector<VSTileBuffer> src;
     std::vector<std::array<int, 3>> producerOf; /* per plan node and plane of it, its producer or -1 */
     int plane = 0;
     int width = 0;
@@ -933,6 +963,34 @@ struct PlaneRun {
 #ifdef VS_TILED_VERIFY
     std::string verifyError; /* see verifyWindows */
 #endif
+
+    /* Empties the run for another plane, keeping the room its vectors have: every frame lays its
+       planes out twice, and a thread makes one frame after another. */
+    void reset() {
+        plan = nullptr;
+        frame = nullptr;
+        producers.clear();
+        inputs.clear();
+        windows.clear();
+        src.clear();
+        producerOf.clear();
+        plane = 0;
+        width = 0;
+        height = 0;
+        band = 0;
+        mixedRate = -1;
+#ifdef VS_TILED_VERIFY
+        verifyError.clear();
+#endif
+    }
+
+    const Source &input(const Producer &producer, size_t j) const {
+        return inputs[producer.first + j];
+    }
+
+    const TileWindow &window(const Producer &producer, size_t j) const {
+        return *windows[producer.first + j];
+    }
 };
 
 /* Where plane `plane` of plan node index comes from: its producer, made along with those of its
@@ -962,8 +1020,11 @@ Source resolve(PlaneRun &run, int index, int plane) {
         producer.width = vi.width >> (plane ? vi.format.subSamplingW : 0);
         producer.height = vi.height >> (plane ? vi.format.subSamplingH : 0);
     }
-    producer.inputs.reserve(node.inputs.size());
-    producer.windows.reserve(node.inputs.size());
+    /* Its entries are taken before its inputs' producers take theirs, which keeps them together. */
+    producer.first = run.inputs.size();
+    producer.count = node.inputs.size();
+    run.inputs.resize(producer.first + producer.count, Source{ Ref::entry(0), -1 });
+    run.windows.resize(producer.first + producer.count);
     for (size_t i = 0; i < node.inputs.size(); i++) {
         const Ref input = node.inputs[i];
         const TileWindow &window = filter->windows[i][plane];
@@ -971,13 +1032,13 @@ Source resolve(PlaneRun &run, int index, int plane) {
            read, addInputs requesting it as a frame; a fused input is read through its plane of the
            same number. */
         assert(window.plane < 0 || input.isExternal() || window.plane == plane);
-        producer.windows.push_back(&window);
-        if (window.plane < 0)
-            producer.inputs.push_back(Source{ input, -1 });
-        else
-            producer.inputs.push_back(input.isExternal() ? Source{ input, window.plane } : resolve(run, input.index(), window.plane));
+        run.windows[producer.first + i] = &window;
+        Source source = { input, -1 };
+        if (window.plane >= 0)
+            source = input.isExternal() ? Source{ input, window.plane } : resolve(run, input.index(), window.plane);
+        run.inputs[producer.first + i] = source;
     }
-    run.producers.push_back(std::move(producer));
+    run.producers.push_back(producer);
     run.producerOf[index][plane] = static_cast<int>(run.producers.size()) - 1;
     return { Ref::entry(run.producerOf[index][plane]), plane };
 }
@@ -989,6 +1050,12 @@ Source resolvePlane(PlaneRun &run, const Plan &plan, const VSVideoInfo &vi, int 
     run.plane = plane;
     run.width = vi.width >> (plane ? vi.format.subSamplingW : 0);
     run.height = vi.height >> (plane ? vi.format.subSamplingH : 0);
+    size_t inputs = 0;
+    for (const PlanNode &node : plan.nodes)
+        inputs += node.inputs.size();
+    run.producers.reserve(plan.nodes.size());
+    run.inputs.reserve(inputs);
+    run.windows.reserve(inputs);
     return resolve(run, static_cast<int>(plan.nodes.size()) - 1, plane);
 }
 
@@ -1003,8 +1070,9 @@ int64_t ceilDiv(int64_t a, int64_t b) {
 
 /* Whether input j of producer is a producer of the run, which only an input it reads rows of from
    inside the tree is. */
-bool fusedInput(const Producer &producer, size_t j) {
-    return !producer.inputs[j].none() && !producer.inputs[j].from.isExternal();
+bool fusedInput(const PlaneRun &run, const Producer &producer, size_t j) {
+    const Source &input = run.input(producer, j);
+    return !input.none() && !input.from.isExternal();
 }
 
 /* Where the readers of every producer work, as Producer::lead, back, start and alpha describe it.
@@ -1033,11 +1101,11 @@ void measureReaders(PlaneRun &run, int top) {
         const Producer &reader = run.producers[i];
         if (static_cast<int>(i) != top && !reader.readers)
             continue;
-        for (size_t j = 0; j < reader.inputs.size(); j++) {
-            if (!fusedInput(reader, j))
+        for (size_t j = 0; j < reader.count; j++) {
+            if (!fusedInput(run, reader, j))
                 continue;
-            const TileWindow &window = *reader.windows[j];
-            Producer &input = run.producers[reader.inputs[j].from.index()];
+            const TileWindow &window = run.window(reader, j);
+            Producer &input = run.producers[run.input(reader, j).from.index()];
             const double rate = static_cast<double>(window.rateNum) / window.rateDen;
             int64_t alphaNum = reader.alphaNum * window.rateNum;
             int64_t alphaDen = reader.alphaDen * window.rateDen;
@@ -1109,11 +1177,11 @@ void setChunks(PlaneRun &run, int top) {
         if (static_cast<int>(i) != top && !reader.readers)
             continue;
         const double beyond = std::max(0.0, reader.chunk - reader.alpha * run.band);
-        for (size_t j = 0; j < reader.inputs.size(); j++) {
-            if (!fusedInput(reader, j))
+        for (size_t j = 0; j < reader.count; j++) {
+            if (!fusedInput(run, reader, j))
                 continue;
-            const TileWindow &window = *reader.windows[j];
-            Producer &input = run.producers[reader.inputs[j].from.index()];
+            const TileWindow &window = run.window(reader, j);
+            Producer &input = run.producers[run.input(reader, j).from.index()];
             const double rate = static_cast<double>(window.rateNum) / window.rateDen;
             const bool rounds = window.rateDen > 1;
             input.positionExcess = std::max(input.positionExcess, reader.positionExcess * rate + (rounds ? (window.rateDen - 1.0) / window.rateDen : 0));
@@ -1145,9 +1213,9 @@ size_t layoutPlane(PlaneRun &run, int top) {
 
     int halo = 0;
     for (const Producer &reader : run.producers)
-        for (size_t j = 0; j < reader.inputs.size(); j++)
-            if (fusedInput(reader, j))
-                halo = std::max(halo, reader.windows[j]->haloTop + reader.windows[j]->haloBottom);
+        for (size_t j = 0; j < reader.count; j++)
+            if (fusedInput(run, reader, j))
+                halo = std::max(halo, run.window(reader, j).haloTop + run.window(reader, j).haloBottom);
     int band = bandFloor(halo);
     const size_t budget = bandBudget();
     /* Doubling a floor that isn't a power of two must stop short of maxBandRows too. */
@@ -1178,8 +1246,10 @@ size_t ringMemory(const Plan &plan, int &largest, int &mixed) {
     size_t most = 0;
     largest = -1;
     mixed = -1;
+    /* Kept by the thread from one call to the next, see PlaneRun::reset. */
+    thread_local PlaneRun run;
     for (int p = 0; p < vi.format.numPlanes; p++) {
-        PlaneRun run;
+        run.reset();
         const Source source = resolvePlane(run, plan, vi, p);
         if (source.from.isExternal())
             continue;
@@ -1237,7 +1307,7 @@ void planTree(Plan &plan, VSNode *root, int n) {
         plan.walkAgain = false;
         plan.requestedAgain.clear();
         plan.wentOverBudget = false;
-        plan.nodes[addTiled(plan, root, n, true, nullptr)].read = true;
+        plan.nodes[addTiled(plan, root, n, true, nullptr, false)].read = true;
         bool again = plan.walkAgain;
         for (const PlanNode &node : plan.nodes) {
             if (node.consumerEdges && node.edges != node.consumerEdges) {
@@ -1276,20 +1346,22 @@ void placePlane(PlaneRun &run, int top, uint8_t *rings, VSFrame *dst) {
             producer.dst.ptr = rings + producer.offset;
         producer.done = producer.start;
     }
-    for (Producer &producer : run.producers) {
-        producer.src.clear();
-        for (const Source &input : producer.inputs) {
+    run.src.resize(run.inputs.size());
+    for (const Producer &producer : run.producers) {
+        for (size_t j = 0; j < producer.count; j++) {
+            const Source &input = run.input(producer, j);
+            VSTileBuffer &buffer = run.src[producer.first + j];
             if (input.none()) {
-                producer.src.push_back({ nullptr, 0, ~0u });
+                buffer = { nullptr, 0, ~0u };
             } else if (input.from.isExternal()) {
                 /* An input of a node making whole frames can have fewer planes than its output. */
                 const VSFrame *frame = run.frame->frames[input.from.slot()];
                 if (input.plane < frame->getVideoFormat()->numPlanes)
-                    producer.src.push_back({ const_cast<uint8_t *>(frame->getReadPtr(input.plane)), frame->getStride(input.plane), ~0u });
+                    buffer = { const_cast<uint8_t *>(frame->getReadPtr(input.plane)), frame->getStride(input.plane), ~0u };
                 else
-                    producer.src.push_back({ nullptr, 0, ~0u });
+                    buffer = { nullptr, 0, ~0u };
             } else {
-                producer.src.push_back(run.producers[input.from.index()].dst);
+                buffer = run.producers[input.from.index()].dst;
             }
         }
     }
@@ -1303,11 +1375,11 @@ void placePlane(PlaneRun &run, int top, uint8_t *rings, VSFrame *dst) {
 void verifyWindows(PlaneRun &run, const Producer &producer, int end) {
     if (!run.verifyError.empty())
         return;
-    for (size_t i = 0; i < producer.inputs.size(); i++) {
-        if (!fusedInput(producer, i))
+    for (size_t i = 0; i < producer.count; i++) {
+        if (!fusedInput(run, producer, i))
             continue;
-        const TileWindow &window = *producer.windows[i];
-        const Producer &input = run.producers[producer.inputs[i].from.index()];
+        const TileWindow &window = run.window(producer, i);
+        const Producer &input = run.producers[run.input(producer, i).from.index()];
         const int64_t first = std::max<int64_t>(floorDiv(static_cast<int64_t>(producer.done) * window.rateNum, window.rateDen) + window.offset - window.haloTop, 0);
         const int64_t last = std::min<int64_t>(ceilDiv(static_cast<int64_t>(end) * window.rateNum, window.rateDen) + window.offset + window.haloBottom, input.height);
         const int64_t kept = std::max<int64_t>(input.start, static_cast<int64_t>(input.done) - input.ringRows);
@@ -1327,11 +1399,11 @@ void produce(PlaneRun &run, int index, int rows) {
     const VSTiledFilter *filter = producer.filter;
     while (producer.done < rows) {
         int end = std::min(rows, producer.done + producer.chunk);
-        for (size_t i = 0; i < producer.inputs.size(); i++) {
-            if (!fusedInput(producer, i))
+        for (size_t i = 0; i < producer.count; i++) {
+            if (!fusedInput(run, producer, i))
                 continue;
-            const TileWindow &window = *producer.windows[i];
-            const int input = producer.inputs[i].from.index();
+            const TileWindow &window = run.window(producer, i);
+            const int input = run.input(producer, i).from.index();
             const int64_t needed = ceilDiv(static_cast<int64_t>(end) * window.rateNum, window.rateDen) + window.offset + window.haloBottom;
             produce(run, input, static_cast<int>(std::clamp<int64_t>(needed, 0, run.producers[input].height)));
         }
@@ -1339,7 +1411,7 @@ void produce(PlaneRun &run, int index, int rows) {
         verifyWindows(run, producer, end);
 #endif
         VSTileRegion region = { producer.plane, producer.width, producer.height, producer.done, end, &node.info.format };
-        filter->process(&region, producer.src.data(), &producer.dst, node.frameState, filter->instanceData);
+        filter->process(&region, run.src.data() + producer.first, &producer.dst, node.frameState, filter->instanceData);
         producer.done = end;
     }
 }
@@ -1488,18 +1560,21 @@ const VSFrame *VS_CC tiledGetFrame(int n, int activationReason, void *instanceDa
             error = rootNode->getName() + ": " + error;
     }
 
-    PlaneRun runs[3];
+    /* Kept by the thread from one frame to the next, see PlaneRun::reset. */
+    thread_local PlaneRun runs[3];
+    for (PlaneRun &run : runs)
+        run.reset();
     VSFrame *dst = nullptr;
     if (error.empty()) {
         /* Every plane is resolved before the frame exists, so that one coming unchanged from an
            external frame can be shared with it. */
         const int numPlanes = info.format.numPlanes;
-        std::vector<Source> sources;
+        Source sources[3] = { { Ref::entry(0), -1 }, { Ref::entry(0), -1 }, { Ref::entry(0), -1 } };
         const VSFrame *planeSrc[3] = {};
         int planeIndex[3] = { 0, 1, 2 };
         for (int p = 0; p < numPlanes; p++) {
             runs[p].frame = &made;
-            sources.push_back(resolvePlane(runs[p], *plan, info, p));
+            sources[p] = resolvePlane(runs[p], *plan, info, p);
             if (sources[p].from.isExternal()) {
                 planeSrc[p] = made.frames[sources[p].from.slot()];
                 planeIndex[p] = sources[p].plane;
@@ -1539,13 +1614,14 @@ const VSFrame *VS_CC tiledGetFrame(int n, int activationReason, void *instanceDa
     /* With filter timing on, the time this call takes is the root's alone: the filters computing
        rows with it share its bands, rings and caches, so no part of it is theirs. The root records
        which they were instead, each once whatever planes and frames of it they computed. Maps, and
-       nodes only run for their properties, compute nothing. */
+       nodes only run for their properties, compute nothing, and neither does a producer none of
+       whose rows were read, such as one a crop leaves out. */
     if (core->getNodeTiming() && error.empty()) {
         std::vector<VSNode *> members;
         for (const PlaneRun &run : runs) {
             for (const Producer &producer : run.producers) {
                 VSNode *member = plan->nodes[producer.planIndex].node;
-                if (producer.planIndex != rootIndex && std::find(members.begin(), members.end(), member) == members.end())
+                if (producer.planIndex != rootIndex && producer.done > producer.start && std::find(members.begin(), members.end(), member) == members.end())
                     members.push_back(member);
             }
         }
@@ -1706,6 +1782,7 @@ VSMap *explainTiledPlan(VSNode *node, int n) {
     if (!as<VSTiledFilter>(node->getFusable()))
         return nullptr;
     Plan plan;
+    plan.explaining = true;
     planTree(plan, node, node->clampFrameNumber(n));
 
     const VSAPI &api = vs_internal_vsapi;

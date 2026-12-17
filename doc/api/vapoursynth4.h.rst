@@ -3735,7 +3735,8 @@ struct VSAPI
    VSMap_ \*getTiledPlan(VSNode_ \*node, int n)
 
       Plans frame *n* of *node*, a tiled filter, the way requesting it would,
-      without requesting or computing anything, and returns which filters the
+      without requesting or computing anything or changing how frames are
+      made, and returns which filters the
       frame runs together with (see `Tiled filters`_) and why the frames of
       the others are requested instead. Returns NULL when *node* is no tiled
       filter. The map is the caller's to free with freeMap_. Every key holds a
@@ -3765,15 +3766,18 @@ struct VSAPI
            it as well, or they read it at another frame too, so its cache
            computes it once for all of them. That includes a filter that isn't
            cheap below one computed again in every tree reading it, a chain of
-           cheap filters longer than a tree computes again, and a cheap filter
+           cheap filters longer than a tree computes again, a cheap filter
            that a consumer takes as a whole frame anyway or that more than one
-           consumer beside the tree reads.
+           consumer beside the tree reads, and a filter whose frames are
+           requested from outside the graph as well, as an output's are, from
+           the first such request until its consumers change.
 
          * request_pattern: a consumer requests it in another pattern than
            rpStrictSpatial or rpNoFrameReuse (see VSRequestPattern_), as for an
            input shorter than the output, which repeats its last frame. A cheap
            filter is only kept out for it when more than two frames of the
-           consumer show the frame.
+           consumer show the frame, as far as the core looks (see
+           `Tiled filters`_).
 
          * cache_override: SetVideoCache keeps its cache.
 
@@ -4029,7 +4033,8 @@ in the same way when they all run together for the same frame, each requesting
 it strictly spatially or never twice, and no SetVideoCache override keeps its
 cache: its rows are then computed once, into one buffer that holds what all of
 them read. When some consumer is outside that request, or reads another frame of
-it, it produces whole frames, which its cache keeps for every consumer. A frame
+it, or its frames are requested from outside the graph as well, as an output's
+are, it produces whole frames, which its cache keeps for every consumer. A frame
 or plane map between the two does not change any of that (see `Frame maps`_ and
 `Plane maps`_).
 Everywhere else, for example when its output is cached or consumed by a
@@ -4053,7 +4058,10 @@ also through frame and plane maps, or a tiled one reading it whole or through
 another plane. Computing it again would only repeat what that frame holds.
 That is what lets the usual reinterlacing chain of SeparateFields, SelectEvery,
 DoubleWeave and SelectEvery run as one tree, each field being read by two woven
-frames.
+frames. To find a frame shown more than twice, the core asks a frame map about
+the 16 frames on either side and those one and two of its input's lengths away,
+so one shown again only farther off than that, as SelectEvery with a long cycle
+can, is computed again for each frame showing it.
 
 Filters running together are computed one after the other on the one thread
 producing the last filter's frame, which is what keeps their rows in that core's

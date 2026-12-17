@@ -1190,6 +1190,10 @@ void VSNode::addConsumer(VSNode *consumer, int strictSpatial) {
         before = frameTakers > 0;
         if (consumer->takesFramesOf(this))
             frameTakers++;
+        /* Consumers changing, as while a script builds the graph, end what a request from outside
+           said, until the next one. */
+        frameTakers -= requestedOutside;
+        requestedOutside = false;
         after = frameTakers > 0;
 
         updateCacheState();
@@ -1213,6 +1217,8 @@ void VSNode::removeConsumer(VSNode *consumer, int strictSpatial) {
                 break;
             }
         }
+        frameTakers -= requestedOutside;
+        requestedOutside = false;
         after = frameTakers > 0;
         cacheForTrees = false;
 
@@ -1254,7 +1260,7 @@ size_t VSNode::sharedConsumerEdges() {
         return 0;
     std::lock_guard<std::mutex> lock(cacheMutex);
     VS_LOCK_HELD(vsLockNodeCache);
-    if ((cacheOverride && cacheEnabled) || cacheLinear || consumers.size() < 2)
+    if ((cacheOverride && cacheEnabled) || cacheLinear || requestedOutside || consumers.size() < 2)
         return 0;
     for (const VSFilterDependency &consumer : consumers)
         if (consumer.requestPattern != rpStrictSpatial && consumer.requestPattern != rpNoFrameReuse)
@@ -1271,7 +1277,7 @@ const char *VSNode::fusionRefusal() {
         return "linear";
     if (cacheOverride && cacheEnabled)
         return "cache_override";
-    if (cacheForTrees)
+    if (cacheForTrees || requestedOutside)
         return "other_readers";
     return "request_pattern";
 }
@@ -1290,6 +1296,17 @@ void VSNode::requestedAgainByTrees() {
 }
 
 void VSNode::getFrame(const PVSFrameContext &ct) {
+    bool before, after;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        VS_LOCK_HELD(vsLockNodeCache);
+        before = frameTakers > 0;
+        frameTakers += !requestedOutside;
+        requestedOutside = true;
+        after = frameTakers > 0;
+    }
+    if (before != after)
+        passOnFrameTakers(1);
     core->threadPool->startExternal(ct);
 }
 
