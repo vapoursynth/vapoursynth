@@ -774,9 +774,7 @@ struct VSAPI {
     VSNode *(VS_CC *createFrameMapVideoFilter2)(const char *name, const VSFrameMapFilterDesc *desc, VSCore *core) VS_NOEXCEPT; /* same as createFrameMapVideoFilter but returns the node, or NULL on failure */
     void (VS_CC *createPlaneMapVideoFilter)(VSMap *out, const char *name, const VSPlaneMapFilterDesc *desc, VSCore *core) VS_NOEXCEPT; /* see VSPlaneMapFilterDesc; the node is appended to the clip key in out, errors are set on out */
     VSNode *(VS_CC *createPlaneMapVideoFilter2)(const char *name, const VSPlaneMapFilterDesc *desc, VSCore *core) VS_NOEXCEPT; /* same as createPlaneMapVideoFilter but returns the node, or NULL on failure */
-#endif
 
-#if VAPOURSYNTH_API_MINOR >= 2
 #if defined(VS_GRAPH_API)
     /* !!! Experimental/expensive graph information, these function require both the major and minor version to match exactly when using them !!!
      * 
@@ -790,10 +788,8 @@ struct VSAPI {
     const char *(VS_CC *getNodeCreationPluginID)(VSNode *node, int level) VS_NOEXCEPT; /* the identifier of the plugin the function at the same level belongs to, NULL if a non-existent level is requested */
     const char *(VS_CC *getNodeCreationPluginNS)(VSNode *node, int level) VS_NOEXCEPT; /* the namespace of the plugin the function at the same level belongs to, NULL if a non-existent level is requested */
     const VSMap *(VS_CC *getNodeCreationFunctionArguments)(VSNode *node, int level) VS_NOEXCEPT; /* level=0 returns a copy of the arguments passed to the function that created the filter, owned by the node and not to be freed, returns NULL if a non-existent level is requested */
-#if VAPOURSYNTH_API_MINOR >= 4
     VSMap *(VS_CC *getTiledPlan)(VSNode *node, int n) VS_NOEXCEPT; /* describes how frame n of a tiled filter's node would be made: which filters would be computed together with it, and why each of the others would not. Requests and computes nothing and needs no ccfEnableGraphInspection. Returns a new map for the caller to free, see the documentation for its keys, or NULL when node is not a tiled filter's */
     VSMap *(VS_CC *getNodeUnitMembers)(VSNode *node) VS_NOEXCEPT; /* the filters whose rows were computed together with a tiled filter's node while filter timing was on, and whose time getNodeProcessingTime therefore counts as that node's. Returns a new map for the caller to free with two lists: "nodes", in the order they first took part, and "frames", the number of the node's frames each took part in. Both are empty for any other node, and are reset along with the node's processing time */
-#endif
 #endif
 #endif
 };
