@@ -1140,8 +1140,9 @@ void VSNode::updateCacheState() {
     }
 }
 
-/* Whether this node, as a consumer of source, requests its frames whole whatever tree it is part
-   of. A map only does while its own frames are taken, which passOnFrameTakers tells its inputs. */
+/* Whether this node, as a consumer of source, requests source's frames whole whatever tree it is
+   part of. Never true for a map: it only requests them while its own frames are taken, which
+   passOnFrameTakers tells its inputs. */
 bool VSNode::takesFramesOf(const VSNode *source) const {
     if (!fusable)
         return true;
@@ -1170,9 +1171,10 @@ void VSNode::changeFrameTakers(int delta) {
         passOnFrameTakers(after ? 1 : -1);
 }
 
-/* A map requests the frames of its inputs when its own are requested, so its inputs' frames are
-   taken while its own are. Called with no lock held: each node counts under its own, and two
-   changes passing each other only leave a count off until both have arrived. */
+/* Tells the inputs of a map that its frames are taken, or no longer are: a map requests the
+   frames of its inputs when its own are requested, so its inputs' frames are taken while its own
+   are. Does nothing for any other node. Called with no lock held: each node counts under its own
+   lock, and two changes passing each other only leave a count off until both have arrived. */
 void VSNode::passOnFrameTakers(int delta) {
     if (!fusable || fusable->kind == VSFusableFilter::Kind::Tiled)
         return;
@@ -1190,8 +1192,8 @@ void VSNode::addConsumer(VSNode *consumer, int strictSpatial) {
         before = frameTakers > 0;
         if (consumer->takesFramesOf(this))
             frameTakers++;
-        /* Consumers changing, as while a script builds the graph, end what a request from outside
-           said, until the next one. */
+        /* A change of consumers, as happens while a script builds the graph, ends what an earlier
+           request from outside said, until the next such request. */
         frameTakers -= requestedOutside;
         requestedOutside = false;
         after = frameTakers > 0;
@@ -1240,9 +1242,10 @@ bool VSNode::fusableInto(const VSNode *consumer, bool counts) {
         VS_LOCK_HELD(vsLockNodeCache);
         const bool only = !cacheLinear && consumers.size() == 1 && consumers[0].source == consumer &&
             (consumers[0].requestPattern == rpStrictSpatial || consumers[0].requestPattern == rpNoFrameReuse);
-        /* The trees that had the cache kept on reassert it for every frame they make. One that
-           computes the consumer once asking this often in a row with none of them in between means
-           they are gone, and the node may run together with its consumer again. */
+        /* The trees that had the cache kept on say so again for every frame they make, which
+           starts the count over (requestedAgainByTrees). So when a tree that computes the consumer
+           once has asked treeCacheLapse times in a row with none of them in between, they are
+           gone, and the node may run together with its consumer again. */
         if (only && counts && cacheForTrees && !cacheOverride && ++cacheForTreesRefusals >= treeCacheLapse) {
             cacheForTrees = false;
             updateCacheState();
@@ -1557,8 +1560,9 @@ PVSFrame VSNode::getFrameInternal(int n, int activationReason, VSFrameContext *f
         if (cacheEnabled || requestedOutside.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(cacheMutex);
             VS_LOCK_HELD(vsLockNodeCache);
-            /* A request from outside that stopped coming lapses once outsideRequestLapse frames
-               have been made without another, each one starting the count over (getFrame). */
+            /* Requests from outside that stopped coming lapse once outsideRequestLapse frames
+               have been made without another one, each request starting the count over
+               (getFrame). */
             if (requestedOutside && ++outsideRequestFrames >= outsideRequestLapse) {
                 requestedOutside = false;
                 passOff = --frameTakers == 0;

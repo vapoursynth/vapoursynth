@@ -202,8 +202,8 @@ static int VS_CC singlePixelBeginFrame([[maybe_unused]] int n, [[maybe_unused]] 
     return 0;
 }
 
-/* Hands d to a new node, which makes whole frames of a clip whose format or size varies. Its
-   planes are all three then, those a frame doesn't have being left out. */
+/* Hands d to a new node. On a clip whose format or size varies the node makes whole frames; where
+   the format varies it describes all three planes, and those a frame doesn't have are left out. */
 template<typename T, typename OP>
 static void createSinglePixelFilter(std::unique_ptr<T> &d, VSMap *out, VSCore *core, const VSAPI *vsapi) {
     const bool variableFormat = d->vi->format.colorFamily == cfUndefined;

@@ -21,78 +21,101 @@
 /* Tiled filters (createTiledVideoFilter), frame maps (createFrameMapVideoFilter) and plane maps
    (createPlaneMapVideoFilter).
 
-   A tiled node's getFrame is tiledGetFrame below. For every frame it first plans a tree: starting
-   at the requested node it walks the inputs, and each input that is itself tiled and fusable (see
-   VSNode::fusableInto and addInput) joins the tree instead of being requested. Everything else is
-   an external input of the tree and is requested as usual. Once those frames arrive, every node's
+   The words used in this file:
+
+     tree        What one frame request of a tiled node computes in one go: the requested node,
+                 which is its root, and the nodes below it that run together with it.
+     fused       In a tree. A fused node has joined the tree, and its frame is never requested.
+     external    A frame that the tree requests as usual, because its node can't join or is better
+                 off not joining. Each has a reason, which getTiledPlan reports.
+     read        A node in a tree is read when something in the tree reads its rows. One that isn't
+                 is there for its properties alone, and only its beginFrame runs.
+     recomputed  Fused although other frames or consumers read the same rows. Every tree reading
+                 them then computes them again instead of requesting a cached frame.
+     band        The rows the root writes at a time. Every fused node is called for the rows of its
+                 own that a band needs.
+     ring        The buffer a fused node writes the rows of a plane to and its readers read them
+                 from. It wraps around and holds only the rows still needed.
+     halo        The rows a window reads above and below the ones it maps to.
+     walk        One pass of planning a tree. planTree walks again whenever a walk finds out
+                 something that changes the plan.
+
+   The tree. A tiled node's getFrame is tiledGetFrame below. For every frame it first plans a tree:
+   starting at the requested node it walks the inputs, and each input that is itself tiled and
+   fusable (see VSNode::fusableInto and addInput) joins the tree instead of being requested.
+   Everything else is an external and is requested as usual. Once those frames arrive, every node's
    beginFrame runs, inputs first, so the frame properties flow up the tree the way they would
    through real frames. Then each plane is produced on its own: the tree is pulled from the top in
-   bands of rows, every fused node writing into a small ring buffer that its consumer reads, so the
-   frames between the nodes never exist.
+   bands of rows, every fused node writing into a small ring that its consumer reads, so the frames
+   between the nodes never exist.
 
-   A node several consumers read joins too when every one of their edges into it is in the tree,
-   at the same frame: it is then planned once and produced once, into one ring that holds what all
-   its readers need (planTree, measureReaders and ringRows). So the tree is really a graph without
-   cycles, and only where nothing outside it reads the node again: one also read by a consumer
-   outside the tree, or at another frame, keeps its cache and is an external, which computes it
-   once as well.
+   Shared nodes. A node that several consumers read joins too, provided every one of their edges
+   into it is in the tree, at the same frame. It is then planned once and produced once, into one
+   ring that holds what all its readers need (planTree, measureReaders and ringRows). So the tree
+   is really a graph without cycles. A node that is also read by a consumer outside the tree, or
+   at another frame, doesn't join this way: it keeps its cache and is an external, which computes
+   it once as well.
 
-   A frame map's output frame is a frame of one of its inputs, so the walk goes through a fusable
-   frame map as well: it asks the frame map which input and frame that is and goes on from there,
-   and the frame map joins the tree only to have its beginFrame run. Each node in the tree makes a
-   frame of its own number, which is the requested one until a frame map changes it, and an
-   external input is a node and a frame number. A frame map outside a tree is a node like any
-   other, whose getFrame (frameMapGetFrame) requests the one frame it maps to.
+   Frame maps. A frame map's output frame is a frame of one of its inputs, so the walk goes through
+   a fusable frame map as well: it asks the frame map which input and frame that is and goes on
+   from there, and the frame map joins the tree only to have its beginFrame run. Every node in the
+   tree therefore makes a frame of its own number, which is the requested one until a frame map
+   changes it, and an external is a node and a frame number. A frame map outside a tree is a node
+   like any other, whose getFrame (frameMapGetFrame) requests the one frame it maps to.
 
-   A plane map is seen through the same way: it joins the tree with all its inputs, at its own
-   frame, and each plane it gives is followed into the input and plane it comes from. A plane can
-   therefore be produced as another plane of its producer: output plane 1 may be plane 2 of a node
-   further down, which only works because a plane map's planes keep their size. An input the plane
-   map only takes properties from joins the tree as well, so a tiled node there runs its beginFrame
-   and never its process. Outside a tree, planeMapGetFrame makes the frame from the input frames'
-   planes, sharing them.
+   Plane maps. A plane map is seen through the same way: it joins the tree with all its inputs, at
+   its own frame, and each plane it gives is followed into the input and plane it comes from. The
+   plane being produced can therefore be another plane of the node producing it: output plane 1
+   may be plane 2 of a node further down, which only works because a plane map's planes keep
+   their size. An input the plane map only takes properties from joins the tree as well, so a
+   tiled node there runs its beginFrame and never its process. Outside a tree, planeMapGetFrame
+   makes the frame from the input frames' planes, sharing them.
 
-   Plane maps can also make one plane of a node part of several planes of the root: a plane given
-   twice, or given once and read again by a node that gives another plane. The planes of the root
-   are produced one after the other, each with rings of its own, so that node would compute its
-   plane once for each of them. planTree finds such a node and makes it an external instead, whose
-   frame holds the plane for all of them (listRepeated).
+   Repeated planes. Plane maps can also make one plane of a node part of several planes of the
+   root: a plane given twice, or given once and read again by a node that gives another plane. The
+   planes of the root are produced one after the other, each with rings of its own, so that node
+   would compute its plane once for each of them. planTree finds such a node and makes it an
+   external instead, whose frame holds the plane for all of them (listRepeated).
 
-   A node passing a plane through hands on one of its inputs' plane, so for that plane it drops out
-   of the tree: its consumer reads whatever produces that input's plane directly, and a plane the
-   root passes through all the way from an external frame is shared with that frame. A frame map
-   passes every plane through. A node whose plane nobody in the tree reads is not run for it.
+   Planes passed through. A node passing a plane through hands on its input's plane as it is, so
+   for that plane it drops out of the tree: its consumer reads whatever produces the input's plane
+   directly. A plane the root passes through all the way from an external frame is shared with
+   that frame. A frame map passes every plane through. A node whose plane nothing in the tree
+   reads is not run for that plane.
 
-   Each input of a tiled node has a window for every output plane (VSTileWindow): which plane of it
-   writing the output plane's rows reads, and which rows. A tree follows a window into the plane of
-   the same number at its rate, shifted by its offset, so inputs can have other sizes than their
-   reader: an input's rows are produced from the first one any reader needs to the last one, into a
-   ring sized by where its readers work (measureReaders), and a node two readers read at different
-   rates is an external, their reading drifting apart over the plane. An input whose window reads
-   another plane, such as MaskedMerge's mask standing in for subsampled chroma, is an external input
-   whenever its rows are read (VSTiledFilter::requested), handed to the node as a whole frame:
-   nothing about it then depends on the plane being produced, and the runs of the planes, which
-   happen one after the other, all read the same frame. A node passing every plane through reads
-   only its properties, and then it may join.
+   Windows. Each input of a tiled node has a window for every output plane (VSTileWindow): which
+   of the input's planes is read when the output plane's rows are written, and which rows of it. A
+   tree follows a window into the plane of the same number, at the window's rate and shifted by
+   its offset, so an input can have another size than its reader. An input's rows are produced
+   from the first one any reader needs to the last one, into a ring sized by where its readers
+   work (measureReaders). A node that two readers read at different rates is an external, since
+   their reading drifts apart over the plane. An input whose window reads another plane, such as
+   MaskedMerge's mask standing in for subsampled chroma, is an external whenever its rows are read
+   (VSTiledFilter::requested), handed to the node as a whole frame. Nothing about it then depends
+   on the plane being produced, and the runs of the planes, which happen one after the other, all
+   read the same frame. Where only the properties of such an input are read, as by a node passing
+   every plane through, it may join.
 
-   Cheap nodes, frame and plane maps and the tiled nodes flagged internalCheapRows, also join where
-   other frames or consumers read the same rows, which the tree then computes again (addInput):
-   each field of the reinterlacing idiom is read by two woven frames, and SelectEvery, DoubleWeave
-   and SeparateFields between them still run together that way.
+   Recomputing. Cheap nodes, which are the frame maps, the plane maps and the tiled nodes flagged
+   internalCheapRows, also join where other frames or consumers read the same rows, which the tree
+   then computes again (addInput). Each field of the reinterlacing idiom is read by two woven
+   frames, for instance, and the SelectEvery, DoubleWeave and SeparateFields between them still
+   run together that way.
 
-   A tree runs on the one thread that produces the root's frame, which is what keeps its rows in
-   that core's cache, and also means the inputs of a node with several fused inputs are computed
-   one after the other. The other threads compute other frames meanwhile. Requesting such inputs
-   as frames when threads had nothing to do, to compute them at the same time, was tried: it made
-   single frames up to 1.6x faster at 4K, but with frames in flight threads are idle for a moment
-   all the time, and the inputs it then turned into frames cost up to 16% of the throughput.
+   Threads. A tree runs on the one thread that produces the root's frame, which is what keeps its
+   rows in that core's cache. It also means that the inputs of a node with several fused inputs
+   are computed one after the other, while the other threads compute other frames. Requesting such
+   inputs as frames when threads had nothing to do, to compute them at the same time, was tried.
+   It made single frames up to 1.6x faster at 4K, but with frames in flight threads are idle for a
+   moment all the time, and the inputs it then turned into frames cost up to 16% of the
+   throughput.
 
-   With no fused input the tree is the one node and each plane is a single call over the whole
-   plane, the same work a non-tiled filter does. A node making whole frames (tfWholeFrames, and
-   every node whose output format or size varies) is always such a tree, its inputs all frames
-   of any format and size. Where its output varies, each frame takes input 0's frame's format
-   and size, or what its beginFrame chooses, which is why every node begins before the frame
-   exists. */
+   Whole frames. With no fused input the tree is the one node and each plane is a single call over
+   the whole plane, the same work a non-tiled filter does. A node making whole frames
+   (tfWholeFrames, and every node whose output format or size varies) is always such a tree, its
+   inputs all frames of any format and size. Where its output varies, each frame takes input 0's
+   frame's format and size, or what its beginFrame chooses, which is why every node begins before
+   the frame exists. */
 
 #include "vstiled.h"
 #include "vscore.h"
@@ -127,29 +150,29 @@ struct VSTiledFilter : VSFusableFilter {
     static constexpr Kind thisKind = Kind::Tiled;
 
     VSVideoInfo vi = {};
-    /* Per input and output plane; none for a plane passed through, and of a node making whole
-       frames only the planes are used. */
+    /* Per input and output plane. A plane passed through has none (plane -1), and of a node making
+       whole frames only the planes are used. */
     std::vector<std::array<TileWindow, 3>> windows;
-    /* Per input, whether a window makes its ring the whole plane, even at the smallest band this
-       node reads it with: running such an input together with this node would save no memory
-       traffic and only keep its planes around for longer, so it is always requested as a frame.
-       So is every input of a node making whole frames. */
+    /* Per input, whether one of its windows makes its ring the whole plane, even at the smallest
+       band this node reads it with. Running such an input together with this node would save no
+       memory traffic and only keep its planes around for longer, so it is always requested as a
+       frame. So is every input of a node making whole frames, for which this is set as well. */
     std::vector<char> readsWhole;
     /* Per input, whether any of its rows are read: by a window of a processed plane, or as a plane
        passed through. */
     std::vector<char> readsInput;
-    /* Per input, why it is requested as a frame whenever its rows are read, null when it can run
-       together with the node: a window reading another plane than the one written
-       ("other_plane"), which a tree doesn't follow. */
+    /* Per input, why it is requested as a frame whenever its rows are read, or null when it can
+       run together with the node. The one reason is "other_plane": a window reading another plane
+       than the one written, which a tree doesn't follow. */
     std::vector<const char *> requested;
     int passthroughPlanes = 0;
     int passthroughInput[3] = {};
     /* internalCheapRows: computing its rows again for every tree reading them beats caching them. */
     bool cheap = false;
-    /* The node makes its frames whole and never runs together with other filters: asked for with
-       tfWholeFrames, and always so when vi's format or size varies, each frame then taking the
-       format and size beginFrame leaves it. Its inputs come as frames of any format and size, and
-       its halos and ring sizes are never used. */
+    /* The node makes its frames whole and never runs together with other filters. That is asked
+       for with tfWholeFrames, and always so when vi's format or size varies, each frame then
+       taking the format and size beginFrame leaves it. Its inputs come as frames of any format
+       and size, and its halos and ring sizes are never used. */
     bool wholeFrames = false;
     VSTiledFilterProcess process = nullptr;
     VSTiledFilterEndFrame endFrame = nullptr;
@@ -158,7 +181,7 @@ struct VSTiledFilter : VSFusableFilter {
     }
 };
 
-/* A frame map's. */
+/* What a frame map's description has beyond the common part. */
 struct VSFrameMapFilter : VSFusableFilter {
     static constexpr Kind thisKind = Kind::FrameMap;
 
@@ -168,7 +191,7 @@ struct VSFrameMapFilter : VSFusableFilter {
     }
 };
 
-/* A plane map's. */
+/* What a plane map's description has beyond the common part. */
 struct VSPlaneMapFilter : VSFusableFilter {
     static constexpr Kind thisKind = Kind::PlaneMap;
 
@@ -183,41 +206,46 @@ struct VSPlaneMapFilter : VSFusableFilter {
 
 namespace {
 
-/* Bounds the recursion that plans and runs a tree, frame maps included. A longer chain becomes
-   several trees, which costs one frame between each, too little to measure: per filter, 128 Inverts
-   or 3x3 convolutions in a row took within 3% of the time of 64 (Gray8 1080p to GrayS 4K). Nodes
-   planned only for their properties are bounded the same way on their own, so that a long chain
-   of them never takes the room of the nodes whose rows are read. */
+/* The most nodes a tree may have, frame maps included, which bounds the recursion that plans and
+   runs it. A longer chain becomes several trees with one frame between each, which costs too
+   little to measure: per filter, 128 Inverts or 3x3 convolutions in a row took within 3% of the
+   time of 64 (Gray8 1080p to GrayS 4K). Nodes planned only for their properties are counted on
+   their own against the same bound, so that a long chain of them never takes the room of the
+   nodes whose rows are read. */
 constexpr int maxTreeNodes = 64;
 
-/* Bounds what a tree computes again where other trees or frames read the same rows (see
-   addInput), counting every tiled node whose rows it computes below such a node, at each frame of
-   it: that work is repeated by every tree, which beats reading a cached frame for copies, point
-   operations and 3x3 kernels, but not without bound. Measured against the same chain with a cache
-   (9800X3D, 16 threads, 1080p 8 bit and 4K 16 bit): a chain read by two trees ran 1.4-2.9x faster
-   computed again up to 8 filters, and at 16 still 1.5-1.9x for Inverts but 0.92-1.07x for 3x3
-   minimums and maximums; a chain of 8 read at two frames, which counts 16, 2.3-2.7x and
-   1.04-1.40x. */
+/* The most a tree may compute again where other trees or frames read the same rows (see
+   addInput). What counts is every tiled node whose rows the tree computes at or below a
+   recomputed node, once for each frame of it. That work is repeated by every such tree, which
+   beats reading a cached frame for copies, point operations and 3x3 kernels, but not without
+   bound. Measured against the same chain with a cache (9800X3D, 16 threads, 1080p 8 bit and 4K
+   16 bit): a chain read by two trees ran 1.4-2.9x faster computed again up to 8 filters, and at
+   16 still 1.5-1.9x for Inverts but 0.92-1.07x for 3x3 minimums and maximums; a chain of 8 read
+   at two frames, which counts 16, 2.3-2.7x and 1.04-1.40x. */
 constexpr int maxRecomputed = 16;
 
-/* What one band of rows of every ring of a plane may take together, which sets the band height.
-   The rings round up to a power of two rows above the band and the rows read around it, twice
-   this for 3x3 kernels. A per core L2 is shared by two threads and the external inputs and the
-   output stream through it as well; measured (9800X3D), larger budgets were no faster for 4K
-   frames and slower for frames small enough to stay in L3. VS_TILED_BAND_BUDGET replaces it
-   (bandBudget). */
+/* The bytes one band of rows may take in all the rings of a plane together, which sets the band
+   height. The rings themselves take more: each holds the band and the rows read around it,
+   rounded up to a power of two rows, which is twice this for 3x3 kernels. A per core L2 is shared
+   by two threads, and the external inputs and the output stream through it as well. Measured
+   (9800X3D), larger budgets were no faster for 4K frames and slower for frames small enough to
+   stay in L3. VS_TILED_BAND_BUDGET replaces it (bandBudget). */
 constexpr size_t defaultBandBudget = 128 * 1024;
 constexpr int maxBandRows = 64;
 
 /* The band starts from the most rows any reader in the plane reads around its own, at least 1
-   and at most maxBandFloor, and doubles while the budget allows. A low start is what keeps wide
-   frames inside the budget: from 4K on, a long chain's rings no longer fit it at 8 rows, and at 8K
-   float a chain of 3x3 filters then took 15 MB of rings per tree, more than the L3 holds for 16
-   threads, and ran 7.5x slower than at 2 rows. Starting below the halo is not worth it: the ring
-   holds those rows beside the band anyway, so its memory barely shrinks while the calls multiply,
-   which made large vertical convolutions up to 2x slower at a band of 1. Measured from 1080p to
-   16K (9800X3D, 16 threads): long chains of point and 3x3 filters 1.3-1.9x faster than starting
-   at 8 rows, nothing measurably slower. */
+   and at most maxBandFloor, and doubles while the budget allows.
+
+   A low start is what keeps wide frames inside the budget. From 4K on, a long chain's rings no
+   longer fit it at 8 rows, and at 8K float a chain of 3x3 filters then took 15 MB of rings per
+   tree, more than the L3 holds for 16 threads, and ran 7.5x slower than at 2 rows.
+
+   Starting below the halo is not worth it. The ring holds those rows beside the band anyway, so
+   its memory barely shrinks while the calls multiply, which made large vertical convolutions up
+   to 2x slower at a band of 1.
+
+   Measured from 1080p to 16K (9800X3D, 16 threads): long chains of point and 3x3 filters 1.3-1.9x
+   faster than starting at 8 rows, nothing measurably slower. */
 constexpr int maxBandFloor = 8;
 
 /* The smallest band for a reader reading `halo` rows around the ones it writes, haloTop plus
@@ -226,15 +254,17 @@ int bandFloor(int halo) {
     return std::clamp(halo, 1, maxBandFloor);
 }
 
-/* What the rings of one tree may take as they are laid out, every thread running a tree of its
-   own: beyond it the node with the largest ring becomes a frame of its own, until the rest fits
-   (planTree). Times the threads, it is what the rings ask of the L3, which the frames read and
-   written pass through as well. Measured with 16 threads and 96 MB of L3 (9800X3D), so 6 MB per
-   thread: chains mixing 3x3 filters with one 25-tap vertical convolution, whose halo raises the
-   band of the whole plane and with it every ring, ran 1.5-2x faster cut at 7.4 MiB of rings and
-   4-7x at 15-30 MiB, and 5-26% slower cut at 2-4 MiB; 62 3x3 convolutions at 8K float, cut where
-   a tree's rings reached the budget, ran as fast with 4 or 4.9 MiB in the tree and 35% slower
-   with 6. Tuned on that one machine. VS_TILED_RING_MEMORY replaces it (ringMemoryBudget). */
+/* The bytes the rings of one tree may take as they are laid out. Beyond it the node with the
+   largest ring becomes a frame of its own, until the rest fits (planTree). Every thread runs a
+   tree of its own, so times the threads it is what the rings ask of the L3, which the frames read
+   and written pass through as well.
+
+   Measured with 16 threads and 96 MB of L3 (9800X3D), so 6 MB per thread: chains mixing 3x3
+   filters with one 25-tap vertical convolution, whose halo raises the band of the whole plane
+   and with it every ring, ran 1.5-2x faster cut at 7.4 MiB of rings and 4-7x at 15-30 MiB, and
+   5-26% slower cut at 2-4 MiB; 62 3x3 convolutions at 8K float, cut where a tree's rings reached
+   the budget, ran as fast with 4 or 4.9 MiB in the tree and 35% slower with 6. Tuned on that one
+   machine. VS_TILED_RING_MEMORY replaces it (ringMemoryBudget). */
 constexpr size_t defaultRingMemoryBudget = 5 * 1024 * 1024;
 
 /* VS_TILED_FUSION=0 makes every tiled node produce whole frames, to compare the two. Read once:
@@ -271,9 +301,9 @@ size_t ringMemoryBudget() {
     return bytes;
 }
 
-/* The rows of the ring behind a reader that works on a band at a time: with rows [a, b) in work
-   its input is produced up to b + haloBottom and a - haloTop is still needed, and b - a is at
-   most a band. The whole plane when a ring would be no smaller. */
+/* The rows of the ring behind a single reader that works on a band at a time: while it works on
+   rows [a, b), with b - a at most a band, its input is produced up to b + haloBottom and the rows
+   from a - haloTop on are still needed. The whole plane when a ring would be no smaller. */
 int ringRows(int band, int haloTop, int haloBottom, int height) {
     int needed = band + haloTop + haloBottom;
     int rows = 1;
@@ -326,9 +356,11 @@ VSVideoInfo frameGeometry(const VSVideoInfo &vi, const VSVideoInfo &source) {
     return info;
 }
 
-/* What a plan node reads, or where the rows of a plane come from: an entry of the plan or of the
-   plane's run (a plan node, or a producer), or one of the external frames the tree requests. The
-   two share one int, an entry as its index and an external frame as -(slot + 1). */
+/* A reference to something in the tree or to one of the external frames the tree requests. It
+   says what a plan node reads (PlanNode::inputs), where an entry is a plan node, an index into
+   Plan::nodes. It also says where the rows of a plane come from (Source), where an entry is a
+   producer, an index into PlaneRun::producers. An external frame is a slot of Plan::externals in
+   both. The two share one int, an entry as its index and an external frame as -(slot + 1). */
 class Ref {
     int value;
 
@@ -365,39 +397,42 @@ struct PlanNode {
     VSFusableFilter *desc = nullptr; /* the node's description, of whichever kind */
     int frame = 0; /* the number of the frame the node makes */
     std::vector<Ref> inputs; /* per input; a frame map has one, the input its frame comes from */
-    /* The consumer edges of the tree reaching the node, and for one several consumers read the
-       number it has in all (VSNode::sharedConsumerEdges), else 0. A shared node only stays in the
-       tree when the two agree; see planTree. */
+    /* edges is how many consumer edges in the tree reach the node. consumerEdges is how many it
+       has in all (VSNode::sharedConsumerEdges) when it joined as a node several consumers read,
+       else 0. A shared node only stays in the tree when the two agree; see planTree. */
     size_t edges = 0;
     size_t consumerEdges = 0;
     bool read = false; /* whether anything in the tree reads its rows, not only its properties */
-    /* Whether it joined although other trees or consumers read the same rows, which this tree then
-       computes again instead of reading a cached frame (see addInput), and whether it or a node
-       above it on the way it was planned from did, which has the tree compute it again as well. */
+    /* recomputed: it joined although other frames or consumers read the same rows, which this
+       tree then computes again instead of reading a cached frame (see addInput). recomputing: it
+       did, or a node above it on the way it was planned from did, so the tree computes this
+       node's rows again as well. */
     bool recomputed = false;
     bool recomputing = false;
 };
 
-/* The nearest node above an input that the tree computes again (PlanNode::recomputed), and the
-   reason it would be a frame for were it not. */
+/* The nearest recomputed node (PlanNode::recomputed) above an input being planned, or that input
+   itself, and the reason it would have been an external for had it not been recomputed. */
 struct Recomputed {
     VSNode *node;
     int frame;
     const char *reason;
 };
 
-/* A frame of a node the tree does not compute itself, and why: the first reason it was kept out of
-   the tree for, the names getTiledPlan reports. */
+/* A frame of a node that the tree requests instead of computing it, and why: the first reason
+   found for keeping it out of the tree. The reasons are the names getTiledPlan reports. */
 struct External {
     VSNode *node;
     int frame;
     const char *reason;
 };
 
-/* What a walk of planTree found out about a frame of a node, for the walks after it: that the tree
-   has to keep it out, and why (the first reason found), that something reads it although a walk
-   first reached it for its properties alone, so that it is planned as read from the start, or that
-   readers outside the tree read it as well, which a cheap node joins anyway, recomputed. */
+/* What a walk of planTree found out about a frame of a node, for the walks after it to follow:
+     keptOut    the tree has to keep it out, for this reason (the first one found), else null
+     read       something reads its rows although a walk first reached it for its properties
+                alone, so it is planned as read from the start
+     recompute  readers outside the tree read it as well, and being cheap it joins anyway,
+                recomputed */
 struct Rule {
     VSNode *node;
     int frame;
@@ -409,25 +444,24 @@ struct Rule {
 struct Plan {
     std::vector<PlanNode> nodes; /* inputs before their consumer, the root last */
     std::vector<External> externals;
-    /* Only used while planning: what a walk has spent of maxTreeNodes, for nodes whose rows are
-       read and for nodes only planned for their properties; what earlier walks found; whether this
-       one found more. */
-    int planned = 0;
-    int propsOnly = 0;
-    int recomputed = 0; /* of maxRecomputed */
-    std::vector<Rule> rules;
-    bool walkAgain = false;
-    /* The nodes whose frames the tree requests below a node it computes again, and so once for
-       every tree doing that: tiledGetFrame has their caches kept on (requestedAgainByTrees). */
+    /* The rest is only used while planning. */
+    int planned = 0; /* what this walk has spent of maxTreeNodes on nodes whose rows are read */
+    int propsOnly = 0; /* and on nodes only planned for their properties, bounded the same */
+    int recomputed = 0; /* what it has spent of maxRecomputed */
+    std::vector<Rule> rules; /* what the walks so far found out */
+    bool walkAgain = false; /* this walk found out more, so another one follows */
+    /* The nodes whose frames the tree requests below a recomputed node. Every tree computing that
+       node again requests them too, so tiledGetFrame has their caches kept on
+       (VSNode::requestedAgainByTrees). */
     std::vector<VSNode *> requestedAgain;
-    /* The nodes whose computing again passed maxRecomputed in an earlier walk, and what each would
-       be a frame for otherwise: every frame of them is an external from then on. One frame of a
-       node computed again and the next requested would have each of them made both ways, by the
-       trees of the frames around. */
+    /* The recomputed nodes that took an earlier walk past maxRecomputed, and what each would be
+       an external for otherwise. Every frame of such a node is an external from then on, not just
+       the frame that went over: with one frame of a node computed again and the next requested,
+       the trees of the frames around would have each of them made both ways. */
     std::vector<Recomputed> overBudget;
     bool wentOverBudget = false; /* in this walk */
-    /* Made for explainTiledPlan, which changes nothing about how frames are made: its asks don't
-       count toward a cache kept for trees lapsing (VSNode::fusableInto). */
+    /* Set for explainTiledPlan, which must change nothing about how frames are made: its asks
+       don't count toward the lapse of a cache kept on for trees (VSNode::fusableInto). */
     bool explaining = false;
 };
 
@@ -456,6 +490,8 @@ void keepOut(Plan &plan, VSNode *node, int frame, const char *reason) {
         kept.keptOut = reason;
 }
 
+/* The external for frame `frame` of node, which is added for the reason given when the plan has
+   none yet. */
 Ref addExternal(Plan &plan, VSNode *node, int frame, const char *reason) {
     frame = node->clampFrameNumber(frame);
     const External *found = find(plan.externals, node, frame);
@@ -476,6 +512,7 @@ bool isCheap(const VSFusableFilter *desc) {
     return !filter || filter->cheap;
 }
 
+/* The index of the plan node for frame `frame` of node, -1 when the plan has none. */
 int findNode(const Plan &plan, const VSNode *node, int frame) {
     for (size_t i = 0; i < plan.nodes.size(); i++)
         if (plan.nodes[i].node == node && plan.nodes[i].frame == frame)
@@ -483,10 +520,11 @@ int findNode(const Plan &plan, const VSNode *node, int frame) {
     return -1;
 }
 
-/* Another reader of plan node index, which the tree holds already, reads it whole, the one case
-   that keeps a first reader from fusing a tiled node and that a later one needs a frame for as
-   well. Then a rule keeps the tiled node out of a new walk, for every reader, which is what it is
-   when such a reader reaches it first. A map passes the reading on to what it reads. */
+/* Called when a further reader reaches plan node index, which the tree holds already, and reads
+   it whole. A tiled node read whole never joins: had this reader reached it first, it would have
+   been an external for every reader (addInput). So a rule keeps the tiled node out, and a new
+   walk plans it that way. A map has no rows of its own and passes the reading on to what it
+   reads. Nothing is done for a node that is only there for its properties. */
 void addReader(Plan &plan, int index) {
     const PlanNode &node = plan.nodes[index];
     if (!node.read)
@@ -508,11 +546,11 @@ void addReader(Plan &plan, int index) {
 /* How far around a frame showsOften asks a frame map about the frames next to it. */
 constexpr int showWindow = 16;
 
-/* Whether more than two frames of a frame map show frame `mapped` of its input `input`, as its
-   frame n does. Asks the map about the showWindow frames on either side of n and those one and two
-   of the input's lengths away, which is where the std frame maps that show a frame more than twice
-   do it: FreezeFrames and DuplicateFrames next to it, SelectEvery within one cycle of its offsets,
-   Loop a length away. */
+/* Whether more than two frames of a frame map show frame `mapped` of its input `input`, its
+   frame n being one of them. Asks the map about the showWindow frames on either side of n and
+   about those one and two of the input's lengths away. That is where the std frame maps that
+   show a frame more than twice do it: FreezeFrames and DuplicateFrames next to it, SelectEvery
+   within one cycle of its offsets, Loop a length away. */
 bool showsOften(const VSFrameMapFilter *map, VSNode *node, int n, int input, int mapped) {
     const int64_t numFrames = node->getVideoInfo().numFrames;
     const int64_t period = map->inputs[input]->getVideoInfo().numFrames;
@@ -532,10 +570,10 @@ bool showsOften(const VSFrameMapFilter *map, VSNode *node, int n, int input, int
 }
 
 /* Whether more than two frames of a consumer read the frame being planned, which keeps a cheap
-   source from being computed again (see addInput). It is known outright for the inputs of tiled
-   nodes and plane maps. A frame map is asked (showsOften) only where the answer decides
-   something, since asking takes dozens of mapFrame calls, each a search through the frames a
-   DeleteFrames or a Splice of many clips was given. */
+   source from being computed again (see addInput). For the inputs of tiled nodes and plane maps
+   that is known outright. A frame map has to be asked (showsOften), which is only done where the
+   answer decides something: asking takes dozens of mapFrame calls, each a search through the
+   frames a DeleteFrames or a Splice of many clips was given. */
 struct ReadOften {
     bool known = false; /* the answer, when there is no frame map to ask */
     const VSFrameMapFilter *map = nullptr; /* else the one to ask, about its frame n of node showing frame mapped of input */
@@ -546,39 +584,52 @@ struct ReadOften {
     bool operator()() const { return map ? showsOften(map, node, n, input, mapped) : known; }
 };
 
-/* Plans frame `frame` of source, an input of consumer, which is in the tree: source joins the tree
-   when it is fusable and the limits allow, a frame or plane map along with what it takes its
-   frames from, and otherwise the frame is an external. A source several consumers read can join
-   as well, once: a consumer reaching it again adds an edge to the node already there, which
-   planTree checks against the edges it has in all, and the rows that consumer reads (addReader).
-   readsWhole says that the tiled node reading the input reads it whole (maps keep the planes'
-   sizes), which no tiled source joins for. keptOut,
-   when not null, makes the frame an external anyway, for that reason, as does a rule an earlier
-   walk made. read false says nothing reads the rows of the input, only its properties: it then
-   joins whatever readsWhole says, since it never gets a ring, and counts against the bound of such
-   nodes. What the rings of the tree take is only known once a walk is done; see planTree. Returns
-   what goes in consumer's inputs.
+/* Plans frame `frame` of source, an input of consumer, which is in the tree. Returns what goes in
+   consumer's inputs: source's plan node when it joins the tree, else an external.
 
-   A cheap source (isCheap) also joins where the same rows are read elsewhere, by other frames of
-   its consumer (a request pattern that isn't strictly spatial) or by consumers outside the tree:
-   the tree computes them again instead of requesting the cached frame. Not where more than two
-   frames of the consumer read the frame, which readOften says: a still under a longer clip, or a
-   frame a Loop or FreezeFrames repeats, is computed once by its cache instead of once for every
-   frame showing it. Nor where some consumer takes the source's frames whole whatever trees do
-   (VSNode::framesTaken), a filter that isn't tiled or a tiled one reading it whole: that frame is
-   made anyway, and holds the rows. Everything below a recomputed node is computed again with it, which
-   recomputing says, naming the nearest such node above, and then only a cheap source joins. Every
-   other is requested as a frame, by each of the trees computing the node above again, so its cache
-   has to keep it for them, which its consumers' request patterns alone would not have it do
-   (Plan::requestedAgain). What a tree computes again is bounded by maxRecomputed: the node that
-   would pass it makes the nearest recomputed node above it, at every frame, a frame of its own in
-   a new walk, computed once with everything below it (Plan::overBudget).
+   source joins when it is fusable and the limits allow, a frame or plane map along with what it
+   takes its frames from. A source several consumers read can join as well, once. A consumer
+   reaching it again adds an edge to the node already there, which planTree checks against the
+   edges the node has in all, and adds the rows that consumer reads (addReader). What the rings of
+   the tree take is only known once a walk is done; see planTree.
 
-   A reader of the properties alone (read false) has no rows computed for it, so what it would
+     readsWhole       The tiled node reading the input reads it whole, which no tiled source joins
+                      for. Maps hand this on, as they keep the planes' sizes.
+     keptOut          When not null, the frame is an external anyway, for that reason. A rule an
+                      earlier walk made does the same.
+     read             False says that nothing reads the rows of the input, only its properties. It
+                      then joins whatever readsWhole says, since it never gets a ring, and counts
+                      against the bound of such nodes (Plan::propsOnly).
+     recomputing      The nearest recomputed node above, null when there is none.
+     belowRecomputed  Whether there is a recomputed node anywhere above. It differs from
+                      recomputing below a reader of properties alone, see the end.
+     readOften        Whether more than two frames of consumer read the frame.
+
+   Recomputing. A cheap source (isCheap) also joins where the same rows are read elsewhere, by
+   other frames of its consumer (a request pattern that isn't strictly spatial) or by consumers
+   outside the tree. The tree then computes them again instead of requesting the cached frame.
+   There are two exceptions:
+   - More than two frames of the consumer read the frame, which readOften says. A still under a
+     longer clip, or a frame a Loop or FreezeFrames repeats, is computed once by its cache
+     instead of once for every frame showing it.
+   - Some consumer takes the source's frames whole whatever trees do (VSNode::framesTaken), a
+     filter that isn't tiled or a tiled one reading it whole. That frame is made anyway, and
+     holds the rows.
+
+   Everything below a recomputed node is computed again with it, and there only a cheap source
+   joins. Every other source is requested as a frame, by each of the trees computing the node
+   above again. So its cache has to keep the frame for all of them, which its consumers' request
+   patterns alone would not have it do (Plan::requestedAgain).
+
+   What a tree computes again is bounded by maxRecomputed. The node that would pass the bound
+   makes the nearest recomputed node above it an external in a new walk, at every frame of it. As
+   a frame of its own that node is computed once, with everything below it (Plan::overBudget).
+
+   A reader of the properties alone (read false) has no rows computed for it. So what it would
    make of the source's rows, read whole or computed again, is left to the readers of its rows,
-   also where an earlier walk found one and has the source planned as read from the start. It
-   clears recomputing, but not belowRecomputed: what is planned below it is still planned by every
-   tree computing the node above again. */
+   also where an earlier walk found such a reader and has the source planned as read from the
+   start. It clears recomputing, but not belowRecomputed: what is planned below it is still
+   planned by every tree computing the node above again. */
 Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool readsWhole, const char *keptOut, bool read, const Recomputed *recomputing, bool belowRecomputed, const ReadOften &readOften) {
     /* A frame past the end of source is its last one, as a request for it would be: an input
        shorter than its consumer repeats its last frame, which a recomputed one does in the tree. */
@@ -729,11 +780,15 @@ Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool reads
     return external(keptOut);
 }
 
-/* Plans the inputs of planNode, a tiled node or a plane map, at its frame: reads says which of
-   them are read, readsWhole which of them planNode reads whole, read whether
-   anything reads the rows of planNode itself, without which nothing below it is read either, and
-   requested, when given, why some are requested as frames whatever they are when their rows are
-   read; one only giving properties stays free to join. */
+/* Plans the inputs of planNode, a tiled node or a plane map, at its frame.
+     reads       Per input, whether planNode reads its rows.
+     readsWhole  Per input, whether planNode reads it whole.
+     read        Whether anything reads the rows of planNode itself. If not, nothing below it is
+                 read either.
+     requested   When given, per input, why it is requested as a frame whenever its rows are read
+                 (VSTiledFilter::requested), or null. An input only giving properties stays free
+                 to join.
+   recomputing and belowRecomputed are those of addInput. */
 void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, const std::vector<char> &readsWhole, bool read, const Recomputed *recomputing, bool belowRecomputed, const std::vector<const char *> *requested) {
     const std::vector<VSNode *> &inputs = planNode.desc->inputs;
     VSNode *node = planNode.node;
@@ -745,7 +800,7 @@ void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, c
     const char *const keptOutAll = filter && filter->wholeFrames ? "whole_frames" : fusionEnabled() ? nullptr : "fusion_disabled";
 
     /* An input shorter than the node shows its last frame to every frame of the node from there
-       on, which is often when those are more than two. */
+       on. That frame is read often (ReadOften) when those are more than two. */
     const int numFrames = node->getVideoInfo().numFrames;
     planNode.inputs.reserve(numInputs);
     for (size_t i = 0; i < numInputs; i++) {
@@ -758,10 +813,10 @@ void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, c
     }
 }
 
-/* Plans frame n of node, a tiled node, and what it reads; read false when nothing reads its rows,
-   recomputing the nearest node above that other trees compute again, which has them compute its
-   rows as well (see addInput), null when there is none, and belowRecomputed whether there is one
-   above a reader of properties alone, which clears recomputing. Returns its plan index. */
+/* Plans frame n of node, a tiled node, and what it reads, and returns its plan index. read is
+   false when nothing reads its rows. recomputing and belowRecomputed are those of addInput: the
+   nearest recomputed node above, which has the other trees compute this node's rows as well, and
+   whether there is one anywhere above. */
 int addTiled(Plan &plan, VSNode *node, int n, bool read, const Recomputed *recomputing, bool belowRecomputed) {
     (read ? plan.planned : plan.propsOnly)++;
     const VSTiledFilter *filter = as<VSTiledFilter>(node->getFusable());
@@ -774,9 +829,10 @@ int addTiled(Plan &plan, VSNode *node, int n, bool read, const Recomputed *recom
     return static_cast<int>(plan.nodes.size()) - 1;
 }
 
-/* The input node hands plane `plane` on from as it is, with plane set to which plane of it: a
-   frame map's one input, the input and plane a plane map takes it from, the input a tiled node
-   passes it through from. Null for a tiled node processing the plane, which makes it itself. */
+/* The input that node takes its plane `plane` from as it is, with plane set to which plane of
+   that input it is: a frame map's one input, the input and plane a plane map takes it from, or
+   the input a tiled node passes it through from. Null for a tiled node processing the plane,
+   which makes it itself. */
 const Ref *handsOn(const PlanNode &node, int &plane) {
     if (as<VSFrameMapFilter>(node.desc))
         return &node.inputs[0];
@@ -794,9 +850,9 @@ const Ref *handsOn(const PlanNode &node, int &plane) {
 /* Per plan node and plane of it, the planes of the root it is made for, a bit each. */
 typedef std::vector<std::array<uint8_t, 3>> ProducedFor;
 
-/* Sets bit for every tiled node and plane of it that plane `plane` of plan node index is made
-   from, the ones resolve() makes producers for. Goes no further down from a node in stop, when
-   that is given. */
+/* Sets bit in producedFor for every tiled node, and plane of it, that plane `plane` of plan node
+   index is made from. Those are the ones resolve() makes producers for. When stop is given, goes
+   no further down from a node marked in it. */
 void markProduced(const Plan &plan, int index, int plane, uint8_t bit, ProducedFor &producedFor, const std::vector<char> *stop) {
     const PlanNode &node = plan.nodes[index];
     if (const Ref *input = handsOn(node, plane)) {
@@ -815,6 +871,8 @@ void markProduced(const Plan &plan, int index, int plane, uint8_t bit, ProducedF
             markProduced(plan, node.inputs[i].index(), filter->windows[i][plane].plane, bit, producedFor, stop);
 }
 
+/* ProducedFor for the whole plan: every plane of the root followed down with a bit of its own
+   (markProduced). */
 ProducedFor producedFor(const Plan &plan, const std::vector<char> *stop) {
     const int root = static_cast<int>(plan.nodes.size()) - 1;
     ProducedFor result(plan.nodes.size(), std::array<uint8_t, 3>{});
@@ -823,6 +881,7 @@ ProducedFor producedFor(const Plan &plan, const std::vector<char> *stop) {
     return result;
 }
 
+/* Whether one of a node's planes is made for more than one plane of the root. */
 bool forSeveral(const std::array<uint8_t, 3> &planes) {
     for (uint8_t rootPlanes : planes)
         if (rootPlanes & (rootPlanes - 1))
@@ -831,13 +890,15 @@ bool forSeveral(const std::array<uint8_t, 3> &planes) {
 }
 
 /* Keeps out of the next walk the nodes with a plane that more than one plane of the root is made
-   from, and says whether there are any. Only plane maps bring that about: without one, plane p of the
-   root is made from plane p of everything. The planes of the root are produced one after the
-   other, so such a node would compute that plane once for each of them, and write its rows as
-   often. As an external it computes it once, into a frame. What is repeated below such a node
-   leaves the tree with it, and may be repeated through it alone, so a node is only listed when the
-   ways to it that pass no other repeated node already make it one; any left over show in the next
-   walk. The repeated node nearest the root always qualifies, as nothing repeated reads it. */
+   from, here called repeated, and says whether there are any. Only plane maps bring that about:
+   without one, plane p of the root is made from plane p of everything. The planes of the root are
+   produced one after the other, so a repeated node would compute that plane once for each of
+   them, and write its rows as often. As an external it computes the plane once, into a frame.
+
+   Not every repeated node is kept out. What is repeated below such a node leaves the tree with
+   it, and may be repeated through it alone. So a node is only kept out when the ways to it that
+   pass no other repeated node already make it repeated; any left over show in the next walk. The
+   repeated node nearest the root always qualifies, as nothing repeated reads it. */
 bool listRepeated(Plan &plan) {
     bool planeMaps = false;
     for (const PlanNode &node : plan.nodes)
@@ -905,20 +966,26 @@ struct Producer {
     int plane = 0; /* of the node, which plane maps can make another than the output's */
     int width = 0; /* of that plane */
     int height = 0;
-    /* Its inputs, the windows they are read through and, once placed, their buffers: count of each
-       from first on in the run's inputs, windows and src, which every producer of the run shares. */
+    /* Its inputs, the windows they are read through and, once placed, their buffers: entries
+       first to first + count - 1 of the run's inputs, windows and src, which all the producers of
+       the run share. */
     size_t first = 0;
     size_t count = 0;
     VSTileBuffer dst = {};
     size_t offset = 0; /* of its ring in the frame's ring memory */
     int ringRows = 0;
-    /* Where its readers work, which sizes its ring (see ringRows): rows from the start of the band
-       the root works on, lead how far past the end of that band they have it produced, back where
-       the rows they still need begin, both in its own rows; start the first row any of them needs,
-       where it starts producing. alpha is how many of its rows a row of top's takes, the rates of
-       the windows it is read through multiplied, fractional whether one of them isn't a whole
-       number, which leaves a row of rounding at either end, and mixed whether two readers read it
-       at different alphas, which no ring smaller than the plane serves. */
+    /* Where its readers work, which sizes its ring (see ringRows and measureReaders). lead and
+       back are in its own rows and relative to the band the root works on.
+         readers     How many producers of the run read it.
+         lead        How far past the end of that band its readers have it produced.
+         back        Where the rows its readers still need begin, from the start of that band.
+         start       The first row any of them needs, which is where it starts producing.
+         alpha       How many of its rows a row of top's takes: the rates of the windows it is
+                     read through, multiplied.
+         fractional  One of those rates isn't a whole number, which leaves a row of rounding at
+                     either end.
+         mixed       Two readers read it at different alphas, which no ring smaller than the
+                     plane serves. */
     int readers = 0;
     double lead = 0;
     double back = 0;
@@ -928,29 +995,35 @@ struct Producer {
     int64_t alphaDen = 1;
     bool fractional = false;
     bool mixed = false;
-    /* The most rows one process call writes: the band, or less, its share of a band, when alpha is
-       less than 1. Its inputs' rings hold what a call that size reads, so a call writing the rows
-       a reader working ahead by its halo wants on top of a share has to be split. */
+    /* The most rows one process call writes: the band, or when alpha is less than 1 its share of
+       a band, alpha * band rounded up. Its inputs' rings hold what a call that size reads. A
+       reader working ahead by its halo can want more rows than that at once, which are then
+       written in several calls (produce). */
     int chunk = 0;
-    /* What its ring holds beyond alpha * band + lead - back, which places its readers at their
-       modelled positions and has each call write its share (ringRows). positionExcess is how far
-       readers stopping at whole rows drive it past alpha * band + lead: every window rounds the
-       last row up, and the rate below carries that on. backFloor is whether a window rounds the
-       first row a reader still needs down. callExcess is the most one call of a reader reads
-       beyond its share, a call writing a whole number of rows (chunk), one more than a share that
-       isn't whole, which a window's rate makes several of this one's. */
+    /* What its ring holds beyond alpha * band + lead - back. That many rows would do if its
+       readers stood exactly at their modelled positions and each call wrote exactly its share,
+       but both come in whole rows (ringRows).
+         positionExcess  How far readers stopping at whole rows drive it past alpha * band + lead.
+                         Every window rounds the last row up, and the rate below carries that on.
+         backFloor       Whether a window rounds the first row a reader still needs down.
+         callExcess      The most one call of a reader reads beyond its share. A call writes a
+                         whole number of rows (chunk), one more than a share that isn't whole,
+                         which a window's rate makes several of this producer's. */
     double positionExcess = 0;
     bool backFloor = false;
     int callExcess = 0;
     int done = 0; /* rows written so far, from start */
 };
 
+/* One plane of the root's frame as it is laid out and produced: the producers it takes and how
+   they read each other. */
 struct PlaneRun {
     const Plan *plan = nullptr;
     FrameRun *frame = nullptr; /* the frame being made, null when the plane is only laid out */
     std::vector<Producer> producers;
-    /* Every producer's inputs, windows and input buffers (see Producer::first) in a few vectors per
-       plane rather than three for every producer, as every frame lays its planes out twice. */
+    /* Every producer's inputs, windows and input buffers (see Producer::first). They share a few
+       vectors per plane rather than having three for every producer, as every frame lays its
+       planes out twice. */
     std::vector<Source> inputs;
     std::vector<const TileWindow *> windows;
     std::vector<VSTileBuffer> src;
@@ -995,8 +1068,8 @@ struct PlaneRun {
 
 /* Where plane `plane` of plan node index comes from: its producer, made along with those of its
    inputs, or the external frame and plane it is passed through from. A producer has the size of
-   its node's plane, which every node in a tree has constant; top, the root's producer, is sized
-   by the run instead, which a node making whole frames needs. */
+   its node's plane, which is constant for every node in a tree. Only top, the root's producer,
+   is sized by the run instead, as a root making whole frames has no constant size. */
 Source resolve(PlaneRun &run, int index, int plane) {
     const PlanNode &node = run.plan->nodes[index];
     if (const Ref *input = handsOn(node, plane))
@@ -1075,12 +1148,13 @@ bool fusedInput(const PlaneRun &run, const Producer &producer, size_t j) {
     return !input.none() && !input.from.isExternal();
 }
 
-/* Where the readers of every producer work, as Producer::lead, back, start and alpha describe it.
-   top, which writes the frame, works on the root's band itself and starts at its first row. A
-   window maps all of it into the input's rows: a reader working on its rows [a, b) has its input
-   produced up to ceil(b * rate) + offset + haloBottom and still needs
-   floor(a * rate) + offset - haloTop. One pass from the top suffices, as a producer comes after
-   everything it reads in run.producers: a reader's own place is settled before it is used. */
+/* Works out where the readers of every producer work, as Producer::lead, back, start and alpha
+   describe it. top, which writes the frame, works on the root's band itself and starts at its
+   first row. A window maps that into the input's rows: a reader working on its rows [a, b) has
+   its input produced up to ceil(b * rate) + offset + haloBottom and still needs the rows from
+   floor(a * rate) + offset - haloTop on. One pass from the end of run.producers suffices, as a
+   producer comes after everything it reads there: every reader's own place is settled before
+   the reader is used. */
 void measureReaders(PlaneRun &run, int top) {
     run.mixedRate = -1;
     for (Producer &producer : run.producers) {
@@ -1137,19 +1211,25 @@ void measureReaders(PlaneRun &run, int top) {
     }
 }
 
-/* The rows of a producer's ring, the whole plane when a ring would be no smaller. A reader works
-   on a band of rows [a, b) at a time, which is alpha * band of the producer's, having its input
-   produced up to where its window maps b while it still needs where it maps a, so one reader needs
-   alpha * band + haloTop + haloBottom rows, alpha * band + lead - back. Several readers each have
-   their own window, and once all work a band apart the earliest row any of them needs is
-   alpha * band + lead - back rows behind the furthest one produced. Not at first, though: each
-   reader starts at the first row it needs, wherever it works later, while one ahead of it has had
-   their input produced to alpha * band + lead, so rows from the producer's start are needed, which
-   never lies before the first one produced. Readers at different alphas drift apart over the
-   plane, so only the whole plane serves them. Readers stopping at whole rows and calls writing
-   them add some slack (see Producer::positionExcess): 2 rows for a fractional producer, a row of
-   rounding at either end, unless what its readers drive it ahead, or one call of theirs reads,
-   takes more. */
+/* The rows of a producer's ring, the whole plane when a ring would be no smaller.
+
+   One reader works on a band of rows [a, b) at a time, which is alpha * band of the producer's.
+   It has its input produced up to where its window maps b while it still needs the rows from
+   where the window maps a. So it needs alpha * band + haloTop + haloBottom rows, which is
+   alpha * band + lead - back.
+
+   Several readers each have their own window. Once all of them work a band apart, the earliest
+   row any of them needs is alpha * band + lead - back rows behind the furthest one produced,
+   lead being the largest and back the smallest of theirs. Not at first, though. Each reader
+   starts at the first row it needs, wherever it works later, while one ahead of it has had the
+   producer run to alpha * band + lead. So the ring has to hold the rows from the producer's
+   start, the first one produced, up to there.
+
+   Readers at different alphas drift apart over the plane, so only the whole plane serves them.
+
+   Readers stopping at whole rows and calls writing whole rows add some slack (see
+   Producer::positionExcess): 2 rows for a fractional producer, a row of rounding at either end,
+   unless how far its readers drive it ahead, or what one call of theirs reads, takes more. */
 int ringRows(const Producer &producer, int band) {
     if (producer.mixed)
         return producer.height;
@@ -1165,10 +1245,10 @@ int ringRows(const Producer &producer, int band) {
     return static_cast<int>(std::min<int64_t>(rows, producer.height));
 }
 
-/* Sets every producer's chunk from the run's band, see Producer::chunk, and the slack that and
-   readers stopping at whole rows make its inputs' rings need, see Producer::positionExcess. top
-   starts it, where it stops exactly at the end of each band. One pass from the end suffices, as in
-   measureReaders. */
+/* Sets every producer's chunk from the run's band (see Producer::chunk). From the chunks it then
+   sets the slack that whole calls, and readers stopping at whole rows, make each producer's ring
+   need (see Producer::positionExcess). top has no excess to start with, as it stops exactly at
+   the end of each band. One pass from the end suffices, as in measureReaders. */
 void setChunks(PlaneRun &run, int top) {
     for (Producer &producer : run.producers)
         producer.chunk = producer.alpha < 1 ? std::max(1, static_cast<int>(std::ceil(producer.alpha * run.band))) : run.band;
@@ -1237,10 +1317,12 @@ size_t layoutPlane(PlaneRun &run, int top) {
     return total;
 }
 
-/* What the rings of the tree take as tiledGetFrame lays them out for a frame of the root's own
-   format and size, the most any plane's take, and in largest the plan node whose ring is the largest
-   of that plane, the deepest of those as large. A root whose format varies makes whole frames and
-   has none. mixed is a plan node read at different rates, -1 when there is none. */
+/* The bytes the rings of the tree take as tiledGetFrame lays them out for a frame of the root's
+   own format and size. That is the most any one plane's rings take, as the planes are produced
+   one after the other in the same memory. largest is set to the plan node with the largest ring
+   of that plane, the deepest of those as large, or -1 when the tree has no rings. mixed is set to
+   a plan node read at different rates, or -1 when there is none. A root whose format varies makes
+   whole frames and has no rings. */
 size_t ringMemory(const Plan &plan, int &largest, int &mixed) {
     const VSVideoInfo &vi = plan.nodes.back().node->getVideoInfo();
     size_t most = 0;
@@ -1273,30 +1355,38 @@ size_t ringMemory(const Plan &plan, int &largest, int &mixed) {
     return most;
 }
 
-/* Plans frame n of root, a tiled node. A node several consumers read joins the tree once, every
-   consumer reaching it adding an edge (addInput), which is only right when the tree holds all of
-   its edges at that frame: a consumer outside the tree, or one reading another frame of it, would
-   compute those rows again, where its cache computes them once. So a walk ends with the edges of
-   every shared node counted, and a node short of its edges is an external in a new walk, which can
-   leave others short in turn. Its reason is that other readers need it, unless a reader in the
-   tree requested it as a frame already, for a reason of its own, which is then the node's. A
-   shared node first reached for its properties alone and then by a reader takes a new walk as
-   well, to be planned as read from the start. So does a node with a plane several planes of the
-   root are made from, which is an external in the new walk (listRepeated), and a shared node a
-   reader after the first needs whole (addReader), as it is when that reader reaches it first.
+/* Plans frame n of root, a tiled node. A walk plans the tree from the root down (addTiled,
+   addInput). What a walk can't tell while it is under way is checked when it is done, and each
+   thing found makes a rule (Plan::rules) that a new walk follows:
 
-   Once a walk is otherwise final the tree is laid out as tiledGetFrame lays it out. A node read at
-   different rates, whose readers drift apart over the plane, is an external in a new walk. When
-   the rings take more than ringMemoryBudget(), the node with the largest ring is an external in a
-   new walk. Its own tree keeps to the budget in turn. Taking the deepest of rings as large keeps as
-   much of a uniform chain as fits; where one reader's halo raised the band of the plane, and with
-   it every ring, its input has the largest ring, and leaving it out takes that halo from the band.
+   - A shared node short of its edges. A node several consumers read joins the tree once, every
+     consumer reaching it adding an edge (addInput), which is only right when the tree holds all
+     of its edges at that frame: a consumer outside the tree, or one reading another frame of it,
+     would compute those rows again, where its cache computes them once. So a walk ends with the
+     edges of every shared node counted, and a node short of its edges is an external in a new
+     walk, which can leave others short in turn. Its reason is that other readers need it, unless
+     a reader in the tree requested it as a frame already, for a reason of its own, which is then
+     the node's. A cheap node short of its edges, which no reader in the tree requested as a
+     frame, joins the new walk recomputed instead (see addInput).
+   - A shared node first reached for its properties alone and then by a reader of its rows, which
+     is planned as read from the start.
+   - A shared node that a reader after the first needs whole (addReader), which is an external,
+     as it is when that reader reaches it first.
+   - A node with a plane that several planes of the root are made from, which is an external
+     (listRepeated).
 
-   A cheap node short of its edges, which no reader in the tree requested as a frame, joins a new
-   walk recomputed instead (see addInput).
+   Once a walk is otherwise final, the tree is laid out as tiledGetFrame lays it out, and two more
+   things can make a rule:
 
-   Each of these makes a rule (Plan::rules) for the walks after, and a new walk only follows from a
-   new rule, so there are at most as many as the tree has nodes, and usually none. */
+   - A node read at different rates, whose readers drift apart over the plane, is an external.
+   - When the rings take more than ringMemoryBudget(), the node with the largest ring is an
+     external. Its own tree keeps to the budget in turn. Taking the deepest of rings as large
+     keeps as much of a uniform chain as fits. Where one reader's halo raised the band of the
+     plane, and with it every ring, that reader's input has the largest ring, and leaving it out
+     takes the halo from the band.
+
+   A new walk only follows from a new rule, so there are at most as many as the tree has nodes,
+   and usually none. */
 void planTree(Plan &plan, VSNode *root, int n) {
     for (;;) {
         plan.nodes.clear();
@@ -1337,6 +1427,9 @@ void planTree(Plan &plan, VSNode *root, int n) {
     }
 }
 
+/* Gives every producer of the run the buffer it writes: top the plane of dst, the others their
+   rings in rings. Then gives every input the buffer it is read from: its producer's, the plane
+   of an external frame, or a null ptr when no rows of it are read. */
 void placePlane(PlaneRun &run, int top, uint8_t *rings, VSFrame *dst) {
     for (size_t i = 0; i < run.producers.size(); i++) {
         Producer &producer = run.producers[i];
@@ -1391,8 +1484,9 @@ void verifyWindows(PlaneRun &run, const Producer &producer, int end) {
 }
 #endif
 
-/* Has producer index write its rows up to rows, a band at a time, its inputs each just ahead of it:
-   up to where its window maps the end of the band, as far as they have rows. */
+/* Has producer index write its rows up to row `rows`, a chunk at a time. Before each call its
+   fused inputs are produced just far enough ahead: up to where their windows map the end of the
+   chunk, as far as they have rows. */
 void produce(PlaneRun &run, int index, int rows) {
     Producer &producer = run.producers[index];
     NodeRun &node = run.frame->nodes[producer.planIndex];
@@ -1416,9 +1510,10 @@ void produce(PlaneRun &run, int index, int rows) {
     }
 }
 
-/* Runs the beginFrame of desc, which has one, for frame n of node, and says whether it succeeded,
-   which makes the node's endFrame due. When it failed, or changed outputInfo where it may not,
-   error says so after the node's name. Only a tiled node may change outputInfo: its format where
+/* Runs the beginFrame of desc, which has one, for frame n of node. Returns whether beginFrame
+   succeeded, which makes the node's endFrame due. error is set, to a message after the node's
+   name, when it failed and also when it succeeded but changed outputInfo where it may not: the
+   frame fails either way. Only a tiled node may change outputInfo, and only its format where
    vi's varies and its size where vi's does, which makes it a node making whole frames. */
 bool beginFrame(const VSFusableFilter *desc, VSNode *node, int n, const VSVideoInfo *const *inputInfo, VSVideoInfo *outputInfo, const VSMap *const *inputProps,
     VSMap *outputProps, void **frameState, std::string &error, VSCore *core, const VSAPI *vsapi) {
@@ -1458,10 +1553,10 @@ public:
     }
 };
 
-/* What is wrong with the frame a node making whole frames is about to make, with the format and
-   size of info, from the frames of its inputs, which are all external: nothing when the result is
-   empty. The checks creation makes for an output of constant format and size, made for each frame
-   when it varies. */
+/* Checks the frame that a node making whole frames is about to make, with the format and size of
+   info, against the frames of its inputs, which are all externals. Returns what is wrong with
+   it, or an empty string. These are the checks creation makes for an output and inputs of
+   constant format and size, made here for each frame where they vary. */
 std::string checkWholeFrame(const VSTiledFilter *filter, const VSVideoInfo &info, const std::vector<Ref> &inputs, const std::vector<const VSFrame *> &frames) {
     const VSVideoFormat &format = info.format;
     if (format.colorFamily == cfUndefined || !VSCore::isValidVideoFormat(format))
@@ -1484,6 +1579,9 @@ std::string checkWholeFrame(const VSTiledFilter *filter, const VSVideoInfo &info
     return {};
 }
 
+/* The getFrame of every tiled node. First plans the tree and requests its externals. Once they
+   have arrived, runs every node's beginFrame, produces the planes and runs every endFrame. See
+   the top of the file. */
 const VSFrame *VS_CC tiledGetFrame(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
     VSNode *rootNode = frameCtx->key.first;
     assert(rootNode->getFusable() == static_cast<VSFusableFilter *>(instanceData));
@@ -1612,10 +1710,10 @@ const VSFrame *VS_CC tiledGetFrame(int n, int activationReason, void *instanceDa
     }
 
     /* With filter timing on, the time this call takes is the root's alone: the filters computing
-       rows with it share its bands, rings and caches, so no part of it is theirs. The root records
-       which they were instead, each once whatever planes and frames of it they computed. Maps, and
-       nodes only run for their properties, compute nothing, and neither does a producer none of
-       whose rows were read, such as one a crop leaves out. */
+       rows with it share its bands, rings and caches, so there is no telling their parts of it
+       apart. The root records which filters they were instead, each once whatever planes and
+       frames of it they computed. Maps compute nothing, and neither do nodes only run for their
+       properties, or a producer none of whose rows were read, such as one a crop leaves out. */
     if (core->getNodeTiming() && error.empty()) {
         std::vector<VSNode *> members;
         for (const PlaneRun &run : runs) {
@@ -1754,8 +1852,8 @@ public:
 };
 
 /* The dependencies of a node whose frame n is made from frame n of every input. An input shorter
-   than the output repeats its last frame, which is no longer strictly spatial; such an input is
-   simply never fused. */
+   than the output repeats its last frame, which is no longer strictly spatial. Such an input only
+   joins a tree when it is cheap, computed again (see addInput). */
 std::vector<VSFilterDependency> sameFrameDependencies(VSNode *const *inputs, int numInputs, const VSVideoInfo *vi) {
     std::vector<VSFilterDependency> deps(numInputs);
     for (int i = 0; i < numInputs; i++)

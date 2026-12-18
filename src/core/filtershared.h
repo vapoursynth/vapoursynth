@@ -248,9 +248,10 @@ static inline int unprocessedPlanes(const bool process[3], int numPlanes) {
 }
 
 #if VAPOURSYNTH_API_MINOR >= 4
-/* Where the std filters describe a tiled filter, from its inputs and their windows; see
-   VSTiledFilterDesc. passthroughInput, when given, has an entry per plane. Takes instanceData
-   either way: when creation fails it is freed here, so a caller always releases it. */
+/* How the std filters create a tiled filter, from its inputs and their windows; see
+   VSTiledFilterDesc. passthroughInput, when given, has an entry per plane. instanceData changes
+   hands whether or not creation succeeds: on failure it is freed here, with free. So a caller
+   always lets go of it afterwards (release() on its unique_ptr) and never frees it itself. */
 static inline void createTiledFilter(VSMap *out, const char *name, const VSVideoInfo *vi, const VSTileInput *inputs, int numInputs, int passthroughPlanes,
     VSTiledFilterProcess process, VSFilterBeginFrame beginFrame, VSFilterFree free, void *instanceData, VSCore *core, const VSAPI *vsapi,
     const int *passthroughInput = nullptr, VSTiledFilterEndFrame endFrame = nullptr, int flags = 0) {
@@ -272,10 +273,10 @@ static inline void createTiledFilter(VSMap *out, const char *name, const VSVideo
         free(instanceData, core, vsapi);
 }
 
-/* What most std filters read: every input read through the plane of the same number, row for row,
-   with the same halo above and below, except the inputs in firstPlaneInputs, a bitmask, of which
-   every plane reads the first plane whole. Copies, point operations and 3x3 kernels pass
-   internalCheapRows in flags. */
+/* The same for what most std filters read: every input through the plane of the same number, row
+   for row, with halo rows above and below. The exception is the inputs whose bit is set in
+   firstPlaneInputs: every output plane reads the first plane of those, whole. Copies, point
+   operations and 3x3 kernels pass internalCheapRows in flags. */
 static inline void createTiledFilter(VSMap *out, const char *name, const VSVideoInfo *vi, VSNode *const *inputs, int numInputs, int passthroughPlanes,
     VSTiledFilterProcess process, VSFilterBeginFrame beginFrame, VSFilterFree free, void *instanceData, VSCore *core, const VSAPI *vsapi, int halo = 0,
     const int *passthroughInput = nullptr, VSTiledFilterEndFrame endFrame = nullptr, int firstPlaneInputs = 0, int flags = 0) {

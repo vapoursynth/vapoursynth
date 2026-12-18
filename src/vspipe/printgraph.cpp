@@ -110,11 +110,11 @@ static std::vector<VSNode *> listNodes(VSNode *node, const VSAPI *vsapi) {
     return result;
 }
 
-/* Per tiled filter among nodes that other filters computed rows together with, those filters,
-   whose time is counted as its own, and in how many of its frames each did (getNodeUnitMembers).
-   That is a graph function, which needs the core to have exactly the API vspipe was built for:
-   with another there are none. The members live as long as the graph, so no references are
-   kept. */
+/* For each tiled filter among nodes that had other filters' rows computed together with its own,
+   its unit: those filters, whose time is counted as the tiled filter's, each with the number of
+   its frames it took part in (getNodeUnitMembers). That is a graph function, which needs the core
+   to have exactly the API vspipe was built for: with another there are no units. The members
+   live as long as the graph, so no references are kept. */
 typedef std::map<VSNode *, std::vector<std::pair<VSNode *, int64_t>>> Units;
 
 static Units findUnits(const std::vector<VSNode *> &nodes, const VSAPI *vsapi) {
@@ -134,7 +134,7 @@ static Units findUnits(const std::vector<VSNode *> &nodes, const VSAPI *vsapi) {
     return units;
 }
 
-/* A filter's name, and for one others computed rows together with how many, as in
+/* A filter's name, followed for one with a unit by how many members the unit has, as in
    MaskedMerge+11. */
 static std::string unitName(VSNode *node, const Units &units, const VSAPI *vsapi) {
     auto unit = units.find(node);
@@ -142,8 +142,8 @@ static std::string unitName(VSNode *node, const Units &units, const VSAPI *vsapi
     return unit == units.end() ? name : name + "+" + std::to_string(unit->second.size());
 }
 
-/* The filters that computed rows together with one, counted by name, the most first, and after
-   four names only how many more there were. */
+/* The members of a unit counted by name, the most frequent name first, and after four names only
+   how many more members there were. */
 static std::string unitSummary(const std::vector<std::pair<VSNode *, int64_t>> &members, const VSAPI *vsapi) {
     std::map<std::string, int> counts;
     for (const auto &member : members)
@@ -226,10 +226,9 @@ static std::string printVSMap(const VSMap *args, int maxPrintLength, const VSAPI
     return setArgsStr;
 }
 
-/* How a filter is drawn with times: one others computed rows together with under its unit name,
-   and in the colour of its unit with a thicker outline, those others in that colour too. One that
-   computed rows together with several gets the colour of the one it did so with in the most
-   frames. */
+/* How a filter is drawn with times. One with a unit is drawn under its unit name, in the colour
+   of its unit and with a thicker outline, and the unit's members in that colour too. A member of
+   several units gets the colour of the one it took part in for the most frames. */
 struct NodeStyle {
     std::string name;
     std::string attributes;

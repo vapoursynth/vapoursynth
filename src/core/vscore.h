@@ -1018,8 +1018,9 @@ private:
 
     std::atomic<int64_t> processingTime;
 
-    /* The filters that computed rows together with this tiled node in its frames while filter
-       timing was on, and in how many of its frames each did; seen is the order they first did. */
+    /* The filters whose rows were computed together with this tiled node's while filter timing
+       was on. frames is the number of this node's frames each took part in, seen its place in the
+       order they first did. */
     struct UnitMember {
         int64_t frames;
         size_t seen;
@@ -1037,21 +1038,28 @@ private:
     bool cacheOverride = false;
     std::atomic<bool> cacheEnabled = false;
     bool cacheLastOnly = false;
-    /* Set by requestedAgainByTrees, until the consumers change or no tree has said so again
-       while the node's one consumer asked to run together with it treeCacheLapse times. */
+    /* Keeps the cache on while several trees each request this node's frames
+       (requestedAgainByTrees). Cleared when the consumers change, and when the node's one consumer
+       has asked to run together with it treeCacheLapse times in a row without any such tree
+       saying so again (fusableInto), which cacheForTreesRefusals counts. */
     bool cacheForTrees = false;
     int cacheForTreesRefusals = 0;
     static constexpr int treeCacheLapse = 64;
-    /* How many consumer edges take the node's frames whole, see framesTaken, and one more while
-       requestedOutside. */
+    /* How many consumer edges take the node's frames whole (see framesTaken), plus one while
+       requestedOutside is set. */
     int frameTakers = 0;
-    /* Set by a frame requested from outside the graph (getFrame), as an output's are: whoever
-       requested it takes the node's frames whole as well, so a tiled node or map keeps its cache
-       for them and joins no tree. Until the consumers change, or outsideRequestLapse of its frames
-       have been made since the last such request, as after a preview or a frame a script looked
-       at once, whatever reads the node. An output requested along with the trees reading it lags
-       them by the frames in flight, which the lapse leaves room for. Written under cacheMutex;
-       atomic so that making a frame can see it is clear without taking the lock. */
+    /* Set when a frame is requested from outside the graph (getFrame), as an output's frames are.
+       Whoever requested it takes the node's frames whole as well, so while this is set a tiled
+       node or map keeps its cache for them and joins no tree.
+
+       Cleared when the consumers change, and when outsideRequestLapse of the node's frames have
+       been made, for whatever reads it, since the last request from outside. The latter is what
+       ends it after a preview, or after a script looked at a frame once. An output that is
+       requested along with the trees reading it only lags them by the frames in flight, which the
+       lapse leaves room for.
+
+       Written under cacheMutex; atomic so that making a frame can see that it is clear without
+       taking the lock. */
     std::atomic<bool> requestedOutside = false;
     int outsideRequestFrames = 0;
     static constexpr int outsideRequestLapse = 256;
@@ -1117,55 +1125,66 @@ public:
         return fusable;
     }
 
-    /* Whether consumer, a tiled node or a frame or plane map in a tiled node's tree, may make this
-       tiled node's, frame map's or plane map's frames part of its own instead of requesting them:
-       nothing caches them and consumer is the only consumer, never requesting a frame twice.
-       Consumers and cache modes change as the graph grows, so this is asked anew for every frame.
-       counts says the tree computes consumer once, not again beside other trees: a cache only
-       requestedAgainByTrees keeps then lapses after treeCacheLapse such asks in a row. */
+    /* Whether consumer may make this node's frames part of its own instead of requesting them.
+       This node is a tiled node, frame map or plane map, and consumer a tiled node or a map in a
+       tiled node's tree. True when nothing caches this node's frames and consumer is its only
+       consumer, one that never requests a frame twice. Consumers and cache modes change as the
+       graph grows, so this is asked anew for every frame.
+
+       counts says that the asking tree computes consumer once, not again beside other trees. A
+       cache that only requestedAgainByTrees keeps on lapses after treeCacheLapse such asks in a
+       row. */
     bool fusableInto(const VSNode *consumer, bool counts);
 
-    /* For a tiled node, frame map or plane map read by several consumers, each requesting with
-       rpStrictSpatial or rpNoFrameReuse, whose cache no SetVideoCache override keeps and whose
-       frames nothing requests from outside the graph (requestedOutside): how many consumer edges
-       it has, an edge being one consumer's dependency on it. A tree holding every one of those
-       edges at the same frame computes each of its rows once for all of them (see vstiled.cpp).
-       0 otherwise. Asked anew for every frame, like fusableInto. */
+    /* How many consumer edges the node has, an edge being one consumer's dependency on it, when a
+       tree may share the node between its consumers, and 0 when not. A tree may when the node is
+       a tiled node, frame map or plane map that several consumer edges read, each requesting with
+       rpStrictSpatial or rpNoFrameReuse, whose cache no SetVideoCache override keeps on and whose
+       frames nothing requests from outside the graph (requestedOutside). A tree holding every one
+       of those edges at the same frame computes each of the node's rows once for all of them (see
+       vstiled.cpp). Asked anew for every frame, like fusableInto. */
     size_t sharedConsumerEdges();
 
     /* Why neither fusableInto nor sharedConsumerEdges accepts the node, as getTiledPlan reports
-       it: "not_tiled" for a node made some other way, "linear", "cache_override" for a
-       SetVideoCache override keeping its cache, "other_readers" for a cache requestedAgainByTrees
-       keeps or frames requested from outside the graph, and else "request_pattern", a consumer
-       requesting its frames in another pattern than rpStrictSpatial or rpNoFrameReuse. */
+       it. The first of these that applies:
+         "not_tiled"        the node is no tiled node, frame map or plane map
+         "linear"           the node is linear (setLinear)
+         "cache_override"   a SetVideoCache override keeps its cache on
+         "other_readers"    requestedAgainByTrees keeps its cache on, or its frames are requested
+                            from outside the graph
+         "request_pattern"  none of the above, which leaves a consumer requesting its frames in
+                            another pattern than rpStrictSpatial or rpNoFrameReuse */
     const char *fusionRefusal();
 
-    /* Told by a tiled node's tree that computes a consumer of this node again in every tree
-       reading that consumer (see addInput in vstiled.cpp), and so requests this node's frames
-       once for each of those trees whatever its consumers' request patterns say: its cache stays
-       on, for every frame, until its consumers change or it lapses (fusableInto). A SetVideoCache
-       override still decides. */
+    /* Called by a tiled node's tree that computes a consumer of this node again, as every other
+       tree reading that consumer does (see addInput in vstiled.cpp). Each of those trees requests
+       this node's frames, so they are requested once per tree whatever the consumers' request
+       patterns say. The cache therefore stays on, for every frame, until the consumers change or
+       it lapses (fusableInto). A SetVideoCache override still decides. */
     void requestedAgainByTrees();
 
-    /* Whether some consumer requests the node's frames whole whatever tiled trees do: a filter
-       not made as a tiled filter or map, a tiled filter that says so for this input
-       (VSFusableFilter::takesFrames), or a map whose own frames are taken that way, and frames
-       requested from outside the graph, as an output's are (requestedOutside). Computing the node
-       again in a tree then repeats what that frame holds. */
+    /* Whether something requests the node's frames whole whatever tiled trees do:
+       - a consumer that is no tiled filter or map,
+       - a tiled filter that says so for this input (VSFusableFilter::takesFrames),
+       - a map whose own frames are taken in one of these ways, or
+       - a request from outside the graph, as for an output's frames (requestedOutside).
+       The frame is then made anyway, so computing the node again in a tree repeats what that
+       frame holds. */
     bool framesTaken();
 
-    /* The time spent in the node's filter, a tiled node's covering the filters that computed rows
-       together with it as well (getUnitMembers). Resetting it resets those too. */
+    /* The time spent in the node's filter. A tiled node's covers the filters whose rows were
+       computed together with its own as well (getUnitMembers), and resetting it resets that list
+       too. */
     int64_t getProcessingTime(bool reset);
 
-    /* Records the filters that computed rows together with a frame of this tiled node, each once,
-       while filter timing is on: they share its bands, rings and caches, so their time is part of
-       its own. */
+    /* Records the filters whose rows were computed together with a frame of this tiled node, each
+       once per frame, while filter timing is on. They share its bands, rings and caches, so their
+       time is part of its own. */
     void addUnitMembers(const std::vector<VSNode *> &members);
 
-    /* What addUnitMembers recorded, in the order the filters first computed rows together with it,
-       with in how many of its frames each did. Every one is one of its inputs or theirs, so it
-       lives as long as this node. */
+    /* What addUnitMembers recorded: the filters in the order they first took part, each with the
+       number of this node's frames it took part in. Every one is among this node's inputs or
+       theirs, however far down, so it lives as long as this node. */
     std::vector<std::pair<VSNode *, int64_t>> getUnitMembers();
 
     const VSFilterDependency *getDependency(int index) const {

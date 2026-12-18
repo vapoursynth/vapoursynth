@@ -541,7 +541,8 @@ Classes and Functions
       The time, in nanoseconds, spent in the node's filter while filter timing
       was enabled on the core, see :class:`CoreTimings`. Set it to 0 to reset
       the counter; other values are refused. A tiled filter's time includes
-      the filters that computed rows together with it, see *unit_members*.
+      the filters whose rows were computed together with its own, see
+      *unit_members*.
 
    .. py:method:: is_inspectable(version=None)
 
@@ -575,13 +576,13 @@ Classes and Functions
 
    .. py:attribute:: unit_members
 
-      The filters that computed rows together with this tiled filter in its
-      frames while filter timing was enabled, as (node, frames) tuples in the
-      order they first did, *frames* being in how many of its frames each did.
-      Their time is part of this filter's *timings*, as they share its bands,
-      buffers and caches, and setting *timings* to 0 empties this as well.
-      Frame and plane maps compute no rows and are not listed. See
-      getNodeUnitMembers in the C API documentation.
+      The filters whose rows were computed together with this tiled filter's
+      while filter timing was enabled, as (node, frames) tuples in the order
+      they first took part. *frames* is the number of this filter's frames
+      each took part in. Their time is part of this filter's *timings*, as
+      they share its bands, buffers and caches, and setting *timings* to 0
+      empties this as well. Frame and plane maps compute no rows and are not
+      listed. See getNodeUnitMembers in the C API documentation.
 
       Like the inspection API it needs the core the module was built for.
 
@@ -589,13 +590,13 @@ Classes and Functions
 
    .. py:method:: tiled_plan(n = 0)
 
-      Plans frame *n* the way requesting it would, without requesting or
-      computing anything or changing how frames are made, and returns a
-      :class:`TiledPlan` telling which
-      filters it runs together with and why the frames of the others are
-      requested instead. None when the node's filter is no tiled filter, the
-      only kind that runs others together with itself. See getTiledPlan in the
-      C API documentation, which lists the reasons.
+      Plans frame *n* the way requesting it would, but without requesting or
+      computing anything or changing how frames are made. Returns a
+      :class:`TiledPlan` telling which filters the frame runs together with
+      and why the frames of the others are requested instead. Returns None
+      when the node's filter is no tiled filter, the only kind that runs
+      others together with itself. See getTiledPlan in the C API
+      documentation, which lists the reasons.
 
       Like the inspection API it needs the core the module was built for, but
       it works whether the core was created with graph inspection enabled or
@@ -620,9 +621,10 @@ Classes and Functions
    .. py:attribute:: nodes
 
       The filters running together, in the order they are begun, *node* last,
-      as (node, frame, props_only) tuples: the frame each makes, which a frame
-      map can make another than *frame*, and True for a filter only frame
-      properties are taken from, which is begun but never computed.
+      as (node, frame, props_only) tuples. *frame* is the frame each makes,
+      which a frame map on the way to it can make another than the frame
+      planned. *props_only* is True for a filter that only frame properties
+      are taken from, which is begun but never computed.
 
    .. py:attribute:: externals
 
@@ -631,16 +633,18 @@ Classes and Functions
 
    .. py:attribute:: planes
 
-      Per plane of *node*, (band, ring_bytes): how many rows the filters
-      running together work on at a time, the plane's height when *node* runs
-      alone, -1 when its size varies, which makes the plane whole at the size
-      of each frame, and 0 for a plane shared with a requested frame, and the
-      bytes of the rows kept between them.
+      Per plane of *node*, a (band, ring_bytes) tuple. *band* is how many rows
+      the filters running together work on at a time. That is the plane's
+      height when *node* runs alone, -1 when its size varies, which makes the
+      plane whole at the size of each frame, and 0 for a plane shared with a
+      requested frame. *ring_bytes* is the bytes of the rows kept between the
+      filters.
 
    .. py:method:: reason(node, frame=None)
 
-      Why a frame of *node*, or frame *frame* of it, is requested instead of
-      computed with the others, None when none is.
+      Why a frame of *node*, or frame *frame* of it when that is given, is
+      requested instead of computed with the others. None when no such frame
+      is requested.
 
 .. py:class:: VideoOutputTuple
 

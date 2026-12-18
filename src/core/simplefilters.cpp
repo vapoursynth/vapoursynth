@@ -150,8 +150,8 @@ static void swapFieldBased(VSMap *props, const VSAPI *vsapi) {
         vsapi->mapSetInt(props, "_FieldBased", (fb == VSC_FIELD_BOTTOM) ? VSC_FIELD_TOP : VSC_FIELD_BOTTOM, maReplace);
 }
 
-/* Checks the crop against every frame of a clip whose format or size varies, which only a frame
-   tells, and swaps the field order an odd top row swaps. */
+/* Checks the crop against each frame of a clip whose format or size varies, as only the frame
+   tells them, and swaps the field order when an odd number of rows is cropped off the top. */
 static int VS_CC cropBeginFrame([[maybe_unused]] int n, const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, [[maybe_unused]] const VSMap *const *inputProps, VSMap *outputProps, [[maybe_unused]] void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const CropData *d = static_cast<const CropData *>(instanceData);
     char msg[150];
@@ -738,7 +738,7 @@ typedef struct {
 typedef SingleNodeData<SeparateFieldsDataExtra> SeparateFieldsData;
 
 /* Output frame n of SeparateFields is a field of input frame n / 2: a frame map picks that frame,
-   and a tiled filter reading it at two rows for one takes every other row of it. */
+   and a tiled filter that reads two of its rows for every row it writes takes every other row. */
 static int VS_CC separateFieldsMapFrame(int n, [[maybe_unused]] int *input, [[maybe_unused]] void *instanceData) {
     return n / 2;
 }
@@ -1343,8 +1343,8 @@ static void VS_CC stackCreate(const VSMap *in, VSMap *out, void *userData, VSCor
             return;
         }
 
-        /* Stacked vertically, input i reads its rows from where its own start in the output, each
-           plane's shifted by that plane's subsampling; horizontally, row for row. */
+        /* Stacked vertically, each input is read from the output row where its own rows start,
+           counted for each plane in that plane's rows; stacked horizontally, row for row. */
         std::vector<VSTileInput> inputs(numclips);
         d->starts.resize(numclips);
         std::array<int, 3> running = {};
