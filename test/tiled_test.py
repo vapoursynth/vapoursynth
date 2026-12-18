@@ -1307,7 +1307,8 @@ class TiledTest(unittest.TestCase):
     def test_filter_also_requested_from_outside_is_one_frame(self):
         # Two tiled filters of one tree read the mask, whose frames are requested from outside the
         # graph as well, as vspipe does for an alpha output: from then on it is one cached frame for
-        # all of them, until its consumers change, as when a script inspects a clip it builds on.
+        # all of them, until its consumers change, as when a script inspects a clip it builds on, or
+        # the requests stop (test_a_look_from_outside_lapses).
         core.num_threads = 1
         source, calls = self.counted(6, vs.GRAY8)
         blank = core.std.BlankClip(format=vs.GRAY8, width=64, height=64, length=6)
@@ -1323,6 +1324,65 @@ class TiledTest(unittest.TestCase):
         inspected = core.std.Expr(blank, 'x 1 +')
         inspected.get_frame(0)
         self.assertIn(inspected, core.std.Merge(core.std.Invert(inspected), core.std.Median(inspected)).tiled_plan())
+
+    def test_one_reader_and_an_outside_request_share_a_frame(self):
+        # So it is with one tiled filter reading it, which would otherwise make the frame's rows
+        # itself beside the frame made for the outside request.
+        core.num_threads = 1
+        source, calls = self.counted(12, vs.GRAY8)
+        x = core.std.Expr(source, 'x 1 +')
+        main = core.std.Invert(x)
+        for n in range(12):
+            x.get_frame(n)
+            main.get_frame(n)
+        self.assertEqual(calls[0], 12)
+
+    def test_one_reader_making_the_last_frame_again_and_an_outside_request_share_frames(self):
+        # Also when that reader is longer, which has it ask for the last frame again: the cache keeps
+        # every frame for the outside request, not only the last.
+        core.num_threads = 1
+        source, calls = self.counted(12, vs.GRAY8)
+        x = core.std.Expr(source, 'x 1 +')
+        main = core.std.Merge(core.std.BlankClip(format=vs.GRAY8, width=64, height=64, length=24), x)
+        for n in range(11):
+            x.get_frame(n)
+            main.get_frame(n)
+        self.assertEqual(calls[0], 11)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_a_look_from_outside_lapses(self):
+        # A frame requested from outside once, after the graph is built, as a preview or a script
+        # looking at a clip does, keeps the filter out of the trees reading it only until 256 of its
+        # frames have been made without another; plans asked for in between change nothing.
+        blank = core.std.BlankClip(format=vs.YUV444P8, width=64, height=64, length=1000)
+        shared = core.std.Median(blank)
+        out = core.std.Invert(core.std.ShufflePlanes(core.std.Merge(core.std.Invert(shared), core.std.Median(shared)), 0, vs.GRAY))
+        self.assertIn(shared, out.tiled_plan())
+        shared.get_frame(0)
+        for _ in range(300):
+            out.tiled_plan(1)
+        self.assertEqual(out.tiled_plan(1).reason(shared), 'other_readers')
+        for n in range(400):
+            out.get_frame(n)
+        self.assertIn(shared, out.tiled_plan(400))
+
+    def test_a_look_from_outside_lapses_whatever_reads_the_filter(self):
+        # So it does where the one reader isn't tiled and never asks to run it together with itself:
+        # the cache the look turned on goes once the frames are made for that reader alone, as each
+        # of its two requests for a frame of its own then makes the filter's frame again.
+        core.num_threads = 1
+        source, calls = self.counted(600, vs.GRAY8)
+        x = core.std.Expr(source, 'x 1 +')
+        reader = core.std.Transpose(x)
+        core.std.SetVideoCache(reader, mode=0)
+        x.get_frame(0)
+        for n in range(1, 400):
+            reader.get_frame(n)
+        calls[0] = 0
+        for n in range(400, 405):
+            reader.get_frame(n)
+            reader.get_frame(n)
+        self.assertEqual(calls[0], 10)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_recomputing_is_bounded(self):

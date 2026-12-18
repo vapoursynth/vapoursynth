@@ -1045,9 +1045,16 @@ private:
     /* How many consumer edges take the node's frames whole, see framesTaken, and one more while
        requestedOutside. */
     int frameTakers = 0;
-    /* Set by the first frame requested from outside the graph (getFrame), as an output's are,
-       until the consumers change: whoever requested it takes the node's frames whole as well. */
-    bool requestedOutside = false;
+    /* Set by a frame requested from outside the graph (getFrame), as an output's are: whoever
+       requested it takes the node's frames whole as well, so a tiled node or map keeps its cache
+       for them and joins no tree. Until the consumers change, or outsideRequestLapse of its frames
+       have been made since the last such request, as after a preview or a frame a script looked
+       at once, whatever reads the node. An output requested along with the trees reading it lags
+       them by the frames in flight, which the lapse leaves room for. Written under cacheMutex;
+       atomic so that making a frame can see it is clear without taking the lock. */
+    std::atomic<bool> requestedOutside = false;
+    int outsideRequestFrames = 0;
+    static constexpr int outsideRequestLapse = 256;
     VSCache cache;
 
     bool takesFramesOf(const VSNode *source) const;

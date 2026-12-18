@@ -3769,8 +3769,8 @@ struct VSAPI
            cheap filters longer than a tree computes again, a cheap filter
            that a consumer takes as a whole frame anyway or that more than one
            consumer beside the tree reads, and a filter whose frames are
-           requested from outside the graph as well, as an output's are, from
-           the first such request until its consumers change.
+           requested from outside the graph as well, as an output's are, while
+           such requests keep coming (see `Tiled filters`_).
 
          * request_pattern: a consumer requests it in another pattern than
            rpStrictSpatial or rpNoFrameReuse (see VSRequestPattern_), as for an
@@ -4034,9 +4034,13 @@ it strictly spatially or never twice, and no SetVideoCache override keeps its
 cache: its rows are then computed once, into one buffer that holds what all of
 them read. When some consumer is outside that request, or reads another frame of
 it, or its frames are requested from outside the graph as well, as an output's
-are, it produces whole frames, which its cache keeps for every consumer. A frame
-or plane map between the two does not change any of that (see `Frame maps`_ and
-`Plane maps`_).
+are, it produces whole frames, which its cache keeps for every consumer, also
+when only one tiled filter reads it. A request from outside counts for as long
+as such requests keep coming: one that stops, as when a script looks at a frame
+once, no longer does once 256 of the filter's frames have been made without
+another, whatever reads them.
+A frame or plane map between the two does not change any of that (see
+`Frame maps`_ and `Plane maps`_).
 Everywhere else, for example when its output is cached or consumed by a
 non-tiled filter, it produces whole frames, calling *process* once per plane
 over the whole plane, the same work a non-tiled filter would do.

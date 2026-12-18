@@ -1132,8 +1132,8 @@ void VSNode::unregisterCache() {
 
 void VSNode::updateCacheState() {
     if (!cacheOverride) {
-        cacheEnabled = cacheForTrees || (consumers.size() != 1) || (consumers.size() == 1 && consumers[0].requestPattern != rpStrictSpatial && consumers[0].requestPattern != rpNoFrameReuse);
-        cacheLastOnly = !cacheForTrees && (consumers.size() == 1) && (consumers[0].requestPattern == rpFrameReuseLastOnly);
+        cacheEnabled = cacheForTrees || (fusable && requestedOutside) || (consumers.size() != 1) || (consumers.size() == 1 && consumers[0].requestPattern != rpStrictSpatial && consumers[0].requestPattern != rpNoFrameReuse);
+        cacheLastOnly = !cacheForTrees && !(fusable && requestedOutside) && (consumers.size() == 1) && (consumers[0].requestPattern == rpFrameReuseLastOnly);
 
         if (!cacheEnabled)
             cache.clear();
@@ -1296,15 +1296,21 @@ void VSNode::requestedAgainByTrees() {
 }
 
 void VSNode::getFrame(const PVSFrameContext &ct) {
-    bool before, after;
+    bool before, after, first;
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
         VS_LOCK_HELD(vsLockNodeCache);
+        first = !requestedOutside;
         before = frameTakers > 0;
-        frameTakers += !requestedOutside;
+        frameTakers += first;
         requestedOutside = true;
+        outsideRequestFrames = 0;
         after = frameTakers > 0;
+        if (first)
+            updateCacheState();
     }
+    if (first)
+        registerCache();
     if (before != after)
         passOnFrameTakers(1);
     core->threadPool->startExternal(ct);
@@ -1546,13 +1552,27 @@ PVSFrame VSNode::getFrameInternal(int n, int activationReason, VSFrameContext *f
 
         PVSFrame ref(const_cast<VSFrame *>(r));
 
-        if (cacheEnabled) {
+        bool lapsed = false;
+        bool passOff = false;
+        if (cacheEnabled || requestedOutside.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(cacheMutex);
             VS_LOCK_HELD(vsLockNodeCache);
+            /* A request from outside that stopped coming lapses once outsideRequestLapse frames
+               have been made without another, each one starting the count over (getFrame). */
+            if (requestedOutside && ++outsideRequestFrames >= outsideRequestLapse) {
+                requestedOutside = false;
+                passOff = --frameTakers == 0;
+                updateCacheState();
+                lapsed = true;
+            }
             int lastFrame = (nodeType == mtVideo ? vi.numFrames : ai.numFrames) - 1;
             if (cacheEnabled && (!cacheLastOnly || n == lastFrame))
                 cache.insert(n, ref);
         }
+        if (lapsed)
+            registerCache();
+        if (passOff)
+            passOnFrameTakers(-1);
 
         return ref;
     }
