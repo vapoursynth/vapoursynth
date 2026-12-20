@@ -68,6 +68,12 @@ struct vs_generic_params {
 #include <algorithm>
 #include "VSHelper4.h"
 
+/* Everything in this section has internal linkage. Each ISA's kernels are built with their own
+   compiler flags, and of an inline function with external linkage, such as vs_generic_rows'
+   constructor, the linker keeps one copy for all of them wherever a call isn't inlined, as in a
+   debug build. That copy may be the one built for a CPU the others don't require. */
+namespace {
+
 /* The rows a tiled kernel writes and how it finds them, decoded from the window in
    vs_generic_params. EVERY vs_generic_3x3_* kernel and every horizontal, vertical and separable
    convolution, whatever the ISA and however hand-written, must take its rows from this:
@@ -106,9 +112,7 @@ static inline size_t vs_generic_conv_scratch_bytes(unsigned width)
    at the edges of a plane of height rows, addressed through src_mask (see vs_generic_rows).
    Every mirrored row lies within fwidth / 2 rows of i, so a row window with that much halo holds
    them, and tiled and whole plane results only agree while every ISA mirrors the same way, which
-   is why all of them take their rows from here. Internal linkage here and below: each ISA's
-   translation unit keeps its own copy built with its own flags, which the linker could
-   otherwise fold into one built for a CPU this one is not. */
+   is why all of them take their rows from here. */
 static inline void vs_generic_gather_v_rows(const void *src, ptrdiff_t src_stride, unsigned src_mask, unsigned i, unsigned height,
 	unsigned fwidth, const void *srcp[])
 {
@@ -124,8 +128,6 @@ static inline void vs_generic_gather_v_rows(const void *src, ptrdiff_t src_strid
 		srcp[k] = static_cast<const unsigned char *>(src) + static_cast<ptrdiff_t>(row & src_mask) * src_stride;
 	}
 }
-
-namespace {
 
 /* A convolution kernel's scratch rows: those vs_generic_params::scratch points at when the caller
    gave some, else allocated on first use and freed with this. row(0) and row(1) are each
