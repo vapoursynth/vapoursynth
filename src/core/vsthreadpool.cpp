@@ -372,6 +372,16 @@ void VSThreadPool::runTasks(bool &stop) {
 
             if (needsSort)
                 tasks.sort(taskCmp);
+
+            // Releasing the last reference to a GPU frame waits for the GPU to finish writing it. A finished call's frames are
+            // therefore released without the lock, so other threads don't wait as well, and after the dependent contexts were
+            // notified, so they don't either. Skipped without a GPU, where the extra unlock only slows down tiny frames.
+            if (frameProcessingDone && core->vulkanDeviceIfUp()) {
+                lock.unlock();
+                f.reset();
+                frameContextRef.reset();
+                lock.lock();
+            }
             break;
         }
 

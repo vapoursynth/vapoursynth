@@ -6,6 +6,7 @@ fixed bob keeping the _Field of the field each frame was made from, which made a
 fixed resize converting the transfer or primaries of a gray frame without a matrix once a frame of the clip that has one was resized, it now fails as it does on its own, with the same error on the gpu
 fixed resize dropping the last row of a field based frame of odd height, it is now an error instead
 fixed linking on 32-bit targets without 8 byte atomic instructions, such as 32-bit powerpc, libatomic is now linked when the 64-bit atomics need it
+fixed all threads waiting for the gpu whenever a gpu resident frame was released before the gpu was done with it, which slowed down scripts mixing cpu and gpu filters, most noticeably in vspipe without an output
 
 r82:
 vspipe's matroska output is now playable by mpv as well
