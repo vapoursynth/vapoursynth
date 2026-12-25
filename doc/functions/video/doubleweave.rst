@@ -21,4 +21,3 @@ DoubleWeave
       woven = core.std.SelectEvery(woven, 2, 0)
 
    The ``_Field`` frame property is deleted and ``_FieldBased`` is set accordingly.
-
