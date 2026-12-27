@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import unittest
+import weakref
 
 import vapoursynth as vs
 
@@ -198,6 +199,29 @@ class KernelRegressionTests(unittest.TestCase):
                 self.core.std.CropAbs(src, width=4, height=4, **kwargs)
         # a crop that fits is unaffected
         self.assertEqual(self.core.std.CropAbs(src, width=4, height=4, left=12, top=12).width, 4)
+
+    def test_splitplanes_refuses_varying_dimensions(self):
+        # used to be a fatal error which ended the whole process
+        core = vs.core
+        clips = [core.std.BlankClip(format=vs.YUV420P8, width=size, height=size, length=1) for size in (64, 32)]
+        with self.assertRaisesRegex(vs.Error, "SplitPlanes: .*constant format and dimensions"):
+            core.std.SplitPlanes(core.std.Interleave(clips, mismatch=True))
+
+    def test_splitplanes_frees_a_refused_clip(self):
+        core = vs.core
+        clips = [core.std.BlankClip(format=format, length=1) for format in (vs.YUV420P8, vs.YUV444P8)]
+
+        def select(n):
+            return clips[n]
+
+        # the filter holds on to the function for as long as it exists
+        varying = core.std.FrameEval(core.std.Interleave(clips, mismatch=True), select)
+        alive = weakref.ref(select)
+        with self.assertRaisesRegex(vs.Error, "SplitPlanes: only constant format"):
+            core.std.SplitPlanes(varying)
+        del varying, select
+        gc.collect()
+        self.assertIsNone(alive())
 
     def test_blankaudio_keep_partial_last_frame(self):
         clip = self.core.std.BlankAudio(length=3073, keep=True)

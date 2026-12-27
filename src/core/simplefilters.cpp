@@ -779,6 +779,7 @@ static void VS_CC splitPlanesCreate(const VSMap *in, VSMap *out, void *userData,
     const VSVideoInfo *vi = vsapi->getVideoInfo(node);
 
     if (vi->format.colorFamily == cfUndefined) {
+        vsapi->freeNode(node);
         vsapi->mapSetError(out, "SplitPlanes: only constant format clips supported");
         return;
     }
@@ -798,6 +799,15 @@ static void VS_CC splitPlanesCreate(const VSMap *in, VSMap *out, void *userData,
     for (int i = 0; i < numPlanes; i++) {
         vsapi->mapSetInt(map, "planes", i, maReplace);
         VSMap *tmp = vsapi->invoke(vsapi->getPluginByID(VSH_STD_PLUGIN_ID, core), "ShufflePlanes", map);
+        /* ShufflePlanes refuses what this doesn't check, a clip whose size varies. */
+        if (const char *error = vsapi->mapGetError(tmp)) {
+            const std::string message = std::string("SplitPlanes: ") + error;
+            vsapi->freeMap(tmp);
+            vsapi->freeMap(map);
+            vsapi->clearMap(out);
+            vsapi->mapSetError(out, message.c_str());
+            return;
+        }
         vsapi->mapConsumeNode(out, "clip", vsapi->mapGetNode(tmp, "clip", 0, nullptr), maAppend);
         vsapi->freeMap(tmp);
     }

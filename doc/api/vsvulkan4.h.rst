@@ -205,8 +205,8 @@ through exportGPUPlane_, not device sharing.
 **GPU frames.** A GPU resident frame keeps its planes in VRAM as linear
 pitched storage buffers with exactly the strides the equivalent CPU frame
 would have, so ``getStride`` and the dimension functions apply unchanged and
-uploads are flat copies. Calling ``getReadPtr``/``getWritePtr`` on a GPU
-frame is a fatal error, never a silent download. Residency is part of the
+uploads are flat copies. ``getReadPtr`` and ``getWritePtr`` return NULL on a
+GPU frame, they never download it silently. Residency is part of the
 type system: filters declare GPU inputs and outputs with the ``vnode:gpu``
 signature form together with the ``ffGPUOutput`` filter flag, and the core
 verifies at every step — creation, invoke return, and frame delivery — that
