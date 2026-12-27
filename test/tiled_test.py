@@ -420,6 +420,25 @@ class TiledTest(unittest.TestCase):
         for out in (mapped, core.std.Invert(mapped)):
             self.assertEqual([frame.props['N'] for frame in out.frames()], kept)
 
+    def test_duplicated_and_frozen_frames_are_found(self):
+        # Frames duplicated once and several times, next to each other, alone and at the ends, and
+        # ranges frozen the same ways: requested itself or read by a tiled filter, every frame is
+        # the one that writing them all out gives. The lists don't have to be in order.
+        src = noise(vs.GRAY8, 16, 16, length=40)
+        duplicated = [39, 0, 9, 7, 8, 9, 0, 21, 9, 39]
+        expected = [n for n in range(40) for _ in range(1 + duplicated.count(n))]
+        mapped = core.std.DuplicateFrames(src, frames=duplicated)
+        for out in (mapped, core.std.Invert(mapped)):
+            self.assertEqual([frame.props['N'] for frame in out.frames()], expected)
+        ranges = [(38, 39, 3), (5, 9, 0), (0, 1, 5), (4, 4, 30), (20, 12, 39)]
+        expected = list(range(40))
+        for first, last, replacement in ranges:
+            for n in range(min(first, last), max(first, last) + 1):
+                expected[n] = replacement
+        mapped = core.std.FreezeFrames(src, *zip(*ranges))
+        for out in (mapped, core.std.Invert(mapped)):
+            self.assertEqual([frame.props['N'] for frame in out.frames()], expected)
+
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_frame_maps_are_seen_through(self):
         # test_unread_input_is_never_computed with frame maps between: the filters behind them
@@ -681,6 +700,69 @@ class TiledTest(unittest.TestCase):
         x = core.std.Invert(src)
         self.assertIn(x, core.std.StackVertical([x, x]).tiled_plan())
         self.assertSameAsWholeFrames(twice)
+
+    def test_nested_plane_maps_are_planned_once(self):
+        # Every map reads both maps of the level above it, which makes a billion ways from the last
+        # one to the source. A filter reading whole planes has every node behind them kept out of
+        # its tree, and that takes going through each map once, not once per way.
+        src = noise(vs.YUV444P8, 16, 16, length=1)
+
+        def build(keep):
+            a, b = keep(core.std.Invert(src)), keep(core.std.Maximum(src))
+            for _ in range(30):
+                a, b = keep(core.std.ShufflePlanes([a, b, b], [0, 1, 2], vs.YUV)), keep(core.std.ShufflePlanes([b, a, a], [0, 1, 2], vs.YUV))
+            return core.std.FlipVertical(keep(core.std.ShufflePlanes([a, b, b], [0, 1, 2], vs.YUV)))
+
+        start = time.perf_counter()
+        self.assertSameAsWholeFrames(build, frames=1)
+        self.assertLess(time.perf_counter() - start, 1)
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_parts_of_clips_run_together_with_whole_ones(self):
+        # A filter whose reader furthest ahead only wants a part of it stands still once that
+        # reader has its rows, or until it starts, while the clip it reads is moved on by the other
+        # filters reading that. The rows it still needs of it must be kept until then. Frames this
+        # wide are made two rows at a time, with little more than that kept of every clip.
+        src = noise(vs.GRAYS, 1920, 200, length=1)
+
+        def filtered(keep, clip, count):
+            for _ in range(count):
+                clip = keep(core.std.Convolution(clip, matrix=CONV3))
+            return clip
+
+        def halves(keep, upper, lower):
+            x = keep(core.std.Invert(src))
+            return core.std.StackVertical([keep(core.std.CropRel(filtered(keep, x, upper), bottom=100)), keep(core.std.CropRel(filtered(keep, x, lower), top=100))])
+
+        def lower_part(keep, whole, before, after):
+            x = keep(core.std.Invert(src))
+            part = filtered(keep, keep(core.std.CropRel(filtered(keep, x, before), top=100)), after)
+            return core.std.Merge(filtered(keep, x, whole), keep(core.std.AddBorders(part, top=100)))
+
+        def upper_part(keep, whole, before, after):
+            x = keep(core.std.Invert(src))
+            y = filtered(keep, x, before)
+            part = filtered(keep, keep(core.std.CropRel(y, bottom=100)), after)
+            return core.std.Expr([filtered(keep, x, whole), y, keep(core.std.AddBorders(part, bottom=100))], 'x y + z +')
+
+        def cropped_off(keep, shift):
+            # Median reads the shifted clip but is cropped off entirely, so it never asks for any
+            # of it and doesn't move it on either.
+            x = keep(core.std.Invert(src))
+            shifted = keep(core.std.CropRel(keep(core.std.AddBorders(x, top=shift)), bottom=shift))
+            stacked = keep(core.std.StackVertical([keep(core.std.Median(shifted)), keep(core.std.Maximum(src))]))
+            return core.std.Merge(keep(core.std.Merge(shifted, x)), keep(core.std.CropRel(stacked, top=200)))
+
+        cases = [(halves, (upper, lower)) for upper in range(1, 8) for lower in range(1, 8)]
+        cases += [(cropped_off, (shift,)) for shift in range(20, 200, 20)]
+        cases += [(part, (whole, before, after)) for part in (lower_part, upper_part) for whole in range(1, 6) for before in range(1, 4) for after in range(3)]
+        for build, counts in cases:
+            with self.subTest(build=build.__name__, filters=counts):
+                self.assertSameAsWholeFrames(lambda keep: build(keep, *counts), frames=1)
+        # all of it is one tree, reading nothing but the source as a frame
+        for build, counts in ((halves, (3, 6)), (lower_part, (3, 2, 1)), (upper_part, (2, 1, 1)), (cropped_off, (120,))):
+            plan = build(lambda clip: clip, *counts).tiled_plan()
+            self.assertEqual([reason for _, _, reason in plan.externals], ['not_tiled'])
 
     def test_fields_run_together(self):
         # SeparateFields reads two rows of its frame for every row it writes and DoubleWeave half a

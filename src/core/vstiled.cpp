@@ -403,6 +403,7 @@ struct PlanNode {
     size_t edges = 0;
     size_t consumerEdges = 0;
     bool read = false; /* whether anything in the tree reads its rows, not only its properties */
+    bool readWhole = false; /* whether addReader has dealt with it and with everything below it already */
     /* recomputed: it joined although other frames or consumers read the same rows, which this
        tree then computes again instead of reading a cached frame (see addInput). recomputing: it
        did, or a node above it on the way it was planned from did, so the tree computes this
@@ -524,11 +525,14 @@ int findNode(const Plan &plan, const VSNode *node, int frame) {
    it whole. A tiled node read whole never joins: had this reader reached it first, it would have
    been an external for every reader (addInput). So a rule keeps the tiled node out, and a new
    walk plans it that way. A map has no rows of its own and passes the reading on to what it
-   reads. Nothing is done for a node that is only there for its properties. */
+   reads. Once is enough for every node, as everything below it was planned before it: without
+   that, maps that each read the one below twice would double the work with every level. Nothing
+   is done for a node that is only there for its properties. */
 void addReader(Plan &plan, int index) {
-    const PlanNode &node = plan.nodes[index];
-    if (!node.read)
+    PlanNode &node = plan.nodes[index];
+    if (!node.read || node.readWhole)
         return;
+    node.readWhole = true;
     if (as<VSTiledFilter>(node.desc)) {
         if (const Rule *known = find(plan.rules, node.node, node.frame); !known || !known->keptOut) {
             keepOut(plan, node.node, node.frame, "whole_plane");
@@ -978,7 +982,14 @@ struct Producer {
        back are in its own rows and relative to the band the root works on.
          readers     How many producers of the run read it.
          lead        How far past the end of that band its readers have it produced.
-         back        Where the rows its readers still need begin, from the start of that band.
+         back        Where the rows its readers still need begin, from the start of that band, with
+                     every reader as far back as it can be.
+         halo        How many rows its reader reads around its own. Only used with one reader.
+         full        Whether some reader asks for it from the first band to its last row. One that
+                     reads a part of it stops before that or starts later, and leaves it standing
+                     still unless another reader moves it on.
+         low         The furthest back it can be, from the start of that band: where its full
+                     readers keep it, or without any the first row a reader still needs.
          start       The first row any of them needs, which is where it starts producing.
          alpha       How many of its rows a row of top's takes: the rates of the windows it is
                      read through, multiplied.
@@ -989,6 +1000,9 @@ struct Producer {
     int readers = 0;
     double lead = 0;
     double back = 0;
+    int halo = 0;
+    bool full = false;
+    double low = 0;
     int start = 0;
     double alpha = 1;
     int64_t alphaNum = 1; /* alpha as a fraction in lowest terms, which is what readers are compared by */
@@ -1148,19 +1162,38 @@ bool fusedInput(const PlaneRun &run, const Producer &producer, size_t j) {
     return !input.none() && !input.from.isExternal();
 }
 
+/* Whether producer i is ever called: top is, and any other when a reader wants some of its rows.
+   One whose rows are all cropped off starts past its last row and never has its own inputs
+   produced, so it doesn't count as a reader of them. Its start is settled once measureReaders has
+   been through its readers. */
+bool isCalled(const PlaneRun &run, size_t i, int top) {
+    const Producer &producer = run.producers[i];
+    return static_cast<int>(i) == top || (producer.readers && producer.start < producer.height);
+}
+
 /* Works out where the readers of every producer work, as Producer::lead, back, start and alpha
    describe it. top, which writes the frame, works on the root's band itself and starts at its
    first row. A window maps that into the input's rows: a reader working on its rows [a, b) has
    its input produced up to ceil(b * rate) + offset + haloBottom and still needs the rows from
-   floor(a * rate) + offset - haloTop on. One pass from the end of run.producers suffices, as a
-   producer comes after everything it reads there: every reader's own place is settled before
-   the reader is used. */
+   floor(a * rate) + offset - haloTop on.
+
+   A reader isn't always as far ahead as its lead. That is where its own reader furthest ahead
+   has it, but one that only reads a part of it, behind a crop say, stops asking when it has the
+   rows it wants, or doesn't ask before the band gets to them. The reader is then as far back as
+   its low, while others may have moved the input on all the same. So the rows an input is
+   produced up to follow from the leads and the ones still needed from the lows.
+
+   One pass from the end of run.producers suffices, as a producer comes after everything it reads
+   there: every reader's own place is settled before the reader is used. */
 void measureReaders(PlaneRun &run, int top) {
     run.mixedRate = -1;
     for (Producer &producer : run.producers) {
         producer.readers = 0;
         producer.lead = 0;
         producer.back = 0;
+        producer.halo = 0;
+        producer.full = false;
+        producer.low = 0;
         producer.start = 0;
         producer.alpha = 1;
         producer.alphaNum = 1;
@@ -1171,10 +1204,13 @@ void measureReaders(PlaneRun &run, int top) {
         producer.backFloor = false;
         producer.callExcess = 0;
     }
+    run.producers[top].full = true;
     for (size_t i = run.producers.size(); i-- > 0;) {
-        const Producer &reader = run.producers[i];
-        if (static_cast<int>(i) != top && !reader.readers)
+        Producer &reader = run.producers[i];
+        if (!isCalled(run, i, top))
             continue;
+        if (!reader.full)
+            reader.low = reader.back;
         for (size_t j = 0; j < reader.count; j++) {
             if (!fusedInput(run, reader, j))
                 continue;
@@ -1188,7 +1224,14 @@ void measureReaders(PlaneRun &run, int top) {
             alphaDen /= divisor;
             const double alpha = static_cast<double>(alphaNum) / static_cast<double>(alphaDen);
             const double lead = reader.lead * rate + window.offset + window.haloBottom;
-            const double back = reader.lead * rate + window.offset - window.haloTop;
+            /* Rounding the first row down takes up to this much more. */
+            const double rounding = (window.rateDen - 1.0) / window.rateDen;
+            const double back = reader.low * rate + window.offset - window.haloTop - rounding;
+            if (reader.full && window.offset >= 0 && ceilDiv(static_cast<int64_t>(reader.height) * window.rateNum, window.rateDen) + window.offset >= input.height) {
+                const double low = reader.low * rate + window.offset + window.haloBottom;
+                input.low = input.full ? std::max(input.low, low) : low;
+                input.full = true;
+            }
             const int64_t first = floorDiv(static_cast<int64_t>(reader.start) * window.rateNum, window.rateDen) + window.offset - window.haloTop;
             const int start = static_cast<int>(std::clamp<int64_t>(first, 0, input.height));
             const bool fractional = reader.fractional || window.rateDen > 1;
@@ -1199,6 +1242,7 @@ void measureReaders(PlaneRun &run, int top) {
             }
             input.lead = input.readers ? std::max(input.lead, lead) : lead;
             input.back = input.readers ? std::min(input.back, back) : back;
+            input.halo = window.haloTop + window.haloBottom;
             input.start = input.readers ? std::min(input.start, start) : start;
             if (!input.readers || alpha > input.alpha) {
                 input.alpha = alpha;
@@ -1215,8 +1259,8 @@ void measureReaders(PlaneRun &run, int top) {
 
    One reader works on a band of rows [a, b) at a time, which is alpha * band of the producer's.
    It has its input produced up to where its window maps b while it still needs the rows from
-   where the window maps a. So it needs alpha * band + haloTop + haloBottom rows, which is
-   alpha * band + lead - back.
+   where the window maps a. So it needs alpha * band + haloTop + haloBottom rows, wherever it is,
+   as nothing else moves its input on.
 
    Several readers each have their own window. Once all of them work a band apart, the earliest
    row any of them needs is alpha * band + lead - back rows behind the furthest one produced,
@@ -1236,9 +1280,9 @@ int ringRows(const Producer &producer, int band) {
     const double slack = std::max({ producer.fractional ? 2.0 : 0.0, std::ceil(producer.positionExcess - 1e-9) + (producer.backFloor ? 1 : 0),
         static_cast<double>(producer.callExcess) });
     const double reach = producer.alpha * band + slack;
-    double needed = reach + producer.lead - producer.back;
+    double needed = reach + producer.halo;
     if (producer.readers > 1)
-        needed = std::max(needed, std::min<double>(producer.height, reach + producer.lead) - producer.start);
+        needed = std::max(reach + producer.lead - producer.back, std::min<double>(producer.height, reach + producer.lead) - producer.start);
     int64_t rows = 1;
     while (rows < needed && rows < producer.height)
         rows *= 2;
@@ -1254,7 +1298,7 @@ void setChunks(PlaneRun &run, int top) {
         producer.chunk = producer.alpha < 1 ? std::max(1, static_cast<int>(std::ceil(producer.alpha * run.band))) : run.band;
     for (size_t i = run.producers.size(); i-- > 0;) {
         const Producer &reader = run.producers[i];
-        if (static_cast<int>(i) != top && !reader.readers)
+        if (!isCalled(run, i, top))
             continue;
         const double beyond = std::max(0.0, reader.chunk - reader.alpha * run.band);
         for (size_t j = 0; j < reader.count; j++) {

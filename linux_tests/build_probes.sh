@@ -94,5 +94,14 @@ for src in "$SRCROOT"/fuzzers/*.c; do
     echo "ok"
 done
 
+for src in "$SRCROOT"/fuzzers/*.cpp; do
+    [ -f "$src" ] || continue
+    name="$(basename "$src" .cpp)"
+    printf '  %-24s' "$name"
+    # shellcheck disable=SC2086
+    $CXX -std=gnu++20 -O2 -Wall $DEFINES $INCLUDES "$@" "$src" -o "$OUT/$name" $LIBS
+    echo "ok"
+done
+
 echo
 echo "binaries in $OUT"

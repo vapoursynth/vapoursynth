@@ -19,6 +19,7 @@
 */
 
 #include <cstdlib>
+#include <iterator>
 #include <memory>
 #include <vector>
 #include <algorithm>
@@ -499,20 +500,16 @@ static void VS_CC spliceCreate(const VSMap *in, VSMap *out, void *userData, VSCo
 // DuplicateFrames
 
 typedef struct {
-    std::vector<int> dups;
-    int num_dups;
+    /* For each duplicate, in order, the frame it comes right after, which always increases: frame n
+       is the input's frame n minus how many of these are before n. */
+    std::vector<int> comesAfter;
 } DuplicateFramesDataExtra;
 
 typedef SingleNodeData<DuplicateFramesDataExtra> DuplicateFramesData;
 
 static int VS_CC duplicateFramesMapFrame(int n, [[maybe_unused]] int *input, void *instanceData) {
     const DuplicateFramesData *d = reinterpret_cast<const DuplicateFramesData *>(instanceData);
-    for (int i = 0; i < d->num_dups; i++)
-        if (n > d->dups[i])
-            n--;
-        else
-            break;
-    return n;
+    return n - static_cast<int>(std::lower_bound(d->comesAfter.begin(), d->comesAfter.end(), n) - d->comesAfter.begin());
 }
 
 static void VS_CC duplicateFramesCreate(const VSMap *in, VSMap *out, void *userData, VSCore *core, const VSAPI *vsapi) {
@@ -521,23 +518,27 @@ static void VS_CC duplicateFramesCreate(const VSMap *in, VSMap *out, void *userD
     d->node = vsapi->mapGetNode(in, "clip", 0, 0);
     VSVideoInfo vi = *vsapi->getVideoInfo(d->node);
 
-    d->num_dups = vsapi->mapNumElements(in, "frames");
+    const int num_dups = vsapi->mapNumElements(in, "frames");
 
-    d->dups.resize(d->num_dups);
+    std::vector<int> dups(num_dups);
 
-    for (int i = 0; i < d->num_dups; i++) {
-        d->dups[i] = vsapi->mapGetIntSaturated(in, "frames", i, 0);
+    for (int i = 0; i < num_dups; i++) {
+        dups[i] = vsapi->mapGetIntSaturated(in, "frames", i, 0);
 
-        if (d->dups[i] < 0 || (vi.numFrames && d->dups[i] > vi.numFrames - 1))
+        if (dups[i] < 0 || (vi.numFrames && dups[i] > vi.numFrames - 1))
             RETERROR("DuplicateFrames: out of bounds frame number");
     }
 
-    std::sort(d->dups.begin(), d->dups.end());
+    std::sort(dups.begin(), dups.end());
 
-    if (d->num_dups > INT_MAX - vi.numFrames)
+    if (num_dups > INT_MAX - vi.numFrames)
         RETERROR("DuplicateFrames: resulting clip is too long");
 
-    vi.numFrames += d->num_dups;
+    vi.numFrames += num_dups;
+
+    d->comesAfter.resize(num_dups);
+    for (int i = 0; i < num_dups; i++)
+        d->comesAfter[i] = dups[i] + i;
 
     VSFilterDependency deps[] = {{d->node, rpGeneral}};
     createFrameMap(out, "DuplicateFrames", &vi, deps, 1, duplicateFramesMapFrame, nullptr, filterFree<DuplicateFramesData>, d.get(), core, vsapi);
@@ -612,17 +613,17 @@ struct Freeze {
 };
 
 typedef struct {
-    std::vector<Freeze> freeze;
+    std::vector<Freeze> freeze; /* in order, without overlaps */
 } FreezeFramesDataExtra;
 
 typedef SingleNodeData<FreezeFramesDataExtra> FreezeFramesData;
 
 static int VS_CC freezeFramesMapFrame(int n, [[maybe_unused]] int *input, void *instanceData) {
     const FreezeFramesData *d = reinterpret_cast<const FreezeFramesData *>(instanceData);
-    if (n >= d->freeze.front().first && n <= d->freeze.back().last)
-        for (const auto &iter : d->freeze)
-            if (n >= iter.first && n <= iter.last)
-                return iter.replacement;
+    /* the last range starting at or before n is the only one it can be in */
+    auto next = std::upper_bound(d->freeze.begin(), d->freeze.end(), n, [](int frame, const Freeze &range) { return frame < range.first; });
+    if (next != d->freeze.begin() && n <= std::prev(next)->last)
+        return std::prev(next)->replacement;
     return n;
 }
 
