@@ -691,6 +691,7 @@ static void VS_CC splitPlanesCreate(const VSMap *in, VSMap *out, void *userData,
     const VSVideoInfo *vi = vsapi->getVideoInfo(node);
 
     if (vi->format.colorFamily == cfUndefined) {
+        vsapi->freeNode(node);
         vsapi->mapSetError(out, "SplitPlanes: only constant format clips supported");
         return;
     }
