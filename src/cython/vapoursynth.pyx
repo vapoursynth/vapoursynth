@@ -19,7 +19,8 @@
 
 cimport vapoursynth
 include 'vsconstants.pxd'
-from vsvulkan cimport VSVULKANAPI, VSVulkanCoreInfo, VSVulkanDeviceListEntry
+from vsvulkan cimport VSVULKANAPI, VSVulkanCoreInfo, VSVulkanDeviceListEntry, VSVulkanCoreHandles, VkPhysicalDeviceProperties2
+from vsvulkan cimport VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
 from vshelper cimport bitblt
 from vsscript_internal cimport VSScript
 from wave cimport WaveHeader, Wave64Header, CreateWave64Header, CreateWaveHeader, PackChannels16to16le, PackChannels32to24le, PackChannels32to32le
@@ -3909,21 +3910,33 @@ cdef class Core(object):
         self.ensure_valid()
         cdef const VSVULKANAPI *vk = self.funcs.getVulkanAPI()
         cdef VSVulkanCoreInfo info
+        cdef VSVulkanCoreHandles handles
+        cdef VkPhysicalDeviceProperties2 properties
+        cdef const char *const *extensions
+        cdef int num_extensions
         cdef char err[512]
         cdef int failed
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+        properties.pNext = NULL
         # released gil: this initializes the device on first access, or waits for the thread
-        # doing so; see set_vulkan_device.
+        # doing so; see set_vulkan_device. Nothing after the first call can fail, the device is up.
         with nogil:
             failed = vk.getVulkanCoreInfo(self.core, &info, err, 512)
+            if not failed:
+                vk.getVulkanHandles(self.core, &handles, err, 512)
+                vk.getVulkanFunctions(self.core, err, 512).vkGetPhysicalDeviceProperties2(handles.physicalDevice, &properties)
+                extensions = vk.getVulkanExtensions(self.core, &num_extensions, err, 512)
         if failed:
             raise Error(err.decode('utf-8', 'backslashreplace'))
         return { 'name': (<bytes>(<char *>info.deviceName)).decode('utf-8'),
+                 'vendor_id': properties.properties.vendorID,
                  'device_memory': info.deviceMemory, 'budget': info.budget,
                  'allocated': info.allocated, 'limit': info.limit,
                  'uuid': bytes(info.deviceUUID[:16]).hex(),
                  'export_handle_type': info.exportHandleType,
                  'semaphore_export_handle_type': info.semaphoreExportHandleType,
-                 'unified_memory': bool(info.unifiedMemory) }
+                 'unified_memory': bool(info.unifiedMemory),
+                 'extensions': tuple([extensions[i].decode('ascii') for i in range(num_extensions)]) }
 
     @property
     def flags(self):

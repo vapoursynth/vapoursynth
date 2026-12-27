@@ -7,7 +7,7 @@
 project('glslang', 'cpp',
     default_options: ['cpp_std=c++17', 'warning_level=0'],
     license: 'Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND MIT',
-    version: '16.4.0',
+    version: '16.7.0',
 )
 
 cpp = meson.get_compiler('cpp')

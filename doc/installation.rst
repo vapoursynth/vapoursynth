@@ -131,7 +131,7 @@ Required applications:
 
 * Needs `Visual Studio 2026 <https://visualstudio.microsoft.com/vs/>`_
 * It also needs `64bit <https://www.python.org/>`_ Python 3.14.x (the msvc project assumes that you installed python for all users.)
-* The `Vulkan SDK <https://vulkan.lunarg.com/sdk/home>`_ for the Visual Studio solution in ``msvc_project``, which finds it through the VULKAN_SDK environment variable its installer sets. ``compile_all.bat`` builds through Meson instead, which fetches what it needs itself
+* The `Vulkan SDK <https://vulkan.lunarg.com/sdk/home>`_ 1.4.370.0 or later for the Visual Studio solution in ``msvc_project``, which finds it through the VULKAN_SDK environment variable its installer sets. ``compile_all.bat`` builds through Meson instead, which fetches what it needs itself
 * `InnoSetup <http://www.jrsoftware.org/isdl.php>`_ is needed to create the installer (default installation path assumed)
 
 Preparing things
@@ -161,7 +161,7 @@ These are the requirements:
 * pkg-config
 * GCC or Clang, must be recent enough to support C++20
 * `zimg <https://github.com/sekrit-twc/zimg>`_ 3.0.5 or later
-* Vulkan headers (optional: a pinned copy is fetched when they are missing, and no Vulkan runtime or driver is needed to build)
+* Vulkan headers 1.4.370 or later (optional: a pinned copy is fetched when they are missing or older, and no Vulkan runtime or driver is needed to build)
 * Python 3.12 or later
 * Cython 3.3.0 or later installed in your Python 3 environment
 * Sphinx for the documentation (optional)

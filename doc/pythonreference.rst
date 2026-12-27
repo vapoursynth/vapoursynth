@@ -268,11 +268,13 @@ Classes and Functions
    .. py:attribute:: vulkan_device_info
 
       A dict describing the core's active Vulkan device: *name*,
+      *vendor_id* (0x1002 for AMD, 0x10de for NVIDIA and 0x8086 for Intel),
       *device_memory*, *budget* (what the driver says the process may use
       right now), *allocated* (current VapourSynth VRAM use), *limit* (the
-      eviction limit) and *unified_memory* (whether the device's memory is
-      system RAM). Accessing it initializes the device like the first GPU
-      filter would.
+      eviction limit), *unified_memory* (whether the device's memory is
+      system RAM) and *extensions* (a tuple with the names of the enabled
+      Vulkan device extensions, see :doc:`gpufilters`). Accessing it
+      initializes the device like the first GPU filter would.
 
    .. py:attribute:: max_vram_cache_size
 

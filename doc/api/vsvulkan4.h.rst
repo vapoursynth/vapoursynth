@@ -64,6 +64,10 @@ Functions_
 
    setMaxVRAMUse_
 
+   isVulkanExtensionEnabled_
+
+   getVulkanExtensions_
+
    **Calling Vulkan on the core's device**
 
    getVulkanHandles_
@@ -196,9 +200,10 @@ setVulkanDevice_. Selection defaults to the most powerful device: suitable
 discrete GPUs first, then integrated, largest device local heap deciding
 ties. A Vulkan 1.4 conformant driver is a hard requirement; devices are
 created with a fixed feature set (listed in the header, summarized in
-:doc:`../gpufilters`) that plugins may rely on unconditionally, and no device
-extensions except the platform's opaque handle export extension when
-available — never load-bearing. The core always creates its device itself;
+:doc:`../gpufilters`) that plugins may rely on unconditionally. A number of
+device extensions are enabled on top of it where the device offers them, which
+isVulkanExtensionEnabled_ tells; the core itself never depends on one. The core
+always creates its device itself;
 sharing frames with another Vulkan device or API in the same process goes
 through exportGPUPlane_, not device sharing.
 
@@ -289,8 +294,8 @@ happen together with a VAPOURSYNTH_API_VERSION bump, which leaves a plugin
 built against an older one holding a still valid prefix of the same struct.
 The table deliberately carries the
 Vulkan 1.4 spellings only (``vkCmdPushConstants2``, ``vkCmdCopyBuffer2``,
-and so on). Anything outside the curated set — a function from a host
-enabled extension, for example — can be resolved through the
+and so on). Anything outside the curated set — a function of an enabled
+extension, for example — can be resolved through the
 ``getInstanceProcAddr`` in VSVulkanCoreHandles_.
 
 
@@ -755,6 +760,55 @@ int64_t setMaxVRAMUse(int64_t bytes, VSCore \*core)
    which matters when another process already holds most of the card at
    startup; on a unified memory device it is clamped further, since that VRAM
    and the host's memory are the same RAM.
+
+----------
+
+.. _isVulkanExtensionEnabled:
+
+int isVulkanExtensionEnabled(VSCore \*core, const char \*name)
+
+   Returns nonzero when the core's device has the device extension called
+   *name* enabled, such as ``"VK_KHR_cooperative_matrix"``. The extensions the
+   core enables where the device offers them are listed in
+   :doc:`../gpufilters`.
+
+   Ask this and not the physical device, which only tells what the driver
+   offers: some drivers can't create a device with everything they offer. The
+   core then leaves out extensions until it gets one, which can include some
+   that would have worked. Creating a pipeline to see whether it works tells
+   nothing either, as drivers accept kernels using an extension that isn't
+   enabled. When an extension is enabled, so is every feature of it that
+   vkGetPhysicalDeviceFeatures2 reports.
+
+   Returns 0 when there is no usable device, and for an extension that became
+   part of Vulkan itself, which doesn't need enabling. What it added may still be
+   optional, though: VK_KHR_push_descriptor is always there, but
+   ``shaderFloat16`` of VK_KHR_shader_float16_int8 depends on the device. The
+   core enables that feature, ``shaderInt64``, ``shaderFloat64``,
+   ``shaderBufferInt64Atomics`` and ``shaderSharedInt64Atomics`` whenever the
+   device has them, so vkGetPhysicalDeviceFeatures2 tells whether you got them.
+
+   Brings the device up on first call.
+
+   Added in API 4.4.
+
+----------
+
+.. _getVulkanExtensions:
+
+const char \*const \*getVulkanExtensions(VSCore \*core, int \*numExtensions, char \*errorMessage, int errorMessageSize)
+
+   Returns the names of all enabled device extensions, those for exporting
+   memory and semaphores included. This is the form in which libraries that take
+   over an existing device, such as FFmpeg and libplacebo, ask for them. The
+   number of names is stored in *numExtensions*, which may be NULL, and a NULL
+   follows the last one. The array belongs to the core and stays valid for its
+   lifetime.
+
+   Returns NULL with the error set when no device is available. Brings the device
+   up on first call.
+
+   Added in API 4.4.
 
 ----------
 

@@ -1279,6 +1279,7 @@ class VulkanDeviceEntry(TypedDict):
 
 class VulkanDeviceInfo(TypedDict):
     name: str
+    vendor_id: int
     device_memory: int
     budget: int
     allocated: int
@@ -1287,6 +1288,7 @@ class VulkanDeviceInfo(TypedDict):
     export_handle_type: int
     semaphore_export_handle_type: int
     unified_memory: bool
+    extensions: tuple[str, ...]
 
 
 class CoreTimings:

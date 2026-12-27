@@ -134,6 +134,115 @@ struct VSVulkanFeatureChain {
     return false;
 }
 
+/* The extensions the core enables whenever the device offers them, each with exactly the feature
+   bits the device reports. VSVulkan4.h lists them for plugins. They only add things a shader or a
+   pipeline has to ask for, so whatever doesn't use them pays nothing.
+
+   The order matters twice. An extension comes after the one it builds on. And when no device can
+   be created with all of them they are given up from the end, so the ones plugins have been able
+   to count on the longest come first. */
+class OptionalExtensions {
+    struct Extension {
+        const char *name;
+        void *features;              /* its feature structure below */
+        const char *needs = nullptr; /* the extension it builds on, if any */
+    };
+
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
+    VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT atomicFloat2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT };
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipelineExecutableProperties = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroupMemoryExplicitLayout = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR };
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR subgroupUniformControlFlow = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR };
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maximalReconvergence = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR };
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT replicatedComposites = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT };
+    VkPhysicalDeviceShaderLongVectorFeaturesEXT longVector = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_LONG_VECTOR_FEATURES_EXT };
+    VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE mixedFloatDotProduct = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE };
+    VkPhysicalDeviceCooperativeVectorFeaturesEXT cooperativeVector = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT };
+    VkPhysicalDeviceCooperativeVectorFeaturesNV cooperativeVectorNV = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV };
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cooperativeMatrix = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+    VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT cooperativeMatrixMaintenance1 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT };
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR bfloat16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR };
+    VkPhysicalDeviceShaderFloat8FeaturesEXT float8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT };
+    VkPhysicalDeviceCooperativeMatrix2FeaturesNV cooperativeMatrix2NV = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV };
+    VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV cooperativeMatrixDecodeVectorNV = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_DECODE_VECTOR_FEATURES_NV };
+
+    std::vector<Extension> extensions = {
+        { VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME, &atomicFloat },
+        { VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME, &atomicFloat2, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME },
+        /* Costs nothing until a pipeline is created with its capture flags. Measured on AMD's
+           Windows driver, capturing statistics is free and capturing internal representations
+           adds about 3% to compile time; RADV has never done anything for the bare enable. */
+        { VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, &pipelineExecutableProperties },
+        { VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME, &workgroupMemoryExplicitLayout },
+        { VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME, &subgroupUniformControlFlow },
+        { VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME, &maximalReconvergence },
+        /* glslang needs it to fill a VK_NV_cooperative_vector vector with one value, or a long
+           vector sized by a specialization constant. */
+        { VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME, &replicatedComposites },
+        /* VK_EXT_cooperative_vector takes ordinary vectors, which only this one makes longer
+           than four components. */
+        { VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME, &longVector },
+        { VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME, &mixedFloatDotProduct },
+        /* The EXT version replaces the NV one, but each has its own SPIR-V capabilities, so
+           kernels written for the NV one still need that. */
+        { VK_EXT_COOPERATIVE_VECTOR_EXTENSION_NAME, &cooperativeVector },
+        { VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME, &cooperativeVectorNV },
+        /* After the vectors, which don't depend on it and stay when a driver can't create a device
+           with this one, as NVIDIA's couldn't on an RTX 5080 (Linux, 595.80 and 610.43). */
+        { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, &cooperativeMatrix },
+        { VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME, &cooperativeMatrixMaintenance1, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME },
+        /* The two number formats have a feature bit for matrices of them, so they come after
+           cooperative matrix although they don't need it. */
+        { VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME, &bfloat16 },
+        { VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, &float8 },
+        { VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME, &cooperativeMatrix2NV, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME },
+        { VK_NV_COOPERATIVE_MATRIX_DECODE_VECTOR_EXTENSION_NAME, &cooperativeMatrixDecodeVectorNV, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME },
+    };
+public:
+    /* Keeps the ones the device offers and fills in their feature bits. */
+    OptionalExtensions(const VSVulkanFunctions &vkf, VkPhysicalDevice dev) {
+        std::vector<Extension> offered;
+        for (const Extension &ext : extensions) {
+            const bool hasNeeded = !ext.needs || std::any_of(offered.begin(), offered.end(), [&](const Extension &other) { return !strcmp(other.name, ext.needs); });
+            if (hasNeeded && deviceExtensionAvailable(vkf, dev, ext.name))
+                offered.push_back(ext);
+        }
+        extensions = std::move(offered);
+
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = chainFeatures();
+        vkf.vkGetPhysicalDeviceFeatures2(dev, &features);
+    }
+
+    OptionalExtensions(const OptionalExtensions &) = delete;
+    OptionalExtensions &operator=(const OptionalExtensions &) = delete;
+
+    /* Links their feature structures into a chain and returns its start, null without any. */
+    void *chainFeatures() {
+        void *next = nullptr;
+        for (auto ext = extensions.rbegin(); ext != extensions.rend(); ++ext) {
+            static_cast<VkBaseOutStructure *>(ext->features)->pNext = static_cast<VkBaseOutStructure *>(next);
+            next = ext->features;
+        }
+        return next;
+    }
+
+    void addNames(std::vector<const char *> &names) const {
+        for (const Extension &ext : extensions)
+            names.push_back(ext.name);
+    }
+
+    /* Gives up the last one and returns its name, null when there is none left. */
+    const char *dropLast() {
+        if (extensions.empty())
+            return nullptr;
+        const char *name = extensions.back().name;
+        extensions.pop_back();
+        return name;
+    }
+};
+
 [[maybe_unused]] bool instanceLayerAvailable(const VSVulkanFunctions &vkf, const char *layerName) {
     uint32_t count = 0;
     if (vkf.vkEnumerateInstanceLayerProperties(&count, nullptr) != VK_SUCCESS)
@@ -678,13 +787,12 @@ bool VSVulkanDevice::create(int physicalDeviceIndex, bool enableValidation, std:
        so the live budget query is usable the moment the extension shows up in the list. */
     memoryBudgetFlag = deviceExtensionAvailable(vk, physicalDeviceHandle, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
-    /* Memory and semaphore export, the exceptions to the no-extensions rule: pooled
-       allocations become exportable as opaque handles so CUDA and other Vulkan devices can
-       wrap frame planes zero copy, and timeline semaphores likewise so producer pairs can be
-       waited device side across the boundary. Each is gated on its platform extension being
-       present and on the driver reporting the capability; memory additionally must not
-       demand dedicated allocations, which would be incompatible with the block
-       sub-allocator. */
+    /* Memory and semaphore export: pooled allocations become exportable as opaque handles so
+       CUDA and other Vulkan devices can wrap frame planes zero copy, and timeline semaphores
+       likewise so producer pairs can be waited device side across the boundary. Each is gated
+       on its platform extension being present and on the driver reporting the capability;
+       memory additionally must not demand dedicated allocations, which would be incompatible
+       with the block sub-allocator. */
 #ifdef VS_TARGET_OS_WINDOWS
     const VkExternalMemoryHandleTypeFlagBits wantedExportType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
     const char *exportExtensionName = "VK_KHR_external_memory_win32";
@@ -817,10 +925,8 @@ bool VSVulkanDevice::create(int physicalDeviceIndex, bool enableValidation, std:
        device offers; drivers specialize on disabled features and there is no reason to pay for
        paths nothing uses. Optional features are enabled when the device has them, which is what
        the earlier suitability check deliberately did not insist on. Device extensions follow
-       the same philosophy: none are ever load-bearing. The ones enabled at all are the
-       platform's opaque handle export pair when export is possible, and the two float atomic
-       extensions and pipeline executable properties below, each whenever the device offers
-       it. */
+       the same philosophy: the core itself never depends on any. Enabled are the platform's opaque
+       handle export pair when export is possible, and OptionalExtensions. */
     VSVulkanFeatureChain queried;
     vk.vkGetPhysicalDeviceFeatures2(physicalDeviceHandle, &queried.f2);
     VSVulkanFeatureChain enabled;
@@ -829,57 +935,7 @@ bool VSVulkanDevice::create(int physicalDeviceIndex, bool enableValidation, std:
     VS_VK_FEATURE_LIST(VS_VK_ENABLE_FEATURE)
 #undef VS_VK_ENABLE_FEATURE
 
-    /* VK_EXT_shader_atomic_float whenever the device offers it, and VK_EXT_shader_atomic_float2
-       in addition whenever it offers that too, each with exactly the feature bits the device
-       reports: pure SPIR-V capability unlocks with no cost to code that never uses them, and
-       enabling exactly what is reported is what keeps the physical device's own queries
-       authoritative for what a kernel may declare. The first never waits for the second, which
-       some devices do not offer at all. float2 requires the first, which every device offering
-       float2 offers too, hence the nesting. Both predate every header this project can build
-       with, so unlike maintenance1 there is no version concern anywhere. */
-    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloatEnable = {};
-    atomicFloatEnable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
-    VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT atomicFloat2Enable = {};
-    atomicFloat2Enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
-    const bool atomicFloatEnabled =
-        deviceExtensionAvailable(vk, physicalDeviceHandle, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
-    const bool atomicFloat2Enabled = atomicFloatEnabled &&
-        deviceExtensionAvailable(vk, physicalDeviceHandle, VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME);
-    if (atomicFloatEnabled) {
-        if (atomicFloat2Enabled)
-            atomicFloatEnable.pNext = &atomicFloat2Enable;
-        VkPhysicalDeviceFeatures2 atomicFloatFeatures = {};
-        atomicFloatFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        atomicFloatFeatures.pNext = &atomicFloatEnable;
-        vk.vkGetPhysicalDeviceFeatures2(physicalDeviceHandle, &atomicFloatFeatures);
-        /* Queried in place, so the structures hold exactly the reported bits; the chain they
-           form goes in front of the rest of the enable chain whole. */
-        if (atomicFloat2Enabled)
-            atomicFloat2Enable.pNext = enabled.f14.pNext;
-        else
-            atomicFloatEnable.pNext = enabled.f14.pNext;
-        enabled.f14.pNext = &atomicFloatEnable;
-    }
-
-    /* VK_KHR_pipeline_executable_properties whenever the device offers it, with its one feature
-       as reported, so a plugin can read back the register, memory and compiler statistics of its
-       own pipelines. Enabling it changes nothing by itself: the work happens only for pipelines
-       created with its capture flags, and the spec forbids those from changing the compiled code.
-       Measured on AMD's Windows driver, statistics capture is free and internal representations
-       add about 3% to compile time, with cache hits and run time unchanged; RADV has never done
-       anything for the bare enable either. */
-    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipelineExecutableEnable = {};
-    pipelineExecutableEnable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
-    const bool pipelineExecutableEnabled =
-        deviceExtensionAvailable(vk, physicalDeviceHandle, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
-    if (pipelineExecutableEnabled) {
-        VkPhysicalDeviceFeatures2 pipelineExecutableFeatures = {};
-        pipelineExecutableFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        pipelineExecutableFeatures.pNext = &pipelineExecutableEnable;
-        vk.vkGetPhysicalDeviceFeatures2(physicalDeviceHandle, &pipelineExecutableFeatures);
-        pipelineExecutableEnable.pNext = enabled.f14.pNext;
-        enabled.f14.pNext = &pipelineExecutableEnable;
-    }
+    OptionalExtensions optionalExtensions(vk, physicalDeviceHandle);
 
     /* The one extension that is not a choice: a device advertising VK_KHR_portability_subset
        is invalid to create without it enabled, so a portability implementation is refused at
@@ -889,39 +945,44 @@ bool VSVulkanDevice::create(int physicalDeviceIndex, bool enableValidation, std:
     const char *portabilitySubsetName = "VK_KHR_portability_subset";
     const bool portabilitySubset = deviceExtensionAvailable(vk, physicalDeviceHandle, portabilitySubsetName);
 
-    /* Sized for every optional extension that can be pushed below, not for how many usually
-       coexist: undersizing this the day another push is added would be a stack overwrite, not
-       an error. */
-    const char *enabledExtensions[6];
-    uint32_t enabledExtensionCount = 0;
-    if (exportType)
-        enabledExtensions[enabledExtensionCount++] = exportExtensionName;
-    if (semaphoreExportType)
-        enabledExtensions[enabledExtensionCount++] = semExportExtensionName;
-    if (atomicFloatEnabled)
-        enabledExtensions[enabledExtensionCount++] = VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME;
-    if (atomicFloat2Enabled)
-        enabledExtensions[enabledExtensionCount++] = VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME;
-    if (pipelineExecutableEnabled)
-        enabledExtensions[enabledExtensionCount++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
-    if (portabilitySubset)
-        enabledExtensions[enabledExtensionCount++] = portabilitySubsetName;
+    for (;;) {
+        extensionNames.clear();
+        if (exportType)
+            extensionNames.push_back(exportExtensionName);
+        if (semaphoreExportType)
+            extensionNames.push_back(semExportExtensionName);
+        if (portabilitySubset)
+            extensionNames.push_back(portabilitySubsetName);
+        optionalExtensions.addNames(extensionNames);
+        enabled.f14.pNext = optionalExtensions.chainFeatures();
 
-    VkDeviceCreateInfo deviceCreate = {};
-    deviceCreate.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    deviceCreate.pNext = &enabled.f2;
-    deviceCreate.queueCreateInfoCount = queueCreateCount;
-    deviceCreate.pQueueCreateInfos = queueCreate;
-    deviceCreate.enabledExtensionCount = enabledExtensionCount;
-    deviceCreate.ppEnabledExtensionNames = enabledExtensionCount ? enabledExtensions : nullptr;
+        VkDeviceCreateInfo deviceCreate = {};
+        deviceCreate.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        deviceCreate.pNext = &enabled.f2;
+        deviceCreate.queueCreateInfoCount = queueCreateCount;
+        deviceCreate.pQueueCreateInfos = queueCreate;
+        deviceCreate.enabledExtensionCount = static_cast<uint32_t>(extensionNames.size());
+        deviceCreate.ppEnabledExtensionNames = extensionNames.empty() ? nullptr : extensionNames.data();
 
-    res = vk.vkCreateDevice(physicalDeviceHandle, &deviceCreate, nullptr, &deviceHandle);
-    if (res != VK_SUCCESS) {
-        errorMessage = "vkCreateDevice failed (VkResult " + std::to_string(res) + ")";
-        deviceHandle = VK_NULL_HANDLE;
-        teardown();
-        return false;
+        res = vk.vkCreateDevice(physicalDeviceHandle, &deviceCreate, nullptr, &deviceHandle);
+        if (res == VK_SUCCESS)
+            break;
+
+        /* Some drivers offer an extension and then can't create a device with it. Going without it
+           beats having no GPU, so the extensions are given up one at a time. That can't help
+           against the errors named here, which have other causes. */
+        const bool otherCause = res == VK_ERROR_OUT_OF_HOST_MEMORY || res == VK_ERROR_OUT_OF_DEVICE_MEMORY
+            || res == VK_ERROR_TOO_MANY_OBJECTS || res == VK_ERROR_DEVICE_LOST;
+        const char *givenUp = otherCause ? nullptr : optionalExtensions.dropLast();
+        if (!givenUp) {
+            errorMessage = "vkCreateDevice failed (VkResult " + std::to_string(res) + ")";
+            deviceHandle = VK_NULL_HANDLE;
+            teardown();
+            return false;
+        }
+        givenUpExtensionNames.insert(givenUpExtensionNames.begin(), givenUp);
     }
+    extensionNames.push_back(nullptr);
 
     if (!loader.loadDevice(deviceHandle, errorMessage)) {
         teardown();

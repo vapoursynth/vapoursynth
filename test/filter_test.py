@@ -267,6 +267,25 @@ class KernelRegressionTests(unittest.TestCase):
             self.assertGreaterEqual(int(recreated) - int(released), 2 * MiB, result.stdout)
 
 
+@unittest.skipUnless(HAVE_GPU, "no usable Vulkan device")
+class VulkanDeviceInfoTests(unittest.TestCase):
+    def test_vendor_and_enabled_extensions(self):
+        info = vs.core.vulkan_device_info
+        self.assertGreater(info["vendor_id"], 0)
+        extensions = info["extensions"]
+        self.assertIsInstance(extensions, tuple)
+        for name in extensions:
+            self.assertRegex(name, r"^VK_[A-Z]+_[a-zA-Z0-9_]+$")
+        self.assertEqual(len(set(extensions)), len(extensions))
+        # an extension is only enabled together with the one it builds on
+        for name, needed in (("VK_EXT_shader_atomic_float2", "VK_EXT_shader_atomic_float"),
+                             ("VK_EXT_cooperative_matrix_maintenance1", "VK_KHR_cooperative_matrix"),
+                             ("VK_NV_cooperative_matrix2", "VK_KHR_cooperative_matrix"),
+                             ("VK_NV_cooperative_matrix_decode_vector", "VK_NV_cooperative_matrix2")):
+            if name in extensions:
+                self.assertIn(needed, extensions)
+
+
 class FramePoolTests(unittest.TestCase):
     """The framebuffer pool: buffers above the pool threshold are banked by size and handed back
     out. A buffer given to two live frames at once, or one shorter than the frame that got it,

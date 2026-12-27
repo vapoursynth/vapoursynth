@@ -2176,6 +2176,12 @@ bool VSCore::createVulkanDeviceLocked(int deviceIndex, std::string &deviceLine, 
             driverPart += std::string(" ") + named->driverInfo();
         driverPart += ")";
     }
+    if (!named->givenUpExtensions().empty()) {
+        std::string givenUp;
+        for (const char *name : named->givenUpExtensions())
+            givenUp += (givenUp.empty() ? "" : ", ") + std::string(name);
+        limitInfo += ", without " + givenUp + " since the driver can't create a device with every extension it offers";
+    }
     deviceLine = "Vulkan device: " + std::string(named->properties().deviceName) + driverPart + ", " + limitInfo;
     return true;
 }

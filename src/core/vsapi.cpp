@@ -1294,6 +1294,26 @@ static int VS_CC vkGetVulkanCoreInfo(VSCore *core, VSVulkanCoreInfo *info, char 
     return 0;
 }
 
+static int VS_CC vkIsVulkanExtensionEnabled(VSCore *core, const char *name) VS_NOEXCEPT {
+    assert(core && name);
+    std::string err;
+    VSVulkanDevice *dev = core->vulkanDevice(err);
+    return dev && dev->extensionEnabled(name);
+}
+
+static const char *const *VS_CC vkGetVulkanExtensions(VSCore *core, int *numExtensions, char *errorMessage, int errorMessageSize) VS_NOEXCEPT {
+    assert(core);
+    std::string err;
+    VSVulkanDevice *dev = core->vulkanDevice(err);
+    if (numExtensions)
+        *numExtensions = dev ? static_cast<int>(dev->enabledExtensions().size()) - 1 : 0; /* not the null */
+    if (!dev) {
+        copyVulkanError(err, errorMessage, errorMessageSize);
+        return nullptr;
+    }
+    return dev->enabledExtensions().data();
+}
+
 static int64_t VS_CC vkSetMaxVRAMUse(int64_t bytes, VSCore *core) VS_NOEXCEPT {
     assert(core);
     if (bytes <= 0)
@@ -2094,7 +2114,10 @@ const VSVULKANAPI vs_internal_vsvulkanapi = {
     .exportGPUPlane = &vkExportGPUPlane,
     .exportGPUSemaphore = &vkExportGPUSemaphore,
     .waitGPUFrame = &vkWaitGPUFrame,
-    .getExportableFrameFilter = &vkGetExportableFrameFilter
+    .getExportableFrameFilter = &vkGetExportableFrameFilter,
+
+    .isVulkanExtensionEnabled = &vkIsVulkanExtensionEnabled,
+    .getVulkanExtensions = &vkGetVulkanExtensions
 };
 
 static const VSVULKANAPI *VS_CC getVulkanAPIImpl(void) VS_NOEXCEPT {

@@ -637,23 +637,149 @@ pointers, the dynamic indexing set, push descriptors, maintenance5 module-less
 pipeline creation, timeline semaphores and synchronization2. The precise list
 lives in the VSVulkan4.h header. A few capabilities are optional and must be
 queried on the physical device: ``shaderFloat16`` (half precision arithmetic),
-``shaderInt64`` and ``shaderFloat64`` (64-bit arithmetic), the 64-bit integer
-atomics, and the float atomics of VK_EXT_shader_atomic_float and
-VK_EXT_shader_atomic_float2. The core enables each one when the device has it,
-but none is promised and none is reported back, so a kernel that wants one asks
-for itself. The two float atomic extensions are independent of each other: a
-float32 atomic add needs only VK_EXT_shader_atomic_float and its
-``shaderBufferFloat32AtomicAdd`` bit, whether or not the device offers float2.
-Everything else that is optional in Vulkan is simply absent: beyond the float
-atomic extensions, the only device extensions a core device enables are
-VK_KHR_pipeline_executable_properties where the device offers it, the
-platform's opaque handle export pair and, where the device demands it,
-VK_KHR_portability_subset — none of them reachable from a kernel, so vendor
-specific paths cannot exist on them. The first is there for tuning kernels:
-create a pipeline with ``VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR`` and
-vkGetPipelineExecutableStatisticsKHR reports what it uses, registers and local
-memory among it. Enabling the extension costs nothing, and its capture flags
-never change the compiled code.
+``shaderInt64`` and ``shaderFloat64`` (64-bit arithmetic) and the 64-bit integer
+atomics. The core enables each one when the device has it, but none is promised
+and none is reported back, so a kernel that wants one asks for itself.
+
+Optional extensions
+-------------------
+
+The core also enables these device extensions wherever the device offers them.
+They cost nothing as long as a kernel doesn't use them.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - Extension
+     - What it is for
+   * - VK_KHR_cooperative_matrix
+     - Matrix products on the matrix units of NVIDIA RTX, Radeon RX 7000 and
+       later and recent Intel GPUs
+   * - VK_EXT_cooperative_matrix_maintenance1
+     - Reductions, conversions and operations on each element of such matrices
+   * - VK_NV_cooperative_matrix2
+     - Matrices of any size and shared by a whole workgroup, NVIDIA only
+   * - VK_NV_cooperative_matrix_decode_vector
+     - Decoding several elements at a time when loading such a matrix
+   * - VK_EXT_cooperative_vector
+     - Products of a matrix and a vector per invocation, for small neural
+       networks
+   * - VK_NV_cooperative_vector
+     - The same, NVIDIA's older version with its own SPIR-V
+   * - VK_EXT_shader_replicated_composites
+     - Filling a vector, matrix or array with one value. glslang uses it for
+       ``coopvecNV<float16_t, 16>(0.0hf)`` and the like
+   * - VK_EXT_shader_long_vector
+     - Vectors of more than four components, which VK_EXT_cooperative_vector
+       needs for anything longer
+   * - VK_KHR_shader_bfloat16
+     - The bfloat16 number format
+   * - VK_EXT_shader_float8
+     - Two 8-bit floating point formats
+   * - VK_VALVE_shader_mixed_float_dot_product
+     - Dot products of half precision vectors summed in single precision, for
+       Radeon GPUs on Linux
+   * - VK_EXT_shader_atomic_float, VK_EXT_shader_atomic_float2
+     - Atomic operations on floating point numbers
+   * - VK_KHR_workgroup_memory_explicit_layout
+     - Shared memory written as one type and read as another
+   * - VK_KHR_shader_subgroup_uniform_control_flow,
+       VK_KHR_shader_maximal_reconvergence
+     - Guarantees about which invocations take part in a subgroup operation
+       after a branch
+   * - VK_KHR_pipeline_executable_properties
+     - Tuning: create a pipeline with
+       ``VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR`` and
+       vkGetPipelineExecutableStatisticsKHR reports what it uses, registers and
+       local memory among it. The capture flags never change the compiled code
+
+Ask the core whether one is enabled::
+
+   if (vkapi->isVulkanExtensionEnabled(core, "VK_KHR_cooperative_matrix")) {
+       /* create the pipeline that uses it */
+   }
+
+getVulkanExtensions returns the whole list, and so does
+``core.vulkan_device_info`` in Python. All of this needs API 4.4.
+
+Don't go by what the physical device reports instead. It tells what the driver
+offers, and some drivers can't create a device with everything they offer. The
+core then leaves out extensions until it gets one, which can include some that
+would have worked. Whether creating the pipeline works says nothing either:
+drivers accept kernels that use an extension which isn't enabled. When it is
+enabled, all of its features the physical device reports are as well, so that is
+where to look for a particular one, such as ``shaderBufferFloat32AtomicAdd`` of
+VK_EXT_shader_atomic_float.
+
+An enabled extension isn't necessarily a fast one. Radeon RX 6000 GPUs offer
+VK_KHR_cooperative_matrix on Windows without having hardware for it, and an
+ordinary kernel is faster there. Give the user the choice, or measure.
+
+compileGPUShader has GLSL syntax for all of them except two. For
+VK_EXT_cooperative_vector glslang added it after 16.7.0, the version built into
+the core, and for VK_VALVE_shader_mixed_float_dot_product there is none at all.
+There are two ways to use them anyway.
+
+The first is to compile the kernel yourself and hand the SPIR-V to
+Program::spirv. This takes a glslang that has GL_EXT_cooperative_vector, so far
+only its main branch. It doesn't help with the dot products.
+
+The second works for both and keeps the kernel in GLSL that compileGPUShader
+accepts: GL_EXT_spirv_intrinsics declares SPIR-V instructions by number. The
+numbers and operands are in the specification of the SPIR-V extension. The dot
+product is a single declaration::
+
+   #extension GL_EXT_spirv_intrinsics : require
+   #extension GL_EXT_shader_explicit_arithmetic_types : require
+
+   spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"],
+                     capabilities = [6912], id = 6916)
+   float dotAdd(f16vec2 a, f16vec2 b, float sum);
+
+Cooperative vectors take more, partly because glslang refuses vectors of more
+than four components as arguments of such functions. Passing them in structs
+gets around that. These are the declarations for ``y = weights * x + bias`` in
+half precision, with 16 inputs and 32 outputs::
+
+   #pragma use_vulkan_memory_model // glslang's own support for the extension sets it too
+   #extension GL_EXT_spirv_intrinsics : require
+   #extension GL_EXT_long_vector : require
+   #extension GL_EXT_shader_explicit_arithmetic_types : require
+
+   #define COOPVEC extensions = ["SPV_EXT_cooperative_vector"], capabilities = [5454]
+
+   // Named because glslang turns plain numbers in spirv_type into literals, not constants
+   const uint halfFloat = 0, rows = 32, columns = 16, forMultiply = 0, rowMajor = 0;
+   #define Matrix spirv_type(COOPVEC, id = 5387, halfFloat, rows, columns, forMultiply)
+
+   // The same types in SPIR-V as the vectors in the structs
+   #define Vec16 spirv_type(id = 23, float16_t, 16)
+   #define Vec32 spirv_type(id = 23, float16_t, 32)
+   struct In { vector<float16_t, 16> v; };
+   struct Out { vector<float16_t, 32> v; };
+   spirv_instruction(id = 81) Vec16 unwrap(In s, spirv_literal uint member);
+   spirv_instruction(id = 81) Vec32 unwrap(Out s, spirv_literal uint member);
+   spirv_instruction(id = 80) Out wrap(Vec32 v);
+
+   spirv_instruction(COOPVEC, id = 5450)
+   Matrix load(spirv_by_reference uint first, uint order, bool transpose, uint stride);
+   spirv_instruction(COOPVEC, id = 5452)
+   Vec32 mulAdd(Matrix m, Vec16 x, uint format, Vec32 bias);
+
+With the weights in a storage buffer of uints, eight of them to a row, the
+product is::
+
+   Matrix m = load(weights[0], rowMajor, false, 8);
+   Out y = wrap(mulAdd(m, unwrap(x, 0), halfFloat, unwrap(bias, 0)));
+
+The weights have to start at a multiple of 64 bytes, with a multiple of 16 bytes
+from one row to the next. vkGetPhysicalDeviceCooperativeVectorPropertiesEXT,
+which you get through ``getInstanceProcAddr``, lists the number formats the
+device takes.
+
+The remaining extensions are for the core's own use, the platform's opaque handle
+export pair and, where the device demands it, VK_KHR_portability_subset.
 
 Porting an existing Vulkan filter
 ---------------------------------

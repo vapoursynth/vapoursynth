@@ -1,6 +1,6 @@
 project('vulkan-headers',
     license: 'Apache-2.0 OR MIT',
-    version: '1.4.357',
+    version: '1.4.370',
 )
 
 vulkan_headers_dep = declare_dependency(

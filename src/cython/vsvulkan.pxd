@@ -20,16 +20,34 @@
 #cython: language_level=3
 
 # Only what the bindings actually touch. VSVULKANAPI carries a large surface of entry points
-# taking Vulkan handle types, none of which the bindings call, and a cdef extern struct needs
-# no more members than are used -- cython emits member accesses, never a layout. Adding a
-# member here is therefore all that a future binding needs, and nothing has to track the
-# header otherwise.
+# they never call, and a cdef extern struct needs no more members than are used -- cython emits
+# member accesses, never a layout. Adding a member here is therefore all that a future binding
+# needs, and nothing has to track the header otherwise.
 
 from libc.stdint cimport uint8_t, uint32_t, int64_t
 
 from vapoursynth cimport VSCore
 
 cdef extern from "include/VSVulkan4.h" nogil:
+    ctypedef void *VkPhysicalDevice
+
+    ctypedef enum VkStructureType:
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+
+    ctypedef struct VkPhysicalDeviceProperties:
+        uint32_t vendorID
+
+    ctypedef struct VkPhysicalDeviceProperties2:
+        VkStructureType sType
+        void *pNext
+        VkPhysicalDeviceProperties properties
+
+    ctypedef struct VSVulkanCoreHandles:
+        VkPhysicalDevice physicalDevice
+
+    ctypedef struct VSVulkanFunctions:
+        void vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *properties) nogil
+
     ctypedef struct VSVulkanCoreInfo:
         char deviceName[256]
         int64_t deviceMemory
@@ -61,3 +79,6 @@ cdef extern from "include/VSVulkan4.h" nogil:
         int setVulkanDevice(VSCore *core, int deviceIndex, char *errorMessage, int errorMessageSize) nogil
         int getVulkanCoreInfo(VSCore *core, VSVulkanCoreInfo *info, char *errorMessage, int errorMessageSize) nogil
         int64_t setMaxVRAMUse(int64_t bytes, VSCore *core) nogil
+        int getVulkanHandles(VSCore *core, VSVulkanCoreHandles *handles, char *errorMessage, int errorMessageSize) nogil
+        const VSVulkanFunctions *getVulkanFunctions(VSCore *core, char *errorMessage, int errorMessageSize) nogil
+        const char *const *getVulkanExtensions(VSCore *core, int *numExtensions, char *errorMessage, int errorMessageSize) nogil

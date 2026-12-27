@@ -26,12 +26,20 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+/* Only the core needs headers this new, to name every extension it enables; the newest of them,
+   VK_EXT_cooperative_vector, came with 1.4.370. Plugins build against VSVulkan4.h with any headers
+   for Vulkan 1.4. */
+#if VK_HEADER_VERSION < 370
+#error "Building VapourSynth needs Vulkan headers 1.4.370 or newer"
+#endif
 
 /* Prints the message and terminates: the shape VS_FATAL_ERROR has, for the contract violations
    this layer detects, without pulling the core header into the Vulkan files. */
@@ -456,6 +464,17 @@ public:
        different field, a packed number, reachable through properties() with the rest of it. */
     const char *driverName() const { return driverNameStr; }
     const char *driverInfo() const { return driverInfoStr; }
+    /* The names of the device extensions the device was created with, ending in a null. Only this
+       says what is enabled, the physical device just tells what the driver offers. */
+    const std::vector<const char *> &enabledExtensions() const { return extensionNames; }
+    /* The offered ones given up because the driver couldn't create a device with all of them. */
+    const std::vector<const char *> &givenUpExtensions() const { return givenUpExtensionNames; }
+    bool extensionEnabled(const char *name) const {
+        for (const char *enabledName : extensionNames)
+            if (enabledName && !std::strcmp(enabledName, name))
+                return true;
+        return false;
+    }
     const VkPhysicalDeviceMemoryProperties &memoryProperties() const { return memProps; }
 
     VSVulkanQueue &computeQueue() { return computeQ; }
@@ -862,6 +881,8 @@ private:
     VkDevice deviceHandle = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties props = {};
+    std::vector<const char *> extensionNames;
+    std::vector<const char *> givenUpExtensionNames;
     char driverNameStr[VK_MAX_DRIVER_NAME_SIZE] = {};
     char driverInfoStr[VK_MAX_DRIVER_INFO_SIZE] = {};
     /* See queueIdleBeforePoolDestroy; set from the driver ID in create. */

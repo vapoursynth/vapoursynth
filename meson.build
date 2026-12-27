@@ -279,6 +279,14 @@ endif
 # directory on Windows — and the pinned header only subproject fills in otherwise, so no build
 # host has to install anything for a declaration-only dependency.
 #
+# The core names every extension it enables, the newest of them from 1.4.370, and doesn't build
+# with older headers (see vsvulkan.h). Those count as missing here, so that the subproject takes
+# over instead.
+vulkan_headers_check = '''#include <vulkan/vulkan_core.h>
+#if VK_HEADER_VERSION < 370
+#error "Vulkan headers older than 1.4.370"
+#endif
+'''
 vulkan_headers = dependency('vulkan', required: false)
 if vulkan_headers.found()
     vulkan_headers = vulkan_headers.partial_dependency(compile_args: true, includes: true)
@@ -288,10 +296,10 @@ elif is_win
         vulkan_headers = declare_dependency(include_directories: include_directories(vulkan_sdk / 'Include', is_system: true))
     endif
 endif
-if not cxx.has_header('vulkan/vulkan_core.h', dependencies: vulkan_headers)
+if not cxx.compiles(vulkan_headers_check, dependencies: vulkan_headers, name: 'Vulkan headers 1.4.370 or newer')
     vulkan_headers = subproject('vulkan-headers').get_variable('vulkan_headers_dep')
-    if not cxx.has_header('vulkan/vulkan_core.h', dependencies: vulkan_headers)
-        error('Vulkan headers not found and the bundled fallback did not provide them. Install the vulkan-headers package or set VULKAN_SDK on Windows; no Vulkan runtime or driver is needed at build or load time.')
+    if not cxx.compiles(vulkan_headers_check, dependencies: vulkan_headers, name: 'bundled Vulkan headers 1.4.370 or newer')
+        error('Vulkan headers 1.4.370 or newer not found and the bundled fallback did not provide them. Run "meson subprojects update" if it was fetched for an older version, install a current vulkan-headers package or set VULKAN_SDK on Windows; no Vulkan runtime or driver is needed at build or load time.')
     endif
 endif
 

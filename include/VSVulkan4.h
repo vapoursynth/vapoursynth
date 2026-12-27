@@ -19,15 +19,12 @@
 */
 
 /* The GPU side of the API, obtained through VSAPI::getVulkanAPI. It has no version of its own and
- * grows with the core API instead, so there is nothing to negotiate and the call cannot fail. It
- * is also organised for reading rather than for offsets: a new entry point goes with the ones it
- * belongs to, which moves every pointer after it, so everything built against this header is
- * rebuilt when it changes -- the same lockstep the core API already asks for. Nothing warns about
- * getting that wrong, because nothing can: a plugin left over from an older header still links and
- * still runs, and simply calls the neighbouring function. It
- * is deliberately a raw exposure: the core hands out its Vulkan handles and per plane buffers, and
- * a GPU filter brings its own pipelines, command buffers and synchronization on top of them. The
- * contract in short:
+ * grows with the core API instead, so there is nothing to negotiate and the call cannot fail.
+ * Plugins built for an older API version run on a newer core without being rebuilt. So whatever
+ * a new version adds to VSVULKANAPI or VSVulkanFunctions goes at their end, and a struct the
+ * plugin provides for the core to fill in never grows. It is deliberately a raw exposure: the
+ * core hands out its Vulkan handles and per plane buffers, and a GPU filter brings its own
+ * pipelines, command buffers and synchronization on top of them. The contract in short:
  *
  * - Resolve every entry point through getInstanceProcAddr/vkGetDeviceProcAddr from the handles;
  *   nothing is linked.
@@ -299,12 +296,9 @@ typedef struct VSVulkanCoreHandles {
 } VSVulkanCoreHandles;
 
 /* The device feature baseline. The core creates every device itself: Vulkan 1.4 with exactly
- * the features below, and no extensions but the platform's opaque memory and semaphore handle
- * export (VK_KHR_external_memory/_semaphore_win32 or _fd) where available,
- * VK_KHR_portability_subset where the device demands it, and the two float atomic extensions and
- * VK_KHR_pipeline_executable_properties described at the end of this comment. Every REQUIRED
- * entry is mandatory for a conformant 1.4 implementation. Sharing frames with another device or
- * API goes through exportGPUPlane, not device sharing.
+ * the features and extensions below. Every REQUIRED entry is mandatory for a conformant 1.4
+ * implementation. Sharing frames with another device or API goes through exportGPUPlane, not
+ * device sharing.
  *
  *   required (VkPhysicalDeviceFeatures): shaderInt16, shaderImageGatherExtended,
  *     shaderStorageImageExtendedFormats, shaderUniformBufferArrayDynamicIndexing,
@@ -326,21 +320,41 @@ typedef struct VSVulkanCoreHandles {
  *     shaderFloat64 (Features), shaderBufferInt64Atomics and shaderSharedInt64Atomics
  *     (Vulkan12Features) -- query the physical device to find out whether you got them
  *
- * Three more extensions are enabled beyond the handle export pair, under the same policy the
- * optional features above follow: VK_EXT_shader_atomic_float whenever the device offers it, and
- * VK_EXT_shader_atomic_float2 in addition whenever it offers that too, each with exactly the
- * feature bits the device reports. The two are independent: the first never waits for the
- * second, so shaderBufferFloat32AtomicAdd, say, needs only VK_EXT_shader_atomic_float and that
- * bit. VK_KHR_pipeline_executable_properties is enabled whenever offered as well, for tuning
- * kernels: create a pipeline with VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR and read its
- * register and memory use back with vkGetPipelineExecutableStatisticsKHR. Enabling it costs
- * nothing, and its capture flags cost compile time at most, never changing the compiled code.
- * That guarantee is the availability contract -- Vulkan cannot ask a created device what
- * was enabled, so enable-whatever-is-reported is what makes the physical device's own queries
- * authoritative. Check presence with vkEnumerateDeviceExtensionProperties and the bits with
- * vkGetPhysicalDeviceFeatures2; what they report is what is live. Resolve any extension entry
- * points you need yourself through the handles' getInstanceProcAddr -- the function table below
- * stays core 1.4 plus debug utils by design. */
+ * Extensions, each enabled whenever the device offers it. Cores from before API 4.4 only enable
+ * the float atomics, the core's own and, from R82 on, VK_KHR_pipeline_executable_properties.
+ *
+ *   matrices and vectors, for neural networks above all: VK_KHR_cooperative_matrix,
+ *     VK_EXT_cooperative_matrix_maintenance1, VK_NV_cooperative_matrix2,
+ *     VK_NV_cooperative_matrix_decode_vector, VK_EXT_cooperative_vector,
+ *     VK_NV_cooperative_vector, VK_EXT_shader_replicated_composites (which glslang uses to fill
+ *     a VK_NV_cooperative_vector vector with one value), VK_EXT_shader_long_vector (which
+ *     VK_EXT_cooperative_vector needs for more than four components)
+ *   number formats: VK_KHR_shader_bfloat16, VK_EXT_shader_float8 and
+ *     VK_VALVE_shader_mixed_float_dot_product, whose dot products sum halves in floats
+ *   float atomics: VK_EXT_shader_atomic_float, VK_EXT_shader_atomic_float2
+ *   shared memory and control flow: VK_KHR_workgroup_memory_explicit_layout,
+ *     VK_KHR_shader_subgroup_uniform_control_flow, VK_KHR_shader_maximal_reconvergence
+ *   tuning: VK_KHR_pipeline_executable_properties. Create a pipeline with
+ *     VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR and read its register and memory use back with
+ *     vkGetPipelineExecutableStatisticsKHR. The capture flags cost compile time at most, never
+ *     changing the compiled code.
+ *   the core's own use: the platform's opaque memory and semaphore handle export
+ *     (VK_KHR_external_memory/_semaphore_win32 or _fd), and VK_KHR_portability_subset where the
+ *     device demands it
+ *
+ * Ask the core which of them are enabled, with isVulkanExtensionEnabled or getVulkanExtensions,
+ * and not the physical device. That one tells what the driver offers, but some drivers can't
+ * create a device with everything they offer. The core then leaves out extensions until it gets
+ * one, which can include some that would have worked. Trying an extension out proves nothing
+ * either, as drivers accept kernels using one that isn't enabled.
+ * With an extension enabled, so is every feature of it that vkGetPhysicalDeviceFeatures2 reports,
+ * and only those, which is how to find out about shaderBufferFloat32AtomicAdd, say.
+ *
+ * Enabled doesn't mean fast. Radeon RX 6000 cards have VK_KHR_cooperative_matrix on Windows but no
+ * hardware for it, and an ordinary kernel is faster there, so let the user choose or measure.
+ *
+ * Resolve any extension entry points you need yourself through the handles' getInstanceProcAddr --
+ * the function table below stays core 1.4 plus debug utils by design. */
 
 /* One GPU resident plane: a linear pitched storage buffer laid out exactly like the equivalent
  * CPU plane, so getStride and the frame dimension functions apply unchanged. */
@@ -1022,6 +1036,23 @@ struct VSVULKANAPI {
        preparing takes one of the core's. */
     const VSFrame *(VS_CC *getExportableFrameFilter)(int n, VSNode *node, VSFrameContext *frameCtx,
         char *errorMessage, int errorMessageSize) VS_NOEXCEPT;
+
+#if VAPOURSYNTH_API_MINOR >= 4
+    /* ---- Enabled extensions, added in API 4.4 ---- */
+
+    /* Nonzero when the core's device has the device extension with this name enabled, such as
+       "VK_KHR_cooperative_matrix". The feature baseline above lists the ones the core enables and
+       says what you can rely on when it did. Zero when there is no device, and for an extension
+       that became part of Vulkan itself, which doesn't need enabling. Not everything such an
+       extension added has to be there: shaderFloat16 and the baseline's other optional features
+       depend on the device. Brings the device up on first call. */
+    int (VS_CC *isVulkanExtensionEnabled)(VSCore *core, const char *name) VS_NOEXCEPT;
+    /* The names of all enabled device extensions, the form in which libraries that take over an
+       existing device ask for them. A NULL follows the last one, and their number goes in
+       numExtensions unless that is NULL. The array belongs to the core and stays valid for its
+       lifetime. Brings the device up on first call. */
+    const char *const *(VS_CC *getVulkanExtensions)(VSCore *core, int *numExtensions, char *errorMessage, int errorMessageSize) VS_NOEXCEPT;
+#endif
 };
 
 #endif
