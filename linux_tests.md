@@ -384,17 +384,18 @@ ninja -C build-lockorder install
 ./check_lock_order.sh "$PWD/../inst-lockorder"
 ```
 
-It drives both suites, with and without forced staging, and the five non-destructive probes, merges
-every edge reported, and **fails** on an edge not in `lock_order_expected.txt`, on any pair seen in
-both orders, on anything held at one of the four plugin boundaries, and on any workload timing out.
-An expected edge a run does not reach is a coverage note rather than a failure.
+It drives both suites, with and without forced staging, and the probes and fuzzers that keep to the
+rules, merges every edge reported, and **fails** on an edge not in `lock_order_expected.txt`, on any
+pair seen in both orders, on anything held at one of the boundaries `lockorder.h` names, on a wait
+for the GPU under the thread pool's lock, and on any workload timing out. An expected edge a run does
+not reach is a coverage note rather than a failure.
 
 Adding a line to `lock_order_expected.txt` is the point at which someone has to say why a new edge
 is safe. That is the whole purpose: the graph changes silently otherwise.
 
 Three properties it was checked for, because a gate that cannot fail is worse than none:
 
-  * against the instrumented build it reports the seven documented edges and passes;
+  * against the instrumented build it reports the documented edges and passes;
   * against an ordinary build it **refuses to run** rather than passing vacuously -- with no
     instrumentation there are no reports, hence no unexpected edges, hence a meaningless green;
   * with an edge removed from the expected list it fails and names it.
@@ -403,7 +404,7 @@ Three properties it was checked for, because a gate that cannot fail is worse th
 
 **CI**: `.github/workflows/lockorder.yml`, on demand and weekly rather than per push -- it needs its
 own build and the question changes on the timescale of months. A GitHub runner has no GPU, so it
-reaches only the cache and allocator edges; the GPU half of the graph needs a machine with a Vulkan
+reaches only the thread pool and cache edges; the GPU half of the graph needs a machine with a Vulkan
 device. The gate prints which expected edges a run did not reach, so a green there is labelled as
 the partial result it is.
 

@@ -330,6 +330,13 @@ static void realInit() VS_NOEXCEPT {
         extendedErrorMessage = "Failed to import the VapourSynth Python module" + (reason.empty() ? std::string(".") : ": " + reason);
         return;
     }
+    // everything below asks for this version and relies on getting it
+    if (!vpy4_getVSAPI(VAPOURSYNTH_API_VERSION)) {
+        p_PyEval_SaveThread();
+        FREE_LIBRARY(libraryHandle);
+        extendedErrorMessage = "The VapourSynth Python module is older than this VSScript library, which needs API R" + std::to_string(VAPOURSYNTH_API_MAJOR) + "." + std::to_string(VAPOURSYNTH_API_MINOR) + ". Install the same version of both.";
+        return;
+    }
     if (vpy4_initVSScript()) {
         std::string reason = pendingPythonError();
         p_PyEval_SaveThread();

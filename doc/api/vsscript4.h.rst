@@ -146,9 +146,9 @@ getVSScriptAPILastError
 .. c:function:: const char *getVSScriptAPILastError()
 
     Returns why getVSScriptAPI_ returned NULL, or NULL if it never has. A failure to initialize --
-    Python or the vapoursynth module could not be found or loaded -- is reported in preference to an
-    unsupported *version*, and is permanent for the process since initialization is only attempted once.
-    The string belongs to the library and stays valid.
+    Python or the vapoursynth module could not be found or loaded, or the module is older than this
+    library -- is reported in preference to an unsupported *version*, and is permanent for the process
+    since initialization is only attempted once. The string belongs to the library and stays valid.
 
     Added in VSSCRIPT_API_MINOR 3.
 

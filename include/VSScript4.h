@@ -154,8 +154,9 @@ VS_API(const VSSCRIPTAPI *) getVSScriptAPI(int version) VS_NOEXCEPT;
 
 /*
 * Returns why getVSScriptAPI() returned NULL, or NULL if it never has. A failure to initialize (Python or the vapoursynth
-* module could not be found or loaded) is reported in preference to an unsupported version, and is permanent for the process
-* since initialization is only attempted once. The string belongs to the library and stays valid.
+* module could not be found or loaded, or the module is older than this library) is reported in preference to an unsupported
+* version, and is permanent for the process since initialization is only attempted once. The string belongs to the library
+* and stays valid.
 */
 #if VSSCRIPT_API_MINOR >= 3
 VS_API(const char *) getVSScriptAPILastError() VS_NOEXCEPT;

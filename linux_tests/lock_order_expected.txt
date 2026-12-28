@@ -1,7 +1,7 @@
 # The lock graph from section 2 of ../src/core/vsvulkanexec_protocol.md, as observed by the
 # instrumentation in src/core/lockorder.{h,cpp}. check_lock_order.sh fails on any edge NOT in
-# this list, on any pair seen in both orders, and on anything held at one of the four plugin
-# boundaries.
+# this list, on any pair seen in both orders, on anything held at one of the boundaries lockorder.h
+# names, and on a wait for the GPU under taskLock.
 #
 # An edge here that is NOT observed is only a coverage note, not a failure: which edges a run
 # reaches depends on the workload and on whether the machine has a GPU at all.
@@ -10,10 +10,16 @@
 # which L16 showed deadlocks a handler that re-enters the core. It is logged after the guard now,
 # and this gate is what notices if that regresses.
 #
+# taskLock -> cacheMutex is a worker looking for a cached frame. The other two of taskLock's are the
+# pipeline flush, which runs under memory pressure and only once every worker is idle.
+#
 # Adding a line to this file is the point at which someone has to say why a new edge is safe.
 cacheLock -> allocatorMutex
 cacheLock -> cacheMutex
 cacheMutex -> allocatorMutex
 execPoolsMutex -> claimMutex
 flushMutex -> queueLock
+taskLock -> allocatorMutex
+taskLock -> cacheLock
+taskLock -> cacheMutex
 vulkanDeviceLock -> execPoolsMutex

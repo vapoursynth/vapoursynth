@@ -781,12 +781,16 @@ int isVulkanExtensionEnabled(VSCore \*core, const char \*name)
    vkGetPhysicalDeviceFeatures2 reports.
 
    Returns 0 when there is no usable device, and for an extension that became
-   part of Vulkan itself, which doesn't need enabling. What it added may still be
-   optional, though: VK_KHR_push_descriptor is always there, but
+   part of Vulkan itself, which doesn't need enabling. Of what such an extension
+   added the core only enables the features in its baseline, which
+   :doc:`../gpufilters` describes. VK_KHR_push_descriptor is always there, while
    ``shaderFloat16`` of VK_KHR_shader_float16_int8 depends on the device. The
    core enables that feature, ``shaderInt64``, ``shaderFloat64``,
    ``shaderBufferInt64Atomics`` and ``shaderSharedInt64Atomics`` whenever the
    device has them, so vkGetPhysicalDeviceFeatures2 tells whether you got them.
+   It doesn't for features outside the baseline: ``runtimeDescriptorArray`` of
+   VK_EXT_descriptor_indexing, for example, is never enabled, even on a device
+   that reports it.
 
    Brings the device up on first call.
 

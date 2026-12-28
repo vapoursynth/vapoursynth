@@ -588,7 +588,7 @@ Classes and Functions
 
       Like the inspection API it needs the core the module was built for.
 
-      Added: R83
+      Added: R84
 
    .. py:method:: tiled_plan(n = 0)
 
@@ -604,7 +604,7 @@ Classes and Functions
       it works whether the core was created with graph inspection enabled or
       not, and its reasons may change along with the planner.
 
-      Added: R83
+      Added: R84
 
 .. py:class:: TiledPlan
 
@@ -640,7 +640,8 @@ Classes and Functions
       height when *node* runs alone, -1 when its size varies, which makes the
       plane whole at the size of each frame, and 0 for a plane shared with a
       requested frame. *ring_bytes* is the bytes of the rows kept between the
-      filters.
+      filters. Empty when the format of *node* varies, as its frames then
+      differ in how many planes they have.
 
    .. py:method:: reason(node, frame=None)
 

@@ -1,4 +1,4 @@
-r83:
+r84:
 added tiled filters (api 4.4, createtiledvideofilter), chains of them now run together in bands of rows that stay in the cpu cache instead of passing whole frames through memory, 8 inverts in a row at 4k are about 7x faster
 invert, invertmask, limiter, binarize, binarizemask, levels, lut, lut2, expr, merge, makediff, mergediff, maskedmerge, the 3x3 filters (convolution, minimum, maximum, median, deflate, inflate, prewitt, sobel) and the horizontal, vertical and separable convolutions are now tiled filters
 fliphorizontal, flipvertical and turn180 are now tiled filters as well, flipvertical and turn180 read every row of their input so it comes as a whole frame, but what reads them runs together with them
@@ -8,7 +8,7 @@ a maskedmerge or premultiply mask that is a single field (_Field) with top or bo
 tiled filters declare a window for every input and output plane instead of halos (api 4.4, vstilewindow and vstileinput): which plane of the input writing the plane reads and which of its rows, by an offset and a rate, so inputs can have other sizes than the output and a mask the size of the luma plane can serve every plane
 separatefields and doubleweave are now tiled filters reading their input at two rows for one and half a row for one, and the core's cheap tiled filters (copies, point operations and 3x3 kernels) and frame and plane maps now run together with every tree reading them, computed again instead of read from a cache where other frames or consumers read them too, so the usual reinterlacing chain of separatefields, selectevery, doubleweave and selectevery runs as one tree, 2x faster on its own and 5-9x between chains of tiled filters, and filtering fields and weaving them back 2-6x
 crop, cropabs, croprel, addborders, stackvertical and stackhorizontal are now tiled filters and run together with the tiled filters around them, computing only the rows something reads, which made them about 3x faster between chains of inverts at 4k and a chain of convolutions with all four in it about 7x
-plugins now select the api version with one number, VS_USE_API_MINOR (3 for api 4.3), and VSSCRIPT_USE_API_MINOR for vsscript, instead of a macro per version; VS_USE_API_41 to _43, VSSCRIPT_USE_API_42 to _44 and the _LATEST_ macros keep working, while a version the headers don't describe, both ways at once or VS_GRAPH_API with an older version than the newest are now compile errors, and VSConstants4.h follows the same choice
+plugins now select the api version with one number, VS_USE_API_MINOR (3 for api 4.3), and VSSCRIPT_USE_API_MINOR for vsscript, instead of a macro per version; VS_USE_API_41 to _43, VSSCRIPT_USE_API_42 to _44 and the _LATEST_ macros keep working, while a version the headers don't describe, both ways at once or VS_GRAPH_API with api 4.2 or 4.3 are now compile errors, and VSConstants4.h follows the same choice
 a tiled filter that several tiled filters running together read now runs together with them as well, its rows computed once for all of them instead of a whole frame for its cache, which is what most masking and sharpening graphs look like
 added frame maps (api 4.4, createframemapvideofilter) for filters that only pick frames or change frame properties, tiled filters see through them so that trim, splice, interleave, selectevery, reverse, loop, duplicateframes, deleteframes, freezeframes, assumefps, setframeprop, setframeprops, removeframeprops and setfieldbased no longer keep the filters around them from running together
 added plane maps (api 4.4, createplanemapvideofilter) for filters that only move planes, tiled filters see through shuffleplanes, splitplanes and copyframeprops so that splitting a clip into planes, processing them and joining them again runs together with what follows, and the clip copyframeprops takes properties from is never computed when a tiled filter makes it
@@ -19,6 +19,11 @@ gpu filters can now ask which vulkan device extensions are enabled (api 4.4, isv
 many more vulkan extensions are now enabled when the device offers them, mostly for matrix and machine learning kernels: cooperative matrix and vector (the khr, ext and nv versions), long vectors, replicated composites, bfloat16, float8, mixed float dot products, explicit workgroup memory layouts, subgroup uniform control flow and maximal reconvergence
 when a driver can't create a device with a vulkan extension it offers the extension is left out instead of having no gpu at all
 building now needs vulkan headers 1.4.370 or later, meson fetches them when the installed ones are older, and glslang was updated to 16.7.0
+fixed boxblur blurring a one plane clip whatever planes said, it now leaves the plane alone when planes leaves it out, as it already did for clips with more planes and on the gpu
+fixed ccfenableframerefdebug listing frames that were still being allocated as empty lines
+fixed another case of all threads waiting for the gpu, when a cached gpu resident frame was returned and released before the gpu was done with it
+
+r83:
 fixed many gpu resize issues and it should now match cpu resize much better in accepted and rejected options/frame properties
 fixed vsscript not finding its configuration when loaded through a symlink, such as the libvapoursynth-script.so some distributions install
 fixed bob doubling _SARNum/_SARDen, the frames it makes now keep the pixel aspect of the frames their fields came from
@@ -26,7 +31,6 @@ fixed bob keeping the _Field of the field each frame was made from, which made a
 fixed resize converting the transfer or primaries of a gray frame without a matrix once a frame of the clip that has one was resized, it now fails as it does on its own, with the same error on the gpu
 fixed resize dropping the last row of a field based frame of odd height, it is now an error instead
 fixed linking on 32-bit targets without 8 byte atomic instructions, such as 32-bit powerpc, libatomic is now linked when the 64-bit atomics need it
-fixed boxblur blurring a one plane clip whatever planes said, it now leaves the plane alone when planes leaves it out, as it already did for clips with more planes and on the gpu
 fixed all threads waiting for the gpu whenever a gpu resident frame was released before the gpu was done with it, which slowed down scripts mixing cpu and gpu filters, most noticeably in vspipe without an output
 fixed splitplanes terminating the whole process when passed a clip with varying dimensions and never freeing a clip it refused because of varying format
 

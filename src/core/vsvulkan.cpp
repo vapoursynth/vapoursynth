@@ -1245,6 +1245,7 @@ void VSVulkanDevice::removeExportableTimeline(VkSemaphore semaphore) {
 bool VSVulkanDevice::waitTimelines(const VkSemaphore *semaphores, const uint64_t *values, uint32_t count) {
     if (!count)
         return true;
+    VS_LOCK_GPU_WAIT();
     if (deviceLost())
         return false;
     VkSemaphoreWaitInfo waitInfo = {};

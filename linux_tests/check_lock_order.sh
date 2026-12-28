@@ -8,10 +8,10 @@
 #       --force-fallback-for=zimg -Dcpp_args=-DVS_LOCK_ORDER_CHECK -Dc_args=-DVS_LOCK_ORDER_CHECK
 #   ninja -C build-lockorder install
 #
-# Fails on an edge not in lock_order_expected.txt, on any pair seen in both orders, and on
-# anything held at one of the four plugin boundaries. An expected edge that is not observed is
-# reported but does not fail: coverage depends on the workload, and on a machine with no GPU
-# only the cache and allocator edges can appear at all.
+# Fails on an edge not in lock_order_expected.txt, on any pair seen in both orders, on anything
+# held at one of the boundaries lockorder.h names, and on a wait for the GPU under taskLock. An
+# expected edge that is not observed is reported but does not fail: coverage depends on the
+# workload, and on a machine with no GPU only the thread pool and cache edges can appear at all.
 set -u
 
 # Every workload is bounded. This runs unattended in CI, and the whole subject here is deadlock:
@@ -65,7 +65,9 @@ for mode in default staging; do
         timedout=1
     fi
 done
-for p in lo_coverage queueorder_probe timelinewait_probe freecore_probe gpu_stress api_fuzz; do
+# Not queueorder_probe, which allocates inside the lockVulkanQueue bracket on purpose: the bracket is
+# tracked as the queue lock it holds, so that shows up as the edges a plugin may not make.
+for p in lo_coverage timelinewait_probe freecore_probe gpu_stress api_fuzz tiled_fuzz; do
     if [ -x "$HERE/bin/$p" ]; then
         timeout "$PROBE_TIMEOUT" "$HERE/bin/$p" > "$WORK/probe_$p.log" 2>&1
         rc=$?
@@ -109,7 +111,7 @@ fi
 
 if grep -hq "BOUNDARY VIOLATION" "$WORK"/*.log 2>/dev/null; then
     echo
-    echo "FAIL: a core lock was held across a plugin boundary:"
+    echo "FAIL: a core lock was held where none may be:"
     grep -h "BOUNDARY VIOLATION" "$WORK"/*.log | sort -u | sed 's/^/  /'
     fails=$((fails + 1))
 fi

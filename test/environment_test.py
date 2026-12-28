@@ -586,6 +586,7 @@ class EnvironmentTest(unittest.TestCase):
                     core = vs.core.core
                     clip = core.std.BlankClip(width=16, height=16, length=2)
                     clip = core.std.ModifyFrame(clip, clip, modify_func)
+                    tiled = core.std.Invert(clip)
                     fut = clip.get_frame_async(0)
 
                 thread.start()
@@ -603,6 +604,11 @@ class EnvironmentTest(unittest.TestCase):
                 self.assertIsInstance(clip.get_frame_async(1).exception(timeout=10), vs.Error)
                 with self.assertRaisesRegex(vs.Error, "being destroyed"):
                     clip.get_frame(1)
+                # these use the node without the GIL as well, so teardown has to know of them too
+                with self.assertRaisesRegex(vs.Error, "being destroyed"):
+                    tiled.tiled_plan()
+                with self.assertRaisesRegex(vs.Error, "being destroyed"):
+                    tiled.unit_members
 
             self.assertIsInstance(fut.result(), vs.VideoFrame)
 

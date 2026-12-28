@@ -20,6 +20,7 @@
 
 #include "vscore.h"
 #include "cpufeatures.h"
+#include "lockorder.h"
 #include "VSHelper4.h"
 #include "vstiled.h"
 #include "vsvulkanframe.h"
@@ -1335,14 +1336,17 @@ static void VS_CC vkLockVulkanQueue(VSCore *core, int queue) VS_NOEXCEPT {
     if (!dev)
         return;
     (queue == vqTransfer ? dev->transferQueue() : dev->computeQueue()).lock();
+    VS_LOCK_ACQUIRED(vsLockQueue);
 }
 
 static void VS_CC vkUnlockVulkanQueue(VSCore *core, int queue) VS_NOEXCEPT {
     assert(core);
-    std::string err;
-    VSVulkanDevice *dev = core->vulkanDevice(err);
+    /* Not vulkanDevice(), which takes vulkanDeviceLock: the queue is still locked here, and that
+       lock is a leaf (I28). */
+    VSVulkanDevice *dev = core->vulkanDeviceIfUp();
     if (!dev)
         return;
+    VS_LOCK_RELEASING(vsLockQueue);
     (queue == vqTransfer ? dev->transferQueue() : dev->computeQueue()).unlock();
 }
 

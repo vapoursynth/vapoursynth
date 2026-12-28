@@ -2,6 +2,7 @@
 
 #ifdef VS_LOCK_ORDER_CHECK
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -14,7 +15,7 @@
 static const char *const lockNames[vsLockCount] = {
     "vulkanDeviceLock", "execPoolsMutex", "claimMutex", "queueLock",
     "flushMutex", "allocatorMutex", "cacheLock", "cacheMutex", "logMutex", "handOffMutex",
-    "unitMutex"
+    "unitMutex", "taskLock"
 };
 
 const char *vsLockName(int id) {
@@ -97,6 +98,12 @@ void vsLockOrderAssertNoneHeld(const char *boundary) {
         msg += std::string(" ") + vsLockName(id);
     std::lock_guard<std::mutex> lock(edgesMutex());
     boundaryViolations().insert(msg);
+}
+
+void vsLockOrderAssertGPUWait() {
+    const auto holds = [](int id) { return std::find(held.begin(), held.end(), id) != held.end(); };
+    if (holds(vsLockTask) && !holds(vsLockCacheSet))
+        vsLockOrderAssertNoneHeld("a wait for the GPU");
 }
 
 #endif /* VS_LOCK_ORDER_CHECK */

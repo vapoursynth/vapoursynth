@@ -8,8 +8,13 @@ It states what the code guarantees, which lock guards what, and the invariants e
 keep. The public contract it describes is the one in `VSVulkan4.h`; when the two disagree, the
 header is what plugins were promised and this file is what needs fixing.
 
+The pools share an order with every other lock in the core, so section 2 covers those as well, and
+the last invariants in section 9 are the ones the thread pool and the filters that run together
+keep (`vsthreadpool.cpp` and `vstiled.cpp`, with their public contract in `VapourSynth4.h`).
+
 Verified statement by statement against the tree of 2026-09-24 (the enforced rules I15 to I33);
-I34 was added with its implementation on 2026-09-28.
+I34 was added with its implementation on 2026-09-28. All of it was checked again on 2026-12-27,
+which added I35 to I40 and the locks section 2 had left out.
 Section 11 lists invariants that are *not* enforced yet and what each would rule out.
 
 ## 1. Objects and ownership
@@ -57,25 +62,36 @@ shared by every later request of it (I34).
 | `VSCore::logMutex` | the message handlers and the queue of messages waiting for delivery. A leaf, never held while a handler runs: one thread at a time delivers, dropping the lock around each call, and a thread that logs while another is delivering queues its message and returns. Until 2026-09-25 it was recursive, held across every handler call, and the only lock here that ran code the core did not write |
 | `VSVulkanDevice::handOffLock` + `handOffCond` | every plane's hand-off state (`VSVulkanPlane::handOff`) during a take-back: a take-back claims the planes still Foreign as Acquiring, acquires them with nothing held, then settles them and notifies; a take-back wanting a plane another is acquiring waits on the condition variable. Also the reader completions on each plane of an input handed over (`VSVulkanPlane::readerPairs`), I34. A leaf |
 | `VSNode::unitMutex` | the filters that ran together with one tiled node in its frames while filter timing is on (`getNodeUnitMembers`). A leaf |
+| `VSThreadPool::taskLock` + `newWork`, `allIdle` | the scheduler: the queued requests, how the frame contexts depend on each other, the worker counts. Every worker needs it between two filter calls, so it covers bookkeeping only (I40) |
+| `VSThreadPool::callbackLock` | nothing; it lets one `frameDone` callback run at a time, so it is held across the application's code and whatever that calls or frees. Only a worker holding nothing else takes it |
+| `VSNode::serialMutex` | one node in a mode that isn't parallel, with `serialFrame` and `serialOwner`. Held across the filter's `getFrame` and only ever taken with `try_lock`: a worker that doesn't get it takes another task, so no thread waits for it |
 
-Four more locks are leaves -- none takes another lock while held -- so they add no edge the
+Ten more locks are leaves -- none takes another lock while held -- so they add no edge the
 order below has to rank: each `VSGPUMemoryReservation`'s lock, held while its delta reaches
 `MemoryUse`, which touches only atomics; each transfer ring's `demandMutex`, over its slot
-sizing statistics; `MemoryUse`'s own mutex, over the host freelist; and
+sizing statistics; `MemoryUse`'s own mutex, over the host freelist;
 `VSVulkanDevice::exportableTimelinesMutex`, over the semaphores of the live timelines and the
 one export handle each keeps once `exportGPUSemaphore` has asked for it, taken as a timeline is
-created or destroyed and by the export, which makes or duplicates the handle under it.
+created or destroyed and by the export, which makes or duplicates the handle under it;
+`VSCore::shaderCacheLock`, over the compiled shaders; `VSCore::pluginLock`, over the plugin list
+and recursive; `VSPlugin::functionLock`, over one plugin's functions; `VSCore::frameRefMutex`, over
+the list of live frames `ccfEnableFrameRefDebug` keeps; and the two of a resize node, over its zimg
+graphs and over the formats its GPU path has checked. The one left has no place in the order: a
+synchronous `getFrame` sleeps on a mutex of its own, which its caller takes before any the request
+needs and the callback waking it takes holding nothing.
 
-Order, outermost first: `vulkanDeviceLock` before `execPoolsMutex` (bringing the device up
-registers the transfer's pools; the device line is logged only after the lock is released -- see
-the note on the lock order measurement below); `execPoolsMutex` before `claimMutex` (a device
-sweep releases claims while walking the registry); `cacheLock` before `cacheMutex` (eviction)
-and both before the allocator mutex (`trimAllocator` under the first, an evicted GPU frame
-returning its regions under the second); `flushMutex` before the queue lock, which the flush
-takes while holding it. The queue lock and the allocator mutex take nothing themselves, and
-neither does `handOffLock`, which is never held across the acquire between its state changes:
-acquire reaps and submit sweeps run release callbacks, and this section exists to keep those
-clear of every core lock.
+Order, outermost first: `callbackLock` and `serialMutex` before everything, since what runs under
+them may call anything; `taskLock` before `cacheLock` and `cacheMutex` (a worker looks a frame up
+in its node's cache while it picks a task, and the pipeline flush empties every cache);
+`vulkanDeviceLock` before `execPoolsMutex` (bringing the device up registers the transfer's pools;
+the device line is logged only after the lock is released -- see the note on the lock order
+measurement below); `execPoolsMutex` before `claimMutex` (a device sweep releases claims while
+walking the registry); `cacheLock` before `cacheMutex` (eviction) and both before the allocator
+mutex (`trimAllocator` under the first, an evicted GPU frame returning its regions under the
+second); `flushMutex` before the queue lock, which the flush takes while holding it. The queue lock
+and the allocator mutex take nothing themselves, and neither does `handOffLock`, which is never
+held across the acquire between its state changes: acquire reaps and submit sweeps run release
+callbacks, and this section exists to keep those clear of every core lock.
 
 One edge is absent from that order because it is forbidden rather than ordered. The queue lock
 is public through `lockVulkanQueue`, and every entry point that reaches the exec registry --
@@ -88,12 +104,13 @@ deadlocks with an ordinary cache sweep on a worker thread. Nothing in the core c
 (I28, and `detachCompleted` reads `queuedCeiling` rather than `nextValue` precisely to keep it
 from existing); `lockVulkanQueue` states the leaf rule that keeps plugins from creating it too.
 `registerCache` is called after `cacheMutex` is released, never under it. **No lock in this
-table is held while a release callback runs**, and `execPoolsMutex` is never held while calling
-into anything a plugin wrote.
+table is held while a release callback runs** but `callbackLock` and `serialMutex`, which are there
+to be held across such code, and `execPoolsMutex` is never held while calling into anything a
+plugin wrote.
 
 That is the whole graph rather than a summary of it, and it is measured rather than argued:
-every lock acquisition in the core was instrumented to record what the acquiring thread already
-held, and the result collected over the test suite, the GPU harness, the concurrency and
+every acquisition of the GPU and cache locks was instrumented to record what the acquiring thread
+already held, and the result collected over the test suite, the GPU harness, the concurrency and
 pressure workloads with and without forced staging, and a probe driving the entry points those
 miss -- reservations, `waitGPUFrame`'s flush, `abandon`, `waitIdle`. No pair appeared in both
 orders, and nothing was held across a filter's `getFrame`, a release callback, a filter free
@@ -104,14 +121,14 @@ plus one check at each of those four boundaries, and is cheap to rebuild.
 It has since been rebuilt and kept, in `src/core/lockorder.{h,cpp}`, off unless
 `VS_LOCK_ORDER_CHECK` is defined and compiling to nothing when it is not. Re-measured 2026-09-08
 on Linux over both suites with and without forced staging and over the five non-destructive
-probes: **exactly seven edges -- the six above and `vulkanDeviceLock` before `logMutex` -- no
-pair in both orders, and nothing held at any of the four boundaries**, across 67 process
-reports. One of the seven has since been narrowed on purpose: `vulkanDeviceLock` before
+probes: **exactly seven edges -- those above without `taskLock`'s, and `vulkanDeviceLock` before
+`logMutex` -- no pair in both orders, and nothing held at any of the four boundaries**, across 67
+process reports. One of the seven has since been narrowed on purpose: `vulkanDeviceLock` before
 `logMutex` existed because bring-up logged the device line under the lock, and L16 in
 `linux_tests.md` showed that deadlocks a log handler that re-enters the core on the same thread.
-The device line and the failure warning are logged after the guard now, and the expected list
-has six edges. Since 2026-09-25 that holds with validation on as well. The core installs no log
-callback on its device, so the debug messenger writes validation and driver messages to stderr
+The device line and the failure warning are logged after the guard now, which left the expected
+list with six edges. Since 2026-09-25 that holds with validation on as well. The core installs no
+log callback on its device, so the debug messenger writes validation and driver messages to stderr
 from wherever the driver raises them, and the two warnings `create` raises itself -- a validation
 layer requested but missing, a debug messenger that could not be created -- are handed back and
 logged after the guard like the device line. Before that, everything `create` reported reached
@@ -124,10 +141,21 @@ than instead of it -- TSan reports a pair only once it has seen it taken in both
 needs the bad interleaving to occur, while this records every edge the first time it happens and
 so catches a newly added one whether or not anything ever inverts it.
 
-Nothing in the core logs while holding any other lock in this table, and that is written down
-for what it means outside the core: `logMessage` dispatches to handlers, and the Python handler
-takes the GIL, so a lock held across a log call is one a Python binding may not block on while
-holding the GIL. That reversal on `vulkanDeviceLock` once froze the whole interpreter. It is also
+All of that measured the GPU and cache locks alone, and this section did not name the thread pool's
+at all, which is how a wait for the GPU under `taskLock` (issue 1280) went unnoticed. On 2026-12-27
+every mutex in the core was tracked on Windows, along with what is held at each plugin callback,
+each wait for the GPU and each frame freed, over the suites, the fuzzers, the probes and graphs
+whose consumers, caches and limits change while their frames are made, in every queue layout.
+There was no cycle and no pair in both orders, and nothing but `callbackLock` and `serialMutex` was
+held across code of a plugin or the application. `lockorder.h` has tracked `taskLock` since, which
+makes nine expected edges, and the bracket of `lockVulkanQueue` as the queue lock it is. It also
+checks that nothing is held at `frameDone` and the callbacks of tiled filters and maps, and that
+no thread waits for the GPU under `taskLock` (I40).
+
+Nothing in the core logs while holding any other lock in this table, those two again excepted, and
+that is written down for what it means outside the core: `logMessage` dispatches to handlers, and
+the Python handler takes the GIL, so a lock held across a log call is one a Python binding may not
+block on while holding the GIL. That reversal on `vulkanDeviceLock` once froze the whole interpreter. It is also
 why the debug messenger writes to stderr rather than the log: it runs inside driver calls, under
 whichever of these locks the caller holds. The Vulkan bindings in `vapoursynth.pyx` still release
 the GIL around device creation, for latency now rather than to avoid a deadlock.
@@ -480,7 +508,7 @@ rung 1 waits.
 | I4 | `execRetainedBytes` equals the sum over counted contexts and never underflows. | add under the claim at submit; subtract once at settle under the claim; uncounted paths never subtract |
 | I5 | Every batch of releases is registered on the device for its whole duration. In `acquire` the registration follows the claim by a few instructions rather than coinciding with it, and the same holds in the tail of `submit`; what makes that unobservable is the pool ownership and setup-only rules on `gpuExecPoolWaitIdle`, not the registry. | begin/end around every `runReleases` site; the rules in VSVulkan4.h |
 | I6 | `freeGPUExecPool` and `gpuExecPoolWaitIdle` return only when no other thread holds a batch for the pool; an own batch is fatal, never silently skipped. | `unregisterExecPool` and `waitExecReleases`, behind `failIfRunningReleases`, which refuses any batch the calling thread is running, the pool's own included |
-| I7 | No lock from section 2 is held while a release callback runs. | sweeps detach under the lock and run after it; `notifyCaches` sweeps before `cacheLock`; the ladder and the gate hold nothing |
+| I7 | No lock from section 2 but `callbackLock` and `serialMutex` is held while a release callback runs. | sweeps detach under the lock and run after it; `notifyCaches` sweeps before `cacheLock`; the ladder and the gate hold nothing |
 | I8 | The lock order in section 2. | construction; `registerCache` after `cacheMutex` is released |
 | I9 | The gate waits only on bytes that submitted work will release, and never sleeps past a completion it could have reaped. | bytes counted at submit; counter sampled before the sweep |
 | I10 | The ladder never declares the device full while a release another thread already detached is still running. | rung 1's wait and second sweep |
@@ -495,7 +523,7 @@ rung 1 waits.
 | I32 | Only a plane handed to a foreign API is exported, and every hand-over is Vulkan's external ownership transfer. A fresh plane of a frame whose sole reference the exporter holds goes over at its first export with no release, since its contents need not survive; an input frame goes over through `getExportableFrameFilter` with a release to `VK_QUEUE_FAMILY_EXTERNAL`, in place when only the caller's frame context held it and its planes sit in exportable blocks, into a copy otherwise, since releasing a plane others read would leave their contents undefined and the core tracks producers, not readers, and a plane in a plain block cannot be exported at all (`GPUUpload`'s targets, wherever export would cost them host visibility: `VSVulkanDevice::plainUploadTargets`). An input handed over, in place or as a copy shared by every request of its source frame, never comes back to the core's queues (I34); a fresh plane comes back through an acquire after its pair the first time a frame containing it is returned or handed to `cacheFrame`, before anything else can see that frame (that pair is one the caller published after the foreign side's writes, the header's rule: the core cannot order a foreign timeline against its own), one submission covering the frame and the frames its properties hold, nested ones included, whatever else holds the frame or shares the plane: republishing the pair under other holders is safe (I33). Each plane is acquired exactly once: a take-back claims it from Foreign to Acquiring under `handOffLock`, and one that finds it Acquiring waits for it to settle before its own frame goes out. No recording touches such a plane before it is Core again. | `planeExportable` in `exportGPUPlane`, failing every other plane; `VSFrame::handPlaneToForeign` there (sets `handOff` to Foreign, and `written` so a plane is never handed over twice); `VSFrame::prepareForForeign` behind `getExportableFrameFilter`, which consumes the frame context's reference and goes in place only on exportable blocks; `VSFrame::takeBackForeignPlanes` in `getFrameInternal` and `VSNode::cacheFrame`, walking the properties through `VSMap::forEachVideoFrame` once per frame, claiming, acquiring, settling and waiting; `failIfHandedOver` in `gpuExecReadsFrame` and `gpuExecWritesPlane`, refusing anything not Core |
 | I33 | A plane's producer pair is an immutable record swapped in whole, so a reader always gets a consistent pair, and every timeline a pair has named stays counted while the plane lives. That outlasts every submission waiting on one of them except the hand-off pool's acquire and the prepare pool's release in place, which can outlive the plane and retain the timelines they wait on themselves; the rest keep the plane alive until they complete: a recording reading the frame (I14), a download (I31), the prepare pool's copy through its source frame (I13). One publisher at a time per plane: a writer owns the plane outright, a take-back its claim. A take-back publishes under readers, so the record it replaces stays whole; the next writer publish, which no reader can overlap, frees the records and keeps one reference per distinct timeline, so a plane rewritten many times holds a reference per timeline, not a record per write. An input handed over by `getExportableFrameFilter` has no writer and no take-back: pairs published on its planes are recorded as reader completions instead (I34), so its records see only the publishes made before it was handed over: its producer's, then the hand-over's. | `VSVulkanPlane::producerRecord`, `retiredRecords` and `pinnedTimelines`, `setPlaneProducer` (`underReaders` from `acquireFromForeign`) and `pinRetiredRecords`, `VSVulkanPlane::producer()` at every read |
 | I34 | An input `getExportableFrameFilter` hands over, in place or as a copy, is read only and never comes back to the core's queues: a frame that is returned or handed to `cacheFrame` holding one of its planes -- the input itself, a frame sharing its planes, or one holding either in its properties, nested ones included -- is refused before anything is claimed, which leaves every plane as it was: a returned one fails with an error, a cached one stays out of the cache with a warning. That is what lets a copy be shared: it is made once per source frame and serves every later request of that frame from any filter for as long as the source frame lives, and two requests racing on a frame with no copy both make one and the second to link it drops its own. A pair published on an input's plane is the completion of foreign reads: recorded, one per timeline at its highest value, and never published in place of the hand-over's pair, which other requests of a copy may be waiting on. | the terminal hand-off state `VSVulkanPlane::HandOff::Input`, stored by `VSFrame::prepareForForeign` before the frame is handed out; the refusal in `VSFrame::takeBackForeignPlanes`, ahead of the claims; `VSFrame::foreignCopy` (counted, set once by compare-exchange and read with no lock, released in `~VSFrame`); `addPlaneReader` from `setGPUPlaneProducer` into `VSVulkanPlane::readerPairs` under `handOffLock`, waited by `waitPlaneHost` in `~VSPlaneData` (I24) |
-| I28 | The queue lock is a leaf: nothing in the core takes another lock while holding it, and nothing takes it while holding another except `flushMutex`, whose flush is the submission. | `detachCompleted` reads `queuedCeiling` rather than `nextValue`; the rule for the half a plugin owns is stated on `lockVulkanQueue` in VSVulkan4.h |
+| I28 | The queue lock is a leaf: nothing in the core takes another lock while holding it, and nothing takes it while holding another except `flushMutex`, whose flush is the submission. | `detachCompleted` reads `queuedCeiling` rather than `nextValue`; `unlockVulkanQueue` reads the atomic `vulkanDev`, as `vulkanDevice()` takes `vulkanDeviceLock`; the rule for the half a plugin owns is stated on `lockVulkanQueue` in VSVulkan4.h |
 | I17 | Retain, submit and abandon only by the claim holder's thread. | `failUnlessOwner` |
 | I18 | `waitAll` (idle wait and destruction) only from a thread holding no context of the pool. | `failIfHoldingContext` in `waitAll` |
 | I19 | A pool is never destroyed while any thread holds one of its contexts. | `failIfAnyContextHeld` in the destructor, after unregistration, when a claim can only mean a thread still using the pool |
@@ -508,6 +536,12 @@ rung 1 waits.
 | I23 | A producer pair naming a pool's timeline never carries a value the pool has not submitted. | `noteSubmitted` under the queue lock at submit, before the caller can learn the value; the check in `setPlaneProducer`; timelines from `createGPUTimeline` are not pool-owned and exempt |
 | I24 | A GPU plane's buffer returns to the allocator only after its producer pair is reached, and on an input handed to a foreign API every reader completion recorded on it (I34), after the core is freed as before it. | `~VSPlaneData` waits unconditionally, through `waitPlaneHost`; the plane's counted timeline references keep the pairs valid (I33, and `readerPairs` hold theirs); every pool drains before `onCoreFreed`, so for a pool's timeline that wait is already satisfied by then |
 | I25 | A frame's property map never holds a node or a function, so destroying a frame never destroys a node or runs plugin code. | the frame-property flag on `VSMap`, set by every frame constructor; `propSetShared` and `mapSetEmpty` fail for those types on such a map, `copyMap` into one is fatal, `SetFrameProps` rejects them at creation |
+| I35 | The callbacks of a tiled filter or a map -- `mapFrame`, `beginFrame`, `process` and `endFrame` -- run with no core lock held, `mapFrame` also when it is asked while a tree is being planned. | planning asks a node about itself through calls that take its `cacheMutex` and drop it again, and a map only in between; `VS_LOCK_BOUNDARY` at all four, which `tiled_fuzz` reaches when `check_lock_order.sh` runs it |
+| I36 | The callbacks of one filter may run on several threads at once, for different frames and for the same one. Only `frameState` belongs to one frame being made, and the calls receiving it never overlap. That is the contract in `VapourSynth4.h`, so what a callback finds in `instanceData` is only read, or guarded by the filter. | each tree computes what it reads itself, so a node several trees read at one frame begins it in each of them, and requests from outside for one frame are never joined; the core's own filters only read their instance data |
+| I37 | What planning a tree asks other nodes -- whether they may join it, who else takes their frames -- decides what a frame costs and never its pixels. The nodes answer one after the other, each under its own `cacheMutex` and never two of those at once, so caches, consumers and readers can change between two answers and any mixture has to give a plan that is right. | what is computed, and into which rings, follows from the plan and the descriptions (I39) alone, and nothing is asked again once the plan is made; `test_frames_stay_right_while_the_graph_changes` |
+| I38 | A plan names nodes by plain pointers, and only its root and nodes below it, which the root keeps alive. A node's `consumers` aren't counted and may be on their way out, so they are only ever compared, never followed. | the walk goes from a node to its inputs, the node's `dependencies`, which are counted and never change once it exists |
+| I39 | The description of a tiled node or map never changes once the node exists, so any thread reads it with no lock. The node is always `fmParallel`, since a tree running it doesn't take its `serialMutex`. | `VSNode` holds and hands out a pointer to const; `makeNode` in `vstiled.cpp` makes every such node |
+| I40 | `taskLock` covers the scheduler's own bookkeeping. No code of a plugin or the application runs under it, nothing logs under it, and no thread holding it waits for the GPU, but for the pipeline flush, which empties every cache once all workers are idle. As freeing a GPU frame waits for its producer (I24), a frame whose last reference may go is let go of with the lock dropped. | `runTasks` drops it around each filter call and, once the requests waiting on it are told, to free the call's frames; `returnFrame` drops it around `frameDone` and the frame it delivers; messages wait in `deferredLog`; `VS_LOCK_BOUNDARY` and `VS_LOCK_GPU_WAIT` check it. Without a GPU a call's frames go under the lock, as nothing waits then |
 
 ## 10. Known windows and their bounds
 
@@ -538,7 +572,7 @@ others are cheap.
 | # | Candidate | Enforce by | Eliminates |
 |---|---|---|---|
 | P7 | Per-pool byte identity. | keep a per-pool counted sum; assert zero at pool destruction and a zero device total at device destruction, in a self-check mode beside `VS_VULKAN_VALIDATION` | accounting drift going unnoticed until the gate stalls |
-| P8 | No lock held during callbacks, and no pair of locks taken in both orders, checked rather than argued. | **standing as a build option**: `lockorder.{h,cpp}` records each thread's held set at every acquisition of the section 2 locks and checks the four boundaries when `VS_LOCK_ORDER_CHECK` is defined (section 2). What is left is a runtime switch, under the flag `VS_VULKAN_VALIDATION` already sets, so a release build can check without a rebuild | regressions of I7, and of section 2's order, by a future caller |
+| P8 | No lock held during callbacks, and no pair of locks taken in both orders, checked rather than argued. | **standing as a build option**: `lockorder.{h,cpp}` records each thread's held set at every acquisition of the section 2 locks and checks the boundaries it lists when `VS_LOCK_ORDER_CHECK` is defined (section 2). What is left is a runtime switch, under the flag `VS_VULKAN_VALIDATION` already sets, so a release build can check without a rebuild | regressions of I7, and of section 2's order, by a future caller |
 | P10 | Every event that reduces the byte total wakes the gate. | a timeline that only the host signals, once per settle, added to the set of progress timelines the gate already waits on with `VK_SEMAPHORE_WAIT_ANY_BIT` | W6, and with it the gate's 50 ms poll, which can then go entirely |
 | P13 | Freeing a GPU frame never waits on the GPU. | a plane whose producer is still pending hands its buffer to a device-level deferred list keyed by the pair, reaped by the existing sweeps and at teardown, instead of the wait in `~VSPlaneData` | the eviction stall under `cacheLock` on a just-produced frame, and the deadlock where that work depends on a host signal from a thread blocked on `cacheLock` |
 | P16 | ~~After device loss every wait returns an error, every retention is still released once, and destruction completes.~~ **Done for a reset the driver makes observable**: this is I29, tested by exactly the probe suggested here against a real Windows TDR. It verifies that behaviour, not the invariant: a Linux/RADV reset signalling the exact pending values is not detected at all, and section 2a records why that is left as it is. | -- | -- |

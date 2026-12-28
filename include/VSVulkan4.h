@@ -1043,9 +1043,10 @@ struct VSVULKANAPI {
     /* Nonzero when the core's device has the device extension with this name enabled, such as
        "VK_KHR_cooperative_matrix". The feature baseline above lists the ones the core enables and
        says what you can rely on when it did. Zero when there is no device, and for an extension
-       that became part of Vulkan itself, which doesn't need enabling. Not everything such an
-       extension added has to be there: shaderFloat16 and the baseline's other optional features
-       depend on the device. Brings the device up on first call. */
+       that became part of Vulkan itself, which doesn't need enabling. Of what such an extension
+       added only the features in the baseline are enabled, the optional ones among them where the
+       device has them. Any other can't be used, even when the device reports it. Brings the device
+       up on first call. */
     int (VS_CC *isVulkanExtensionEnabled)(VSCore *core, const char *name) VS_NOEXCEPT;
     /* The names of all enabled device extensions, the form in which libraries that take over an
        existing device ask for them. A NULL follows the last one, and their number goes in

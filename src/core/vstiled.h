@@ -28,8 +28,9 @@
 /* The part of the description of a tiled filter, a frame map or a plane map that the three have
    in common, as the core keeps it; vstiled.cpp has the rest of each. Only a node made from one
    (VSNode::getFusable) can become part of a tiled node's tree instead of having its frames
-   requested. The description is the node's instanceData as well, and immutable once the node
-   exists. */
+   requested. The description is the node's instanceData as well. Once the node exists it never
+   changes, since every thread planning a tree reads it with no lock, and VSNode hands it out as
+   const (I39 in vsvulkanexec_protocol.md). */
 struct VSFusableFilter {
     enum class Kind { Tiled, FrameMap, PlaneMap };
 

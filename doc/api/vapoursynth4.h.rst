@@ -521,7 +521,8 @@ which makes the plugin require the newest core the header knows about.
 VS_USE_API_41, VS_USE_API_42 and VS_USE_API_43 are the older way to select 1 to
 3 and keep working; later versions have no such macro. A version the header
 does not describe, VS_USE_API_MINOR together with one of the other macros, and
-VS_GRAPH_API with an older version than the newest are compile errors.
+VS_GRAPH_API with an API version from 4.2 on that isn't the newest are compile
+errors. Before API 4.2 VS_GRAPH_API declares nothing.
 
 
 VS_AUDIO_FRAME_SAMPLES
@@ -3697,7 +3698,8 @@ struct VSAPI
       when VS_GRAPH_API is defined. They exist to retrieve internal details for
       debugging and graph visualization, require the API version to match the
       header's exactly (the header refuses VS_GRAPH_API with an older version
-      than VAPOURSYNTH_API_LATEST_MINOR_), and aren't safe to call concurrently with frame
+      than VAPOURSYNTH_API_LATEST_MINOR_, and before API 4.2 has none of these
+      functions), and aren't safe to call concurrently with frame
       requests or other API functions, which makes them unsuitable for use in
       plugins and filters. Added in API 4.2.
 
@@ -3803,7 +3805,9 @@ struct VSAPI
 
          * rate: the filters running together read it at different rates
            (rows of it per row of the output), whose reading would drift apart
-           over the plane.
+           over the plane. Or its rate, which is that of every window on the
+           way multiplied, no longer fits in 64 bits, as happens after a few
+           rates like 64887 / 65536.
 
          * repeated_plane: plane maps make several planes of *node* from one
            plane of it, which would otherwise be computed once for each.
@@ -3826,7 +3830,8 @@ struct VSAPI
          runs alone, -1 when its size varies, which makes the plane whole at
          the size of each frame, and 0 for a plane shared with a requested
          frame. "ring_bytes" is the bytes of the rows kept between the
-         filters.
+         filters. Both are empty when the format of *node* varies, as its
+         frames then differ in how many planes they have.
 
       Like the other functions declared with VS_GRAPH_API it requires the API
       version to match the header's exactly (see
@@ -3971,7 +3976,12 @@ typedef const VSFrame_ \*(VS_CC \*VSFilterGetFrame)(int n, int activationReason,
    Depending on the VSFilterMode_ set for the filter, multiple output frames
    could be requested concurrently.
 
-   It is never called concurrently for the same frame number.
+   Filters requesting the same frame at the same time share one call for it. A
+   request from outside the graph, made with getFrame_ or getFrameAsync_, always
+   gets a call of its own unless the frame is cached. A filter that runs in
+   parallel can therefore be called concurrently for the same frame number too,
+   so anything belonging to one request has to be kept in *frameData* and not
+   by frame number.
 
    *n*
       Requested frame number.
@@ -4054,9 +4064,11 @@ holds what all of them read.
 A frame or plane map between two tiled filters does not change any of this (see
 `Frame maps`_ and `Plane maps`_).
 
-Everywhere else the filter produces whole frames, calling *process* once per
-plane over the whole plane, the same work a non-tiled filter would do. That is
-the case when:
+Everywhere else the filter produces whole frames, the same work a non-tiled
+filter would do. It still does so in bands when some of its inputs run together
+with it, so only tfWholeFrames (see VSTiledFilterFlags_) makes sure that
+*process* is called once per plane, over the whole plane. The filter produces
+whole frames when:
 
 * its output is cached, or consumed by a non-tiled filter;
 
@@ -4103,6 +4115,13 @@ Filters running together are computed one after the other on the one thread
 producing the last filter's frame, which is what keeps their rows in that core's
 cache; the other threads compute other frames.
 
+Several threads can therefore call the callbacks of one filter at the same time,
+for different frames and also for the same frame, when more than one tree
+computes it. The callbacks may read the filter's instance data, but must guard
+whatever they change in it. What belongs to one frame goes in *frameState*: every
+VSFilterBeginFrame_ call sets its own, and the calls that receive it are never
+made at the same time.
+
 Two limits keep the rows a tree holds small. An input read with a halo so large
 that a band would be the whole plane is always requested as a frame. And the
 rows kept around for the halos of the filters running together may take 5 MiB
@@ -4135,8 +4154,11 @@ called once per plane over the whole plane, and VSFilterBeginFrame_ learns each
 frame's format and size, choosing the output's where they vary. So one
 implementation serves every clip: the std filters that are tiled filters keep
 no second path for variable clips. It is also the quickest way to port a filter
-whose kernels expect whole planes (see VSTileBuffer_). Filters that need other
-frames or other planes use createVideoFilter_.
+whose kernels expect whole planes (see VSTileBuffer_).
+
+A filter that reads several planes of a clip to write one gives the clip as an
+input once for each of them. Filters that need other frames use
+createVideoFilter_.
 
 With filter timing enabled, the filters running together are timed as one: they
 share bands, buffers and caches, so their time can't be told apart. All of it
@@ -4213,7 +4235,7 @@ typedef int (VS_CC \*VSFilterBeginFrame)(int n, const VSVideoInfo_ \*const \*inp
    The result must only depend on *n*, *inputInfo*, *inputProps* and the
    instance data. When filters run together it is called inside another
    filter's frame request, once for every request of a frame that nothing
-   caches.
+   caches, which can be on several threads at the same time for the same *n*.
 
 ----------
 
@@ -4304,9 +4326,9 @@ typedef int (VS_CC \*VSFilterMapFrame)(int n, int \*input, void \*instanceData)
    requestFrameFilter_ does. *n* is always one of the output's frames.
 
    Must not fail and must not call the API, and must give the same answer every
-   time it is asked about the same *n*: the core may ask more than once, and
-   when a tiled filter sees through the frame map it asks from inside that
-   filter's frame request.
+   time it is asked about the same *n*: the core may ask more than once and on
+   several threads at the same time, and when a tiled filter sees through the
+   frame map it asks from inside that filter's frame request.
 
 
 Plane maps

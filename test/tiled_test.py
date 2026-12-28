@@ -6,6 +6,7 @@
 # properties) are seen through, so the filters behind them run together at the picked frame, and
 # so are plane maps (createPlaneMapVideoFilter: ShufflePlanes, SplitPlanes, CopyFrameProps).
 import ast
+import concurrent.futures
 import ctypes
 import os
 import random
@@ -1626,6 +1627,71 @@ class TiledTest(unittest.TestCase):
         self.assertEqual([reason for _, _, reason in build(noise(vs.GRAYS, 960, 128, length=1))[1].tiled_plan().externals], ['not_tiled'])
         self.assertSameAsWholeFrames(lambda keep: build(noise(vs.GRAYS, 16384, 64, length=1), keep)[1], frames=1)
 
+    def test_frames_stay_right_while_the_graph_changes(self):
+        # Planning a tree asks its nodes about their caches and consumers one after the other, and
+        # other threads change both meanwhile: filters come and go, and caches are switched on, off
+        # and emptied. The answers may only change what a frame costs, never what is in it.
+        src = self.pin(noise(vs.YUV420P8, 96, 260, length=6))
+
+        def shared(keep):
+            inverted, median = keep(core.std.Invert(src)), keep(core.std.Median(src))
+            woven = keep(core.std.DoubleWeave(keep(core.std.SeparateFields(inverted, tff=True)), tff=True))
+            return [inverted, median, keep(core.std.Convolution(inverted, matrix=CONV3)), keep(core.std.Reverse(median)),
+                    keep(core.std.SelectEvery(woven, 2, 0)), keep(core.std.ShufflePlanes([median, inverted], [0, 1, 2], vs.YUV))]
+
+        # The last two read the clip at rows far apart, which its ring must have room for.
+        readers = [lambda clip, keep: core.std.Merge(keep(core.std.Convolution(clip, matrix=CONV3)), keep(core.std.Median(clip))),
+                   lambda clip, keep: core.std.StackVertical([keep(core.std.Crop(clip, top=128)), keep(core.std.Crop(clip, bottom=132))]),
+                   lambda clip, keep: core.std.Merge(clip, keep(core.std.AddBorders(keep(core.std.Crop(clip, top=100)), bottom=100)))]
+        expected = {(i, k): [planes(f) for f in self.pin(read(clip, self.pin)).frames()]
+                    for i, clip in enumerate(shared(self.pin)) for k, read in enumerate(readers)}
+        live = shared(lambda clip: clip)
+        core.num_threads = 8
+        end = time.monotonic() + 1.5
+
+        def render(seed):
+            rng = random.Random(seed)
+            while time.monotonic() < end:
+                i, k = rng.randrange(len(live)), rng.randrange(len(readers))
+                out = readers[k](live[i], lambda clip: clip)
+                numbers = [rng.randrange(out.num_frames) for _ in range(4)]
+                for n, frame in zip(numbers, [out.get_frame_async(n) for n in numbers]):
+                    self.assertEqual(planes(frame.result(60)), expected[i, k][n], f'frame {n} of reader {k} of node {i}')
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            jobs = [pool.submit(render, seed) for seed in range(4)]
+            rng = random.Random(4)
+            while time.monotonic() < end:
+                clip = rng.choice(live)
+                change = rng.randrange(3)
+                if change == 0:
+                    core.std.SetVideoCache(clip, mode=rng.choice([-1, 0, 1]))
+                elif change == 1:
+                    clip.clear_cache()
+                else:
+                    clip.get_frame(rng.randrange(clip.num_frames)).close()
+            for job in jobs:
+                job.result()
+
+    def test_very_long_chain_of_maps(self):
+        # Telling the filters below a map that its frames are taken goes down one call per map, so
+        # there is a limit to it. Without one this overflows the stack, hence a process of its own.
+        script = '\n'.join([
+            'import sys, threading',
+            f'sys.path[:0] = {sys.path!r}',
+            'import vapoursynth as vs',
+            'def run():',
+            '    clip = vs.core.std.BlankClip(format=vs.GRAY8, width=64, height=16)',
+            '    for i in range(30000):',
+            '        clip = vs.core.std.SetFrameProps(clip, number=i)',
+            '    print(clip.get_frame(3).props["number"])',
+            'threading.stack_size(512 * 1024)',
+            'thread = threading.Thread(target=run)',
+            'thread.start()',
+            'thread.join()'])
+        result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=120)
+        self.assertEqual((result.returncode, result.stdout.splitlines()[:1]), (0, ['29999']), result.stderr)
+
     def test_budgets_from_the_environment(self):
         # VS_TILED_BAND_BUDGET and VS_TILED_RING_MEMORY replace the two cache budgets. The core
         # reads them once, so every setting gets a process of its own, which plans 8 convolutions
@@ -1645,7 +1711,8 @@ class TiledTest(unittest.TestCase):
             run_env = {name: value for name, value in os.environ.items() if not name.startswith('VS_TILED_')}
             result = subprocess.run([sys.executable, '-c', script], env=dict(run_env, **env), capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stderr)
-            return ast.literal_eval(result.stdout.strip())
+            # the first line alone, as a core built with VS_LOCK_ORDER_CHECK prints its report after it
+            return ast.literal_eval(result.stdout.splitlines()[0])
 
         self.assertEqual(planned(), (8, ((16, 7 * 32 * 1024),), ['not_tiled']))
         # no budget leaves the band at the halo, a large one takes it to its cap of 64

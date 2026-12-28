@@ -640,6 +640,8 @@ queried on the physical device: ``shaderFloat16`` (half precision arithmetic),
 ``shaderInt64`` and ``shaderFloat64`` (64-bit arithmetic) and the 64-bit integer
 atomics. The core enables each one when the device has it, but none is promised
 and none is reported back, so a kernel that wants one asks for itself.
+Everything else that is optional in Vulkan is absent, apart from the extensions
+below: the core leaves it off even when the device reports it.
 
 Optional extensions
 -------------------

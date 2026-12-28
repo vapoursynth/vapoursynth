@@ -191,6 +191,8 @@ void VSFrame::setAllocationInfo() noexcept {
         else
             debugAllocationInfo = "Audio frame #" + std::to_string(allocationSeq++) + " (" + std::to_string(width) + ") allocated by <unknown>";
     }
+    std::lock_guard<std::mutex> lock(core->frameRefMutex);
+    core->frameRefs.insert(this);
 }
 
 void VSFrame::checkVideoFrameFormat(const VSVideoFormat &f, int width, int height, VSCore *core) noexcept {
@@ -220,10 +222,6 @@ static void checkAudioFrameFormat(const VSAudioFormat &f, int numSamples, VSCore
 
 VSFrame::VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *propSrc, VSCore *core) noexcept : refcount(1), contentType(mtVideo), width(width), height(height), properties(propSrc ? &propSrc->properties : nullptr, true), core(core) {
     frameRefDebug = core->enableFrameRefDebug;
-    if (frameRefDebug) {
-        std::lock_guard<std::mutex> lock(core->frameRefMutex);
-        core->frameRefs.insert(this);
-    }
 
     checkVideoFrameFormat(f, width, height, core);
 
@@ -257,10 +255,6 @@ VSFrame::VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *p
     assert(gpuFrame);
     gpuResident = true;
     frameRefDebug = core->enableFrameRefDebug;
-    if (frameRefDebug) {
-        std::lock_guard<std::mutex> lock(core->frameRefMutex);
-        core->frameRefs.insert(this);
-    }
 
     checkVideoFrameFormat(f, width, height, core);
 
@@ -301,10 +295,6 @@ VSFrame::VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *p
 
 VSFrame::VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame * const *planeSrc, const int *plane, const VSFrame *propSrc, VSCore *core) noexcept : refcount(1), contentType(mtVideo), width(width), height(height), properties(propSrc ? &propSrc->properties : nullptr, true), core(core) {
     frameRefDebug = core->enableFrameRefDebug;
-    if (frameRefDebug) {
-        std::lock_guard<std::mutex> lock(core->frameRefMutex);
-        core->frameRefs.insert(this);
-    }
 
     checkVideoFrameFormat(f, width, height, core);
 
@@ -378,10 +368,6 @@ VSFrame::VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame * 
 VSFrame::VSFrame(const VSAudioFormat &f, int numSamples, const VSFrame *propSrc, VSCore *core) noexcept
     : refcount(1), contentType(mtAudio), properties(propSrc ? &propSrc->properties : nullptr, true), core(core) {
     frameRefDebug = core->enableFrameRefDebug;
-    if (frameRefDebug) {
-        std::lock_guard<std::mutex> lock(core->frameRefMutex);
-        core->frameRefs.insert(this);
-    }
 
     checkAudioFrameFormat(f, numSamples, core);
 
@@ -401,10 +387,6 @@ VSFrame::VSFrame(const VSAudioFormat &f, int numSamples, const VSFrame *propSrc,
 VSFrame::VSFrame(const VSAudioFormat &f, int numSamples, const VSFrame * const *channelSrc, const int *channel, const VSFrame *propSrc, VSCore *core) noexcept
     : refcount(1), contentType(mtAudio), properties(propSrc ? &propSrc->properties : nullptr, true), core(core) {
     frameRefDebug = core->enableFrameRefDebug;
-    if (frameRefDebug) {
-        std::lock_guard<std::mutex> lock(core->frameRefMutex);
-        core->frameRefs.insert(this);
-    }
 
     checkAudioFrameFormat(f, numSamples, core);
 
@@ -440,10 +422,6 @@ VSFrame::VSFrame(const VSAudioFormat &f, int numSamples, const VSFrame * const *
 
 VSFrame::VSFrame(const VSFrame &f) noexcept : refcount(1), properties(nullptr, true), core(f.core) {
     frameRefDebug = core->enableFrameRefDebug;
-    if (frameRefDebug) {
-        std::lock_guard<std::mutex> lock(core->frameRefMutex);
-        core->frameRefs.insert(this);
-    }
     contentType = f.contentType;
     gpuResident = f.gpuResident;
     data[0] = f.data[0];
@@ -1040,7 +1018,7 @@ const std::string &VSPluginFunction::getReturnType() const {
     return returnType;
 }
 
-VSNode::VSNode(const std::string &name, const VSVideoInfo *vi, VSFilterGetFrame getFrame, VSFilterFree freeFunc, VSFilterMode filterMode, const VSFilterDependency *dependencies, int numDeps, void *instanceData, bool gpuOutput, VSFusableFilter *fusable, VSCore *core) :
+VSNode::VSNode(const std::string &name, const VSVideoInfo *vi, VSFilterGetFrame getFrame, VSFilterFree freeFunc, VSFilterMode filterMode, const VSFilterDependency *dependencies, int numDeps, void *instanceData, bool gpuOutput, const VSFusableFilter *fusable, VSCore *core) :
     refcount(1), nodeType(mtVideo), instanceData(instanceData), name(name), filterGetFrame(getFrame), freeFunc(freeFunc), filterMode(filterMode), gpuOutput(gpuOutput), fusable(fusable), core(core), serialFrame(-1), processingTime(0) {
 
     if (!core->isValidVideoInfo(*vi))
@@ -1050,8 +1028,11 @@ VSNode::VSNode(const std::string &name, const VSVideoInfo *vi, VSFilterGetFrame 
 
     core->filterInstanceCreated();
 
+    const bool isMap = fusable && fusable->kind != VSFusableFilter::Kind::Tiled;
     this->dependencies.reserve(numDeps);
     for (int i = 0; i < numDeps; i++) {
+        if (isMap)
+            mapDepth = std::max(mapDepth, dependencies[i].source->mapDepth + 1);
         this->dependencies.push_back(dependencies[i]);
         dependencies[i].source->add_ref();
         dependencies[i].source->addConsumer(this, dependencies[i].requestPattern);
@@ -1173,13 +1154,15 @@ void VSNode::changeFrameTakers(int delta) {
 
 /* Tells the inputs of a map that its frames are taken, or no longer are: a map requests the
    frames of its inputs when its own are requested, so its inputs' frames are taken while its own
-   are. Does nothing for any other node. Called with no lock held: each node counts under its own
-   lock, and two changes passing each other only leave a count off until both have arrived. */
+   are. Does nothing for any other node, and leaves out inputs that are a very long chain of maps
+   (mapDepth). Called with no lock held: each node counts under its own lock, and two changes
+   passing each other only leave a count off until both have arrived. */
 void VSNode::passOnFrameTakers(int delta) {
-    if (!fusable || fusable->kind == VSFusableFilter::Kind::Tiled)
+    if (!mapDepth)
         return;
     for (const VSFilterDependency &dependency : dependencies)
-        dependency.source->changeFrameTakers(delta);
+        if (dependency.source->mapDepth < maxMapDepth)
+            dependency.source->changeFrameTakers(delta);
 }
 
 void VSNode::addConsumer(VSNode *consumer, int strictSpatial) {
@@ -1417,6 +1400,7 @@ const VSMap *VSNode::getCreationFunctionArguments(int level) const {
 }
 
 int VSNode::setLinear() {
+    int maxFrames;
     {
         size_t threadCount = core->threadPool->threadCount();
         std::lock_guard<std::mutex> lock(cacheMutex);
@@ -1427,9 +1411,10 @@ int VSNode::setLinear() {
         cacheLastOnly = false;
         cache.setFixedSize(true);
         cache.setMaxFrames(static_cast<int>(threadCount) * 2 + 20);
+        maxFrames = cache.getMaxFrames();
     }
     registerCache();
-    return cache.getMaxFrames() / 2;
+    return maxFrames / 2;
 }
 
 void VSNode::setCacheMode(int mode) {

@@ -71,6 +71,7 @@ class VSVulkanTransfer;
 struct VSVulkanPlane;
 class VSMapData;
 struct VSFusableFilter;
+class VSTrackedLock;
 
 typedef vs_intrusive_ptr<VSFrame> PVSFrame;
 typedef vs_intrusive_ptr<VSNode> PVSNode;
@@ -482,6 +483,8 @@ private:
     std::string debugAllocationInfo;
     static std::atomic<uint64_t> allocationSeq;
 
+    /* With ccfEnableFrameRefDebug, describes the frame and adds it to the core's frameRefs, as the
+       last thing every constructor does. */
     void setAllocationInfo() noexcept;
     /* takeBackForeignPlanes' walk over one frame and the frames its properties hold; see there. */
     void collectForeignPlanes(std::vector<VSVulkanPlane *> &planes, std::vector<const VSFrame *> &visited) const;
@@ -999,8 +1002,9 @@ private:
     bool gpuOutput = false;
     /* The description of a node made by createTiledVideoFilter, createFrameMapVideoFilter or
        createPlaneMapVideoFilter, which is also its instanceData; null for every other node. Set
-       by the constructor and never changed. */
-    VSFusableFilter *const fusable = nullptr;
+       by the constructor and never changed, nor is the description, which every thread planning a
+       tree reads with no lock (I39). */
+    const VSFusableFilter *const fusable = nullptr;
 
     VSCore *core;
     PVSFunctionFrame functionFrame;
@@ -1014,6 +1018,9 @@ private:
     VSFrameContext *serialOwner = nullptr;
 
     std::vector<VSFilterDependency> dependencies;
+    /* Guarded by cacheMutex. The consumers aren't counted: each holds its inputs, never the other
+       way around, and one may be on its way out on another thread. So their pointers are only
+       ever compared, never followed (I38). */
     std::vector<VSFilterDependency> consumers;
 
     std::atomic<int64_t> processingTime;
@@ -1065,6 +1072,15 @@ private:
     static constexpr int outsideRequestLapse = 256;
     VSCache cache;
 
+    /* How many maps are read one through another from this node down, itself included, and 0 for a
+       node that is no map. Telling the inputs of a map that its frames are taken goes down one
+       call per map (passOnFrameTakers), so it leaves out inputs of maxMapDepth or more. The depth
+       is the node's own and never changes, so that taking the count back stops where giving it
+       stopped, wherever in the chain either starts. What is below only doesn't learn that its
+       frames are taken, which can make a tree compute a cheap filter's rows once more. */
+    int mapDepth = 0;
+    static constexpr int maxMapDepth = 1000;
+
     bool takesFramesOf(const VSNode *source) const;
     void changeFrameTakers(int delta);
     void passOnFrameTakers(int delta);
@@ -1082,7 +1098,7 @@ public:
        the sweep's read of it. fusable, the description of a node made by createTiledVideoFilter,
        createFrameMapVideoFilter or createPlaneMapVideoFilter, is passed the same way for the same
        reason. */
-    VSNode(const std::string &name, const VSVideoInfo *vi, VSFilterGetFrame getFrame, VSFilterFree free, VSFilterMode filterMode, const VSFilterDependency *dependencies, int numDeps, void *instanceData, bool gpuOutput, VSFusableFilter *fusable, VSCore *core);
+    VSNode(const std::string &name, const VSVideoInfo *vi, VSFilterGetFrame getFrame, VSFilterFree free, VSFilterMode filterMode, const VSFilterDependency *dependencies, int numDeps, void *instanceData, bool gpuOutput, const VSFusableFilter *fusable, VSCore *core);
     VSNode(const std::string &name, const VSAudioInfo *ai, VSFilterGetFrame getFrame, VSFilterFree free, VSFilterMode filterMode, const VSFilterDependency *dependencies, int numDeps, void *instanceData, VSCore *core);
     ~VSNode();
 
@@ -1121,7 +1137,7 @@ public:
         return gpuOutput;
     }
 
-    VSFusableFilter *getFusable() const {
+    const VSFusableFilter *getFusable() const {
         return fusable;
     }
 
@@ -1272,7 +1288,9 @@ private:
 public:
     VSThreadPool(VSCore *core);
     ~VSThreadPool();
-    void returnFrame(VSFrameContext *rCtx, const PVSFrame &f, std::unique_lock<std::mutex> &lock);
+    /* Delivers f, or the context's error, to whoever outside the graph requested it, then lets go
+       of f. Drops the lock for both and holds it again on return. */
+    void returnFrame(VSFrameContext *rCtx, PVSFrame f, VSTrackedLock &lock);
     size_t threadCount();
     size_t setThreadCount(size_t threads);
     void startExternal(const PVSFrameContext &context);
@@ -1340,8 +1358,6 @@ public:
     const std::string &getFilename() const { return filename; }
     int getPluginVersion() const { return pluginVersion; }
 };
-
-class VSTrackedLock;
 
 struct VSLogHandle {
     VSLogHandler handler;

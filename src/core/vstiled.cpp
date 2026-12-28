@@ -110,6 +110,14 @@
    moment all the time, and the inputs it then turned into frames cost up to 16% of the
    throughput.
 
+   What the threads must keep to is I35 to I39 in vsvulkanexec_protocol.md. No core lock is held
+   while a callback of a filter or map runs, mapFrame during planning included. Trees on several
+   threads call one filter at the same time, also for the same frame, so only what its beginFrame
+   leaves in frameState belongs to one of them. Planning asks the nodes about their caches,
+   consumers and readers one at a time, and those can change between two answers. So the answers
+   only ever decide what a frame costs, never its pixels. And a plan names nodes by plain
+   pointers, which is safe because it only reaches them through the root's dependencies.
+
    Whole frames. With no fused input the tree is the one node and each plane is a single call over
    the whole plane, the same work a non-tiled filter does. A node making whole frames
    (tfWholeFrames, and every node whose output format or size varies) is always such a tree, its
@@ -119,6 +127,7 @@
 
 #include "vstiled.h"
 #include "vscore.h"
+#include "lockorder.h"
 #include "VSHelper4.h"
 #include <algorithm>
 #include <array>
@@ -126,6 +135,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -319,14 +329,15 @@ ptrdiff_t ringStride(int width, const VSVideoFormat &format) {
 
 /* desc as the kind of description T is, null when it is another kind or there is none. */
 template<typename T>
-T *as(VSFusableFilter *desc) {
-    return desc && desc->kind == T::thisKind ? static_cast<T *>(desc) : nullptr;
+const T *as(const VSFusableFilter *desc) {
+    return desc && desc->kind == T::thisKind ? static_cast<const T *>(desc) : nullptr;
 }
 
 /* Which input frame n of a frame map comes from, -1 when mapFrame names one that does not exist,
    and in frame the frame of it, clamped to that input. */
 int mapFrame(const VSFrameMapFilter *map, int n, int &frame) {
     int input = 0;
+    VS_LOCK_BOUNDARY("a frame map's mapFrame");
     frame = map->mapFrame ? map->mapFrame(n, &input, map->instanceData) : n;
     if (input < 0 || static_cast<size_t>(input) >= map->inputs.size())
         return -1;
@@ -394,7 +405,7 @@ public:
    changes once planTree has returned. */
 struct PlanNode {
     VSNode *node = nullptr;
-    VSFusableFilter *desc = nullptr; /* the node's description, of whichever kind */
+    const VSFusableFilter *desc = nullptr; /* the node's description, of whichever kind */
     int frame = 0; /* the number of the frame the node makes */
     std::vector<Ref> inputs; /* per input; a frame map has one, the input its frame comes from */
     /* edges is how many consumer edges in the tree reach the node. consumerEdges is how many it
@@ -509,7 +520,7 @@ void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, c
 /* Whether a node is cheap enough to compute again in every tree that reads it, rather than have it
    cached: a frame or plane map, which computes nothing, or a tiled node flagged internalCheapRows. */
 bool isCheap(const VSFusableFilter *desc) {
-    const VSTiledFilter *filter = as<VSTiledFilter>(const_cast<VSFusableFilter *>(desc));
+    const VSTiledFilter *filter = as<VSTiledFilter>(desc);
     return !filter || filter->cheap;
 }
 
@@ -737,8 +748,8 @@ Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool reads
     }
     if (!keptOut) {
         int index = -1;
-        VSFusableFilter *desc = source->getFusable();
-        if (VSPlaneMapFilter *planes = as<VSPlaneMapFilter>(desc)) {
+        const VSFusableFilter *desc = source->getFusable();
+        if (const VSPlaneMapFilter *planes = as<VSPlaneMapFilter>(desc)) {
             planned++;
             PlanNode planNode;
             planNode.node = source;
@@ -747,7 +758,7 @@ Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool reads
             addInputs(plan, planNode, planes->readsInput, std::vector<char>(planes->inputs.size(), readsWhole), read, recomputing, belowRecomputed);
             plan.nodes.push_back(std::move(planNode));
             index = static_cast<int>(plan.nodes.size()) - 1;
-        } else if (VSFrameMapFilter *map = as<VSFrameMapFilter>(desc)) {
+        } else if (const VSFrameMapFilter *map = as<VSFrameMapFilter>(desc)) {
             /* A frame map naming an input that does not exist is left to its own getFrame, which
                fails the frame saying so. */
             int mapped;
@@ -996,7 +1007,7 @@ struct Producer {
          fractional  One of those rates isn't a whole number, which leaves a row of rounding at
                      either end.
          mixed       Two readers read it at different alphas, which no ring smaller than the
-                     plane serves. */
+                     plane serves, or its alpha doesn't fit in alphaNum and alphaDen. */
     int readers = 0;
     double lead = 0;
     double back = 0;
@@ -1046,7 +1057,7 @@ struct PlaneRun {
     int width = 0;
     int height = 0;
     int band = 0;
-    int mixedRate = -1; /* a plan node with a producer read at different rates, see Producer::mixed */
+    int mixedRate = -1; /* a plan node with a producer that is mixed, see Producer::mixed */
 #ifdef VS_TILED_VERIFY
     std::string verifyError; /* see verifyWindows */
 #endif
@@ -1217,8 +1228,13 @@ void measureReaders(PlaneRun &run, int top) {
             const TileWindow &window = run.window(reader, j);
             Producer &input = run.producers[run.input(reader, j).from.index()];
             const double rate = static_cast<double>(window.rateNum) / window.rateDen;
-            int64_t alphaNum = reader.alphaNum * window.rateNum;
-            int64_t alphaDen = reader.alphaDen * window.rateDen;
+            /* Rates like 64887 / 65536 multiply up to a fraction that doesn't fit after a few
+               filters in a row. The input is mixed then, which makes it an external (planTree),
+               and its own tree starts at an alpha of 1 again. */
+            constexpr int64_t most = std::numeric_limits<int64_t>::max();
+            const bool fits = reader.alphaNum <= most / window.rateNum && reader.alphaDen <= most / window.rateDen;
+            int64_t alphaNum = fits ? reader.alphaNum * window.rateNum : 1;
+            int64_t alphaDen = fits ? reader.alphaDen * window.rateDen : 1;
             const int64_t divisor = std::gcd(alphaNum, alphaDen);
             alphaNum /= divisor;
             alphaDen /= divisor;
@@ -1235,7 +1251,7 @@ void measureReaders(PlaneRun &run, int top) {
             const int64_t first = floorDiv(static_cast<int64_t>(reader.start) * window.rateNum, window.rateDen) + window.offset - window.haloTop;
             const int start = static_cast<int>(std::clamp<int64_t>(first, 0, input.height));
             const bool fractional = reader.fractional || window.rateDen > 1;
-            if (input.readers && (alphaNum != input.alphaNum || alphaDen != input.alphaDen) && !input.mixed) {
+            if (!input.mixed && (!fits || (input.readers && (alphaNum != input.alphaNum || alphaDen != input.alphaDen)))) {
                 input.mixed = true;
                 if (run.mixedRate < 0)
                     run.mixedRate = input.planIndex;
@@ -1365,8 +1381,8 @@ size_t layoutPlane(PlaneRun &run, int top) {
    own format and size. That is the most any one plane's rings take, as the planes are produced
    one after the other in the same memory. largest is set to the plan node with the largest ring
    of that plane, the deepest of those as large, or -1 when the tree has no rings. mixed is set to
-   a plan node read at different rates, or -1 when there is none. A root whose format varies makes
-   whole frames and has no rings. */
+   a plan node whose rates rule out a ring (Producer::mixed), or -1 when there is none. A root
+   whose format varies makes whole frames and has no rings. */
 size_t ringMemory(const Plan &plan, int &largest, int &mixed) {
     const VSVideoInfo &vi = plan.nodes.back().node->getVideoInfo();
     size_t most = 0;
@@ -1422,7 +1438,8 @@ size_t ringMemory(const Plan &plan, int &largest, int &mixed) {
    Once a walk is otherwise final, the tree is laid out as tiledGetFrame lays it out, and two more
    things can make a rule:
 
-   - A node read at different rates, whose readers drift apart over the plane, is an external.
+   - A node read at different rates, whose readers drift apart over the plane, is an external,
+     and so is one whose rate takes too many digits to tell (measureReaders).
    - When the rings take more than ringMemoryBudget(), the node with the largest ring is an
      external. Its own tree keeps to the budget in turn. Taking the deepest of rings as large
      keeps as much of a uniform chain as fits. Where one reader's halo raised the band of the
@@ -1549,6 +1566,7 @@ void produce(PlaneRun &run, int index, int rows) {
         verifyWindows(run, producer, end);
 #endif
         VSTileRegion region = { producer.plane, producer.width, producer.height, producer.done, end, &node.info.format };
+        VS_LOCK_BOUNDARY("a tiled filter's process");
         filter->process(&region, run.src.data() + producer.first, &producer.dst, node.frameState, filter->instanceData);
         producer.done = end;
     }
@@ -1563,6 +1581,7 @@ bool beginFrame(const VSFusableFilter *desc, VSNode *node, int n, const VSVideoI
     VSMap *outputProps, void **frameState, std::string &error, VSCore *core, const VSAPI *vsapi) {
     char message[1024] = {};
     const VSVideoInfo before = *outputInfo;
+    VS_LOCK_BOUNDARY("a tiled filter's or map's beginFrame");
     if (!desc->beginFrame(n, inputInfo, outputInfo, inputProps, outputProps, frameState, desc->instanceData, message, sizeof(message), core, vsapi)) {
         message[sizeof(message) - 1] = 0;
         error = node->getName() + ": " + (message[0] ? message : "beginFrame failed");
@@ -1749,8 +1768,10 @@ const VSFrame *VS_CC tiledGetFrame(int n, int activationReason, void *instanceDa
 
     for (size_t i = 0; i < plan->nodes.size(); i++) {
         const VSTiledFilter *filter = as<VSTiledFilter>(plan->nodes[i].desc);
-        if (made.nodes[i].begun && filter && filter->endFrame)
+        if (made.nodes[i].begun && filter && filter->endFrame) {
+            VS_LOCK_BOUNDARY("a tiled filter's endFrame");
             filter->endFrame(made.nodes[i].frameState, filter->instanceData);
+        }
     }
 
     /* With filter timing on, the time this call takes is the root's alone: the filters computing

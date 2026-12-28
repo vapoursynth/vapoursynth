@@ -19,6 +19,7 @@
 */
 
 #include "vscore.h"
+#include "lockorder.h"
 #include <cassert>
 #include <bitset>
 #include <chrono>
@@ -87,7 +88,7 @@ void VSThreadPool::runTasks(bool &stop) {
         core->logFatal("Bad SSE state detected after creating new thread");
 #endif
 
-    std::unique_lock<std::mutex> lock(taskLock);
+    VSTrackedLock lock(taskLock, vsLockTask);
 
     std::string deferredLog;
 
@@ -154,7 +155,7 @@ void VSThreadPool::runTasks(bool &stop) {
                     tasks.erase(iter);
 
                     if (frameContext->external)
-                        returnFrame(frameContext, f, lock);
+                        returnFrame(frameContext, std::move(f), lock);
                     else
                         allContexts.erase(frameContext->key);
 
@@ -361,7 +362,7 @@ void VSThreadPool::runTasks(bool &stop) {
                 }
 
                 if (frameContext->external)
-                    returnFrame(frameContext, f, lock);
+                    returnFrame(frameContext, std::move(f), lock);
             } else if (requestedFrames) {
                 // already scheduled, do nothing
             } else {
@@ -416,7 +417,7 @@ void VSThreadPool::runTasks(bool &stop) {
                 // We always need to wait here to unlock the taskLock mutex, if we don't no new work can be added to the queue and the thread will never wake up again
                 // Wait predicates don't work since they're the equivalent of a wrapping while loop
                 do {
-                    newWork.wait(lock);
+                    newWork.wait(lock.native());
                 } while (activeThreads >= maxThreads && !stop);
                 --idleThreads;
                 ++activeThreads;
@@ -431,6 +432,7 @@ VSThreadPool::VSThreadPool(VSCore *core) : core(core), activeThreads(0), idleThr
 
 size_t VSThreadPool::threadCount() {
     std::lock_guard<std::mutex> l(taskLock);
+    VS_LOCK_HELD(vsLockTask);
     return maxThreads;
 }
 
@@ -445,6 +447,7 @@ size_t VSThreadPool::setThreadCount(size_t threads) {
     size_t result;
     {
         std::lock_guard<std::mutex> l(taskLock);
+        VS_LOCK_HELD(vsLockTask);
         maxThreads = threads > 0 ? threads : getNumAvailableThreads();
         if (maxThreads == 0) {
             maxThreads = 1;
@@ -481,6 +484,7 @@ void VSThreadPool::wakeThread() {
 void VSThreadPool::startExternal(const PVSFrameContext &context) {
     assert(context);
     std::lock_guard<std::mutex> l(taskLock);
+    VS_LOCK_HELD(vsLockTask);
     context->reqOrder = ++reqCounter;
     context->reserveThread = context->reserveThread && (allThreads.count(std::this_thread::get_id()) > 0);
     if (context->reserveThread)
@@ -499,7 +503,7 @@ void VSThreadPool::startExternal(const PVSFrameContext &context) {
     }
 }
 
-void VSThreadPool::returnFrame(VSFrameContext *rCtx, const PVSFrame &f, std::unique_lock<std::mutex> &lock) {
+void VSThreadPool::returnFrame(VSFrameContext *rCtx, PVSFrame f, VSTrackedLock &lock) {
     assert(rCtx->frameDone);
     completedExternalFrames.fetch_add(1, std::memory_order_relaxed);
     bool outputLock = rCtx->lockOnOutput;
@@ -511,6 +515,7 @@ void VSThreadPool::returnFrame(VSFrameContext *rCtx, const PVSFrame &f, std::uni
     // don't hold on to frame references only used for processing while waiting to output
     rCtx->availableFrames.clear();
 
+    VS_LOCK_BOUNDARY("an application's frameDone");
     if (rCtx->hasError()) {
         if (outputLock)
             callbackLock.lock();
@@ -528,6 +533,9 @@ void VSThreadPool::returnFrame(VSFrameContext *rCtx, const PVSFrame &f, std::uni
     }
     if (core->enableFrameRefDebug)
         core->logMessage(mtInformation, core->getFrameRefInfo());
+    // the callback may have freed the frame and its cache let go of it, and releasing the last reference to a GPU frame
+    // waits for the GPU to finish writing it
+    f.reset();
     lock.lock();
     if (reserveThread)
         ++activeThreads;
@@ -552,12 +560,13 @@ void VSThreadPool::startInternalRequest(const PVSFrameContext &notify, NodeOutpu
 
 void VSThreadPool::waitForDone() {
     std::unique_lock<std::mutex> m(taskLock);
+    VS_LOCK_HELD(vsLockTask);
     if (idleThreads < allThreads.size())
         allIdle.wait(m, [&] { return idleThreads == allThreads.size(); });
 }
 
 VSThreadPool::~VSThreadPool() {
-    std::unique_lock<std::mutex> m(taskLock);
+    VSTrackedLock m(taskLock, vsLockTask);
     stopThreads = true;
 
     while (!allThreads.empty()) {

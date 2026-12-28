@@ -23,7 +23,7 @@ put the validation layer with synchronization validation under them. Its message
 not to the core log the C fuzzer reports by level, and the settings file also has the layer write
 them to `/tmp/vk_validation.log`, which should stay empty. The layer keeps one descriptor per
 instance open until exit; the fuzzer's descriptor count excludes those and names the rest.
-`linux_tests/run_all.sh` runs them all, and `check_lock_order.sh` runs the C one under the
+`linux_tests/run_all.sh` runs them all, and `check_lock_order.sh` runs the C and C++ ones under the
 lock-order instrumentation.
 
 `tiled_fuzz` is the one to run after any change to `src/core/vstiled.cpp`. It works with the smallest

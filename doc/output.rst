@@ -60,7 +60,8 @@ Options
     Records the time spent in each filter and prints it out at the end of processing. Tiled filters
     running together are timed as one unit. A unit is listed under the filter whose frames were
     requested, followed by the number of filters whose rows were computed together with it, such as
-    ``MaskedMerge+11``. Which filters those were is listed after the times, counted by name.
+    ``MaskedMerge+11``. Which filters those were is listed after the times: the four most frequent
+    names with how many there were of each, then the number of the others.
 
 ``--filter-time-graph FILE``
     Write the output node's filter graph in dot format with time information to file after processing.

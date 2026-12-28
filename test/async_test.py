@@ -4,6 +4,11 @@ import unittest
 
 import vapoursynth as vs
 
+try:
+    from gputestsupport import HAVE_GPU
+except ImportError:
+    from test.gputestsupport import HAVE_GPU
+
 
 class FilterTestSequence(unittest.TestCase):
     def setUp(self):
@@ -80,6 +85,27 @@ class FilterTestSequence(unittest.TestCase):
         fut = self.fail_filter.get_frame_async(1)
         with self.assertRaisesRegex(vs.Error, "Fail"):
             fut.result(2)
+
+    def test_cached_frame_freed_in_its_callback(self):
+        # The callback of a request answered from the cache frees the frame and has the cache drop
+        # it too, which leaves the last reference to the thread pool. Letting go of a GPU frame
+        # waits for the GPU, so that may not happen under the lock every worker needs. A build with
+        # VS_LOCK_ORDER_CHECK reports it when it does.
+        clip = self.core.std.BlankClip(format=vs.GRAYS, width=1920, height=1080, length=4, gpu=HAVE_GPU)
+        self.core.std.SetVideoCache(clip, mode=1)
+
+        def done(frame, error):
+            self.cb_result = (frame.width, error)
+            frame.close()
+            clip.clear_cache()
+            self.condition.set()
+
+        for n in range(clip.num_frames):
+            clip.get_frame(n).close()
+            self.condition.clear()
+            clip.get_frame_async(n, done)
+            self.assertTrue(self.condition.wait(30))
+            self.assertEqual(self.cb_result, (1920, None))
 
 
 if __name__ == "__main__":

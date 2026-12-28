@@ -32,6 +32,7 @@ enum VSLockId {
     vsLockLog,              /* VSCore::logMutex, never held while a handler runs */
     vsLockHandOff,          /* VSVulkanDevice::handOffLock */
     vsLockNodeUnit,         /* VSNode::unitMutex, a leaf */
+    vsLockTask,             /* VSThreadPool::taskLock */
     vsLockCount
 };
 
@@ -41,9 +42,14 @@ const char *vsLockName(int id);
 /* Records (everything already held) -> id, and pops on scope exit. */
 void vsLockOrderPush(int id);
 void vsLockOrderPop(int id);
-/* The boundaries where the core must hold nothing of its own: a filter's getFrame, a release
-   callback, a filter free callback, a plugin function's invoke and a log handler. */
+/* The boundaries where the core must hold nothing of its own: a filter's getFrame, a tiled
+   filter's or map's callbacks, a release callback, a filter free callback, a plugin function's
+   invoke, a log handler and an application's frameDone. */
 void vsLockOrderAssertNoneHeld(const char *boundary);
+/* Where a thread waits for the GPU. Every worker needs taskLock, so a wait under it stops them
+   all. Only the pipeline flush may, whose waits hold cacheLock as well: it runs once every worker
+   is idle (I40). */
+void vsLockOrderAssertGPUWait();
 
 class VSLockHeld {
 public:
@@ -61,6 +67,7 @@ private:
 #define VS_LOCK_ACQUIRED(id) ::vsLockOrderPush(id)
 #define VS_LOCK_RELEASING(id) ::vsLockOrderPop(id)
 #define VS_LOCK_BOUNDARY(what) ::vsLockOrderAssertNoneHeld(what)
+#define VS_LOCK_GPU_WAIT() ::vsLockOrderAssertGPUWait()
 
 #else
 
@@ -68,6 +75,7 @@ private:
 #define VS_LOCK_ACQUIRED(id) ((void)0)
 #define VS_LOCK_RELEASING(id) ((void)0)
 #define VS_LOCK_BOUNDARY(what) ((void)0)
+#define VS_LOCK_GPU_WAIT() ((void)0)
 
 #endif /* VS_LOCK_ORDER_CHECK */
 

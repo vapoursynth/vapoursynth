@@ -3087,11 +3087,18 @@ cdef class VideoNode(RawNode):
         if self.funcs.getAPIVersion() != VAPOURSYNTH_API_VERSION:
             raise Error('tiled_plan needs the core the module was built for')
         cdef VSMap *m
-        with nogil:
-            m = self.funcs.getTiledPlan(self.node, n)
-        if m == NULL:
-            return None
-        return createTiledPlan(m, self, n)
+        cdef EnvironmentData current = _env_current()
+        # makes environment teardown wait for this call or refuse it, as for a frame request,
+        # since it would free the node while the GIL is released
+        fut = _admit_frame_request(_node_env(self, current), current)
+        try:
+            with nogil:
+                m = self.funcs.getTiledPlan(self.node, n)
+            if m == NULL:
+                return None
+            return createTiledPlan(m, self, n)
+        finally:
+            fut.set_result(None)
 
     @property
     def unit_members(self):
@@ -3103,15 +3110,21 @@ cdef class VideoNode(RawNode):
         if self.funcs.getAPIVersion() != VAPOURSYNTH_API_VERSION:
             raise Error('unit_members needs the core the module was built for')
         cdef VSMap *m
-        with nogil:
-            m = self.funcs.getNodeUnitMembers(self.node)
         cdef int i
+        cdef EnvironmentData current = _env_current()
         members = []
+        # admitted for the reason tiled_plan gives
+        fut = _admit_frame_request(_node_env(self, current), current)
         try:
-            for i in range(self.funcs.mapNumElements(m, b'nodes')):
-                members.append((createNode(self.funcs.mapGetNode(m, b'nodes', i, NULL), self.funcs, self.core), self.funcs.mapGetInt(m, b'frames', i, NULL)))
+            with nogil:
+                m = self.funcs.getNodeUnitMembers(self.node)
+            try:
+                for i in range(self.funcs.mapNumElements(m, b'nodes')):
+                    members.append((createNode(self.funcs.mapGetNode(m, b'nodes', i, NULL), self.funcs, self.core), self.funcs.mapGetInt(m, b'frames', i, NULL)))
+            finally:
+                self.funcs.freeMap(m)
         finally:
-            self.funcs.freeMap(m)
+            fut.set_result(None)
         return tuple(members)
 
     def set_output(self, int index = 0, VideoNode alpha = None, int alt_output = 0):

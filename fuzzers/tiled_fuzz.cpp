@@ -25,7 +25,8 @@
    Random windows alone hardly ever ask for two parts of a clip at rows far apart, which is what the
    rings between the filters are hardest to size for. So a good part of the filters come in groups
    that do what scripts do: filter the halves of a clip differently, paste a filtered part back, move
-   a clip or crop off all of a filter.
+   a clip or crop off all of a filter. Another group zooms a few times by a rate with so many digits
+   that the rates multiplied don't fit in 64 bits.
 
    Runs without a GPU, and with the smallest bands of rows there are, which makes the rings as small
    as they get. Setting VS_TILED_BAND_BUDGET in the environment changes that: 131072 is what the
@@ -519,10 +520,13 @@ class Graph {
         VSNode *node;
         int offset; /* of the luma plane */
         int halo;
+        int rateNum = 1;
+        int rateDen = 1;
     };
 
     /* A tiled filter reading each input a number of rows further down, with the format and width of the
-       first one. This is all that cropping, adding borders, stacking and merging are here. */
+       first one. This is all that cropping, adding borders, stacking and merging are here, and with a
+       rate it is a zoom. */
     VSNode *addRows(const std::vector<Rows> &inputs, int height) {
         VSVideoInfo vi = *vsapi->getVideoInfo(inputs[0].node);
         vi.height = height;
@@ -535,6 +539,8 @@ class Graph {
                 tile.windows[p].offset = input.offset / (1 << (p ? vi.format.subSamplingH : 0));
                 tile.windows[p].haloTop = input.halo;
                 tile.windows[p].haloBottom = input.halo;
+                tile.windows[p].rateNum = input.rateNum;
+                tile.windows[p].rateDen = input.rateDen;
             }
             d->tiles.push_back(tile);
         }
@@ -586,7 +592,7 @@ class Graph {
         const int cut = 4 * draw(1, height / 4 - 1);
         const int first = draw(0, 6), second = draw(0, 3), third = draw(0, 2);
         const bool lower = oneIn(2);
-        switch (draw(0, 3)) {
+        switch (draw(0, 4)) {
         case 0: { /* the upper part of one chain over the lower part of another */
             VSNode *upperPart = cropped(filtered(node, first), 0, height - cut);
             stacked(upperPart, cropped(filtered(node, second + third), cut, 0));
@@ -601,6 +607,11 @@ class Graph {
         case 2: { /* moved down or up, the rest cropped off */
             VSNode *moved = bordered(filtered(node, third), lower ? cut : 0, lower ? 0 : cut);
             merged(cropped(moved, lower ? 0 : cut, lower ? cut : 0), filtered(node, second));
+            break;
+        }
+        case 3: { /* zoomed in a little at a time */
+            for (int i = 0; i < first + 3; i++)
+                node = addRows({ { node, 0, third, 64887, 65536 } }, height);
             break;
         }
         default: { /* a filter that is cropped off entirely */

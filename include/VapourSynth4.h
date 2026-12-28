@@ -428,8 +428,10 @@ typedef struct VSFilterDependency {
  * frames whole instead and never runs together with other filters. Its inputs come as frames of
  * any format and size, process is called once per plane over the whole plane, and each frame's
  * format and size reach beginFrame, which may choose the output's where it varies. That is also
- * the quickest way to port a filter whose kernels expect whole planes (see VSTileBuffer). A filter
- * that needs other frames or other planes uses createVideoFilter.
+ * the quickest way to port a filter whose kernels expect whole planes (see VSTileBuffer).
+ *
+ * A filter that reads several planes of a clip to write one gives the clip as an input once for
+ * each of them. A filter that needs other frames uses createVideoFilter.
  *
  * A frame map outputs frames of its inputs unchanged except for their properties: output frame n
  * is one frame of one input, chosen by a function of n. Trim, Splice, SelectEvery and the other
@@ -440,7 +442,13 @@ typedef struct VSFilterDependency {
  * A plane map makes each output plane a plane of one of its inputs, unchanged, all at the same
  * frame: ShufflePlanes, SplitPlanes and CopyFrameProps are plane maps. Tiled filters see through
  * them as well, and an input that a plane map only takes properties from costs no pixels when a
- * tiled filter produces it. */
+ * tiled filter produces it.
+ *
+ * The callbacks of one filter can be called on several threads at the same time, for different
+ * frames and also for the same frame, which more than one of its consumers may be computing. So
+ * they may read instanceData, but must guard whatever they change in it. What belongs to one frame
+ * goes in frameState: every beginFrame call sets its own, and the calls that receive it are never
+ * made at the same time. */
 
 /* Some or all rows of one plane. Row r, counted from the top of the plane, starts at
    ptr + (r & mask) * stride, which vsh::tileRow computes. Only the rows a call may read or write
@@ -489,8 +497,9 @@ typedef enum VSTiledFilterFlags {
 
    Must give the same result for the same n, inputInfo and inputProps: when the core runs filters
    together it is called inside another filter's frame request, once for every request of a frame
-   that nothing caches. Returns non-zero on success. On failure it writes a message to errorMessage
-   (errorMessageSize bytes) and the frame fails with it. */
+   that nothing caches, which can be on several threads at the same time for the same n. Returns
+   non-zero on success. On failure it writes a message to errorMessage (errorMessageSize bytes) and
+   the frame fails with it. */
 typedef int (VS_CC *VSFilterBeginFrame)(int n, const VSVideoInfo *const *inputInfo, VSVideoInfo *outputInfo, const VSMap *const *inputProps, VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, VSCore *core, const VSAPI *vsapi);
 /* Writes rows [region->rowStart, region->rowEnd) of plane region->plane to dst.
 
@@ -561,7 +570,7 @@ typedef struct VSTiledFilterDesc {
    Sets *input to the index of the input the frame comes from, which is 0 on entry, and returns
    the frame's number in that input. A number past either end of the input is clamped to it, as
    requestFrameFilter does. Must not fail, must not call the API and must give the same answer
-   every time it is asked about the same n. */
+   every time it is asked about the same n, also on several threads at the same time. */
 typedef int (VS_CC *VSFilterMapFrame)(int n, int *input, void *instanceData);
 
 typedef struct VSFrameMapFilterDesc {

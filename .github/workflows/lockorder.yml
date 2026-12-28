@@ -4,7 +4,7 @@
 # question it answers -- has anyone added an edge to the lock graph -- changes on the timescale of
 # months, not of pushes. Weekly, plus on demand.
 #
-# A GitHub runner has no GPU, so this reaches only the cache and allocator edges. The GPU half of
+# A GitHub runner has no GPU, so this reaches only the thread pool and cache edges. The GPU half of
 # the graph (vulkanDeviceLock, execPoolsMutex, claimMutex, flushMutex, queueLock) needs a machine
 # with a Vulkan device; run linux_tests/check_lock_order.sh there. The gate reports which expected
 # edges a run did not reach, so a green here is honestly labelled as partial.
