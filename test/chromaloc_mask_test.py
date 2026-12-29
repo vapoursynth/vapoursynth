@@ -379,9 +379,12 @@ class MaskResampleTest(unittest.TestCase):
     def test_half_and_wide_sums(self):
         # Half samples are summed in float and stored as half again, which rounds to one of the
         # two halves around the exact sum: below 1 they are at most 2^-11 apart. 16 bit samples
-        # at 16x16 subsampling have sums past 32 bits, which take the 64 bit path.
-        wide = self.core.query_video_format(vs.YUV, vs.INTEGER, 16, 4, 4).id
-        for fmt, width, height, tolerance in ((vs.YUV420PH, 32, 16, 2.0 ** -11), (wide, 64, 64, None)):
+        # at 16x16 subsampling have sums past 32 bits, which take the 64 bit path. The filters for
+        # 8x8 and 16x16 subsampling are longer than those with a kernel of their own.
+        def query(sample_type, bits, subsampling):
+            return self.core.query_video_format(vs.YUV, sample_type, bits, subsampling, subsampling).id
+        for fmt, width, height, tolerance in ((vs.YUV420PH, 32, 16, 2.0 ** -11), (query(vs.FLOAT, 16, 2), 32, 16, 2.0 ** -11), (query(vs.FLOAT, 32, 2), 32, 16, 1e-5),
+                                              (query(vs.FLOAT, 32, 3), 32, 16, 1e-5), (query(vs.INTEGER, 16, 4), 64, 64, None)):
             for loc in ALL_LOCATIONS:
                 for props in self.ROWS:
                     with self.subTest(format=self.core.get_video_format(fmt).name, location=loc.name, rows=props):
@@ -415,6 +418,27 @@ class MaskResampleTest(unittest.TestCase):
             with self.subTest(format=self.core.get_video_format(fmt).name):
                 mask = self.random_gray(fmt, 4200, 4, seed=11)
                 self.assertEqual(self.merged_chroma(mask, fmt, vs.CHROMA_LEFT)[0], self.reference(mask, fmt, vs.CHROMA_LEFT, {}))
+
+    def test_mask_shorter_than_the_clip(self):
+        # Past its end the last frame of a mask counts, whose chroma is resampled once for all the
+        # frames with the same siting. They are requested at the same time here, so that several
+        # threads need it at once.
+        std = self.core.std
+        locations = (vs.CHROMA_LEFT, vs.CHROMA_TOP, vs.CHROMA_LEFT, vs.CHROMA_BOTTOM, vs.CHROMA_TOP, vs.CHROMA_LEFT)
+        self.core.num_threads = 4
+        for fmt, width, height in ((vs.YUV420P8, 32, 16), (vs.YUV420P8, 4200, 4), (vs.YUV410P8, 32, 16), (vs.YUV420P16, 32, 16), (vs.YUV420PH, 32, 16), (vs.YUV420PS, 32, 16)):
+            for length in (1, 2):
+                with self.subTest(format=self.core.get_video_format(fmt).name, width=width, length=length):
+                    masks = [self.random_gray(fmt, width, height, seed=20 + n, props=self.ROWS[n]) for n in range(length)]
+                    clips = [std.SetFrameProps(std.BlankClip(format=fmt, width=width, height=height, length=1, color=color), _ChromaLocation=loc)
+                             for color in ([0] * 3, [1.0 if self.core.get_video_format(fmt).sample_type == vs.FLOAT else 200] * 3) for loc in locations]
+                    a, b = clips[:len(locations)], clips[len(locations):]
+                    for apply in (lambda a, b, mask: std.MaskedMerge(a, b, mask, first_plane=True), lambda a, b, mask: std.PreMultiply(b, mask)):
+                        out = apply(std.Splice(a), std.Splice(b), std.Splice(masks))
+                        frames = [future.result() for future in [out.get_frame_async(n) for n in range(len(locations))]]
+                        for n, frame in enumerate(frames):
+                            alone = apply(a[n], b[n], masks[min(n, length - 1)]).get_frame(0)
+                            self.assertEqual([memoryview(p).tobytes() for p in frame], [memoryview(p).tobytes() for p in alone], f'frame {n}')
 
     def test_premultiply(self):
         # with chroma at 255 and neutral at 128, the premultiplied chroma is

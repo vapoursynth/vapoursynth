@@ -646,6 +646,10 @@ cdef class EnvironmentPolicyAPI:
                         except BaseException as e:
                             if pending is None:
                                 pending = e
+
+            # after the callbacks, which may still use the core
+            if env.core is not None:
+                env.core.close()
         finally:
             self._finish_destroy(env)
 
@@ -695,14 +699,17 @@ cdef class EnvironmentPolicyAPI:
 
         _unset_logger(env)
 
-        # Invalidate the core wrapper itself
+        # Invalidate the core wrapper itself, detached before it is freed like the nodes and
+        # frames: other threads run while the GIL is released, and must not find a core that is
+        # being freed.
         cdef Core c = env.core
-        if c is not None:
-            if c.core:
-                if c.funcs:
-                    with nogil:
-                        c.funcs.freeCore(c.core)
-                c.core = NULL
+        cdef VSCore *doomed_core
+        if c is not None and c.core:
+            doomed_core = c.core
+            c.core = NULL
+            if c.funcs:
+                with nogil:
+                    c.funcs.freeCore(doomed_core)
 
         with env.lock:
             env.alive = False
@@ -2843,8 +2850,9 @@ cdef class RawNode(object):
         # Clearing the cache releases the frames it held, which for a GPU node reaches the
         # GPU allocator's mutex exactly as freeing a frame does, so the GIL goes for the reason
         # RawFrame.close gives.
-        with nogil:
-            self.funcs.clearNodeCache(self.node)
+        with _CoreCall(self.core):
+            with nogil:
+                self.funcs.clearNodeCache(self.node)
 
     # Inspect API
     cdef bint _inspectable(self):
@@ -3772,17 +3780,59 @@ cdef CoreTimings createCoreTimings(Core core):
     return instance
 
 
+@cython.final
+cdef class _CoreCall(object):
+    """Held around every call that uses a core or one of its nodes without the GIL, since teardown
+    on another thread would free them during the call. Core.close waits for the ones in progress
+    and lets no more begin."""
+    cdef Core core
+
+    def __init__(self, Core core not None):
+        self.core = core
+
+    def __enter__(self):
+        with self.core.calls_lock:
+            if self.core.closed:
+                raise Error("Use of invalidated Core (the environment is being destroyed).")
+            self.core.ensure_valid()
+            if self.core.calls == 0:
+                self.core.idle.acquire()
+            self.core.calls += 1
+
+    def __exit__(self, *exc_info):
+        with self.core.calls_lock:
+            self.core.calls -= 1
+            if self.core.calls == 0:
+                self.core.idle.release()
+
+
 cdef class Core(object):
     cdef int creationFlags
     cdef VSCore *core
     cdef const VSAPI *funcs
 
+    # How many calls are in progress (_CoreCall) and whether close was called, both guarded by
+    # calls_lock. idle is held while there are any, by all of them together.
+    cdef cython.pythread_type_lock calls_lock
+    cdef int calls
+    cdef bint closed
+    cdef object idle
+
     cdef readonly object timings
 
     cdef object __weakref__
 
+    def __cinit__(self):
+        self.idle = Lock()
+
     def __init__(self):
         raise Error('Class cannot be instantiated directly')
+
+    cdef close(self):
+        with self.calls_lock:
+            self.closed = True
+        with self.idle:
+            pass
 
     def __dealloc__(self):
         if self.funcs and self.core != NULL:
@@ -3837,8 +3887,9 @@ cdef class Core(object):
         cdef char err[512]
         cdef int failed
         # released gil: device creation is slow and serialized
-        with nogil:
-            failed = vk.setVulkanDevice(self.core, index, err, 512)
+        with _CoreCall(self):
+            with nogil:
+                failed = vk.setVulkanDevice(self.core, index, err, 512)
         if failed:
             raise Error(err.decode('utf-8', 'backslashreplace'))
 
@@ -3921,14 +3972,17 @@ cdef class Core(object):
         properties.pNext = NULL
         # released gil: this initializes the device on first access, or waits for the thread
         # doing so; see set_vulkan_device. Nothing after the first call can fail, the device is up.
-        with nogil:
-            failed = vk.getVulkanCoreInfo(self.core, &info, err, 512)
-            if not failed:
-                vk.getVulkanHandles(self.core, &handles, err, 512)
-                vk.getVulkanFunctions(self.core, err, 512).vkGetPhysicalDeviceProperties2(handles.physicalDevice, &properties)
-                extensions = vk.getVulkanExtensions(self.core, &num_extensions, err, 512)
-        if failed:
-            raise Error(err.decode('utf-8', 'backslashreplace'))
+        with _CoreCall(self):
+            with nogil:
+                failed = vk.getVulkanCoreInfo(self.core, &info, err, 512)
+                if not failed:
+                    vk.getVulkanHandles(self.core, &handles, err, 512)
+                    vk.getVulkanFunctions(self.core, err, 512).vkGetPhysicalDeviceProperties2(handles.physicalDevice, &properties)
+                    extensions = vk.getVulkanExtensions(self.core, &num_extensions, err, 512)
+            if failed:
+                raise Error(err.decode('utf-8', 'backslashreplace'))
+            # these strings are the core's
+            extension_names = tuple([extensions[i].decode('ascii') for i in range(num_extensions)])
         return { 'name': (<bytes>(<char *>info.deviceName)).decode('utf-8'),
                  'vendor_id': properties.properties.vendorID,
                  'device_memory': info.deviceMemory, 'budget': info.budget,
@@ -3937,7 +3991,7 @@ cdef class Core(object):
                  'export_handle_type': info.exportHandleType,
                  'semaphore_export_handle_type': info.semaphoreExportHandleType,
                  'unified_memory': bool(info.unifiedMemory),
-                 'extensions': tuple([extensions[i].decode('ascii') for i in range(num_extensions)]) }
+                 'extensions': extension_names }
 
     @property
     def flags(self):
@@ -4022,8 +4076,9 @@ cdef class Core(object):
         if h == NULL:
             return False
         # released gil, see _unset_logger
-        with nogil:
-            result = self.funcs.removeLogHandler(h, self.core)
+        with _CoreCall(self):
+            with nogil:
+                result = self.funcs.removeLogHandler(h, self.core)
         return result
 
     def clear_cache(self):
@@ -4031,8 +4086,9 @@ cdef class Core(object):
         # Frees every cached frame and then hands idle GPU memory back to the driver
         # (releaseGPUMemory), all through the GPU allocator's mutex, so the GIL goes for the
         # reason RawFrame.close gives.
-        with nogil:
-            self.funcs.clearCoreCaches(self.core)
+        with _CoreCall(self):
+            with nogil:
+                self.funcs.clearCoreCaches(self.core)
 
     @property
     def core_version(self):
@@ -4434,9 +4490,12 @@ cdef class Function(object):
 
         tname = self.name.encode('utf-8')
         cname = tname
-        with nogil:
-            outm = self.funcs.invoke(self.plugin.plugin, cname, inm)
-        self.funcs.freeMap(inm)
+        try:
+            with _CoreCall(self.plugin.core):
+                with nogil:
+                    outm = self.funcs.invoke(self.plugin.plugin, cname, inm)
+        finally:
+            self.funcs.freeMap(inm)
         cdef const char *err = self.funcs.mapGetError(outm)
         cdef bytes emsg
 

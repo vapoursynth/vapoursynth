@@ -25,8 +25,7 @@ ShufflePlanes
    Properties such as subsampling are determined from the relative size of the
    given planes to combine.
 
-   ShufflePlanes accepts clips with variable format and dimensions only when
-   extracting a single plane.
+   ShufflePlanes only accepts clips with constant format and dimensions.
 
    Below are some examples of useful operations.
 

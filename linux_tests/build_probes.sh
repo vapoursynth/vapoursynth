@@ -46,15 +46,25 @@ if [ ! -f "$VSLIBDIR/libvapoursynth.so" ]; then
 fi
 LIBS="-L$VSLIBDIR -Wl,-rpath,$VSLIBDIR -lvapoursynth -lpthread"
 
-# Vulkan headers: the system ones if present, otherwise the bundled fallback the meson build uses.
-if [ -f /usr/include/vulkan/vulkan_core.h ]; then
-    :
-elif [ -n "$VULKAN_SDK" ]; then
-    INCLUDES="$INCLUDES -I$VULKAN_SDK/include"
-else
-    for d in "$SRCROOT"/subprojects/Vulkan-Headers-*/include "$SRCROOT"/subprojects/vulkan-headers/include; do
-        [ -d "$d" ] && INCLUDES="$INCLUDES -I$d"
+# Vulkan headers: the system ones, the SDK's or the bundled ones the meson build falls back to,
+# whichever VSVulkan4.h compiles with first. The system can have some that are too old for it.
+compiles() {
+    # shellcheck disable=SC2086
+    echo '#include "VSVulkan4.h"' | $CC -std=gnu11 $DEFINES $INCLUDES $1 -fsyntax-only -x c - 2>/dev/null
+}
+if ! compiles; then
+    vulkan=
+    for d in "${VULKAN_SDK:+$VULKAN_SDK/include}" "$SRCROOT"/subprojects/vulkan-headers/include; do
+        if [ -z "$vulkan" ] && [ -d "$d" ] && compiles "-I$d"; then
+            vulkan="-I$d"
+        fi
     done
+    if [ -z "$vulkan" ]; then
+        echo "no Vulkan headers new enough for VSVulkan4.h, get the bundled ones with" >&2
+        echo "\"meson subprojects download vulkan-headers\" or set VULKAN_SDK" >&2
+        exit 1
+    fi
+    INCLUDES="$INCLUDES $vulkan"
 fi
 
 echo "prefix:  $PREFIX"

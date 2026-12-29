@@ -64,6 +64,15 @@ typedef SingleNodeData<LutDataExtra> LutData;
 
 } // namespace
 
+/* Goes before a loop of table lookups. clang would vectorize it although there is no fast way to do
+   the lookups themselves: it takes every index out of a vector and puts every sample back into one,
+   which is up to 1.4x slower. */
+#ifdef __clang__
+#define VS_SCALAR_LOOKUPS _Pragma("clang loop vectorize(disable)")
+#else
+#define VS_SCALAR_LOOKUPS
+#endif
+
 template<typename T, typename U>
 static void lutRow(const T * VS_RESTRICT srcp, U * VS_RESTRICT dstp, int w, const U * VS_RESTRICT lut, [[maybe_unused]] const LutData *d) {
 #ifdef VS_TARGET_CPU_X86
@@ -84,6 +93,7 @@ static void lutRow(const T * VS_RESTRICT srcp, U * VS_RESTRICT dstp, int w, cons
 #endif
     if constexpr (std::is_same_v<U, uint8_t>) {
         constexpr bool le = std::endian::native == std::endian::little;
+        VS_SCALAR_LOOKUPS
         for (int x = 0; x < w; x += 8) {
             uint64_t p = ((uint64_t)lut[srcp[x + 0]] << (le ?  0 : 56))
                 | ((uint64_t)lut[srcp[x + 1]] << (le ?  8 : 48))
@@ -97,6 +107,7 @@ static void lutRow(const T * VS_RESTRICT srcp, U * VS_RESTRICT dstp, int w, cons
         }
     } else if constexpr (std::is_same_v<U, uint16_t>) {
         constexpr bool le = std::endian::native == std::endian::little;
+        VS_SCALAR_LOOKUPS
         for (int x = 0; x < w; x += 4) {
             uint64_t p = ((uint64_t)lut[srcp[x + 0]] << (le ?  0 : 48))
                 | ((uint64_t)lut[srcp[x + 1]] << (le ? 16 : 32))
@@ -105,6 +116,10 @@ static void lutRow(const T * VS_RESTRICT srcp, U * VS_RESTRICT dstp, int w, cons
             std::memcpy(dstp + x, &p, sizeof(p));
         }
     } else {
+        /* clang's vectors are no slower here, except where it gathers the samples, as for Zen 4 */
+#ifdef __AVX512F__
+        VS_SCALAR_LOOKUPS
+#endif
         for (int x = 0; x < w; x++)
             dstp[x] = lut[srcp[x]];
     }

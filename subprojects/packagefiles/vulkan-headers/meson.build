@@ -3,8 +3,9 @@ project('vulkan-headers',
     version: '1.4.370',
 )
 
+# not is_system, see where VapourSynth's meson.build looks for the headers
 vulkan_headers_dep = declare_dependency(
-    include_directories: include_directories('include', is_system: true),
+    include_directories: include_directories('include'),
 )
 
 meson.override_dependency('vulkan-headers', vulkan_headers_dep)

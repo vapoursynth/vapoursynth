@@ -9,9 +9,10 @@
 #   ninja -C build-lockorder install
 #
 # Fails on an edge not in lock_order_expected.txt, on any pair seen in both orders, on anything
-# held at one of the boundaries lockorder.h names, and on a wait for the GPU under taskLock. An
-# expected edge that is not observed is reported but does not fail: coverage depends on the
-# workload, and on a machine with no GPU only the thread pool and cache edges can appear at all.
+# held at one of the boundaries lockorder.h names, on a wait for the GPU under taskLock, and on a
+# workload that hangs, crashes or fails. An expected edge that is not observed is reported but does
+# not fail: coverage depends on the workload, and on a machine with no GPU only the thread pool and
+# cache edges can appear at all.
 set -u
 
 # Every workload is bounded. This runs unattended in CI, and the whole subject here is deadlock:
@@ -21,7 +22,7 @@ PROBE_TIMEOUT="${LOCK_ORDER_PROBE_TIMEOUT:-900}"
 # Which unittest modules to drive. The default is everything; narrowing it is for reproducing a
 # specific edge quickly, and for checking that this gate can still fail.
 TESTS="${LOCK_ORDER_TESTS:-*_test.py}"
-timedout=0
+broken=0
 
 PREFIX="${1:-}"
 if [ -z "$PREFIX" ]; then
@@ -43,7 +44,11 @@ SITE="$(ls -d "$PREFIX"/lib/python3*/site-packages "$PREFIX"/lib/python3*/dist-p
 
 # Refuse to pass on a build without the instrumentation. Without this the gate is green for the
 # most boring reason there is: no reports at all means no unexpected edges.
-"$PY" -c 'import vapoursynth; vapoursynth.core.std.BlankClip().get_frame(0)' > "$WORK/probe.txt" 2>&1
+if ! "$PY" -c 'import vapoursynth; vapoursynth.core.std.BlankClip().get_frame(0)' > "$WORK/probe.txt" 2>&1; then
+    echo "FAIL: $PY can't make a frame with the module in $PREFIX:" >&2
+    sed 's/^/  /' "$WORK/probe.txt" >&2
+    exit 2
+fi
 if ! grep -q "=== lock order" "$WORK/probe.txt"; then
     echo "FAIL: $PREFIX has no lock-order instrumentation -- rebuild with -DVS_LOCK_ORDER_CHECK" >&2
     exit 2
@@ -53,17 +58,27 @@ echo "prefix: $PREFIX"
 echo "python: $PY"
 echo
 
+# ended <name> <exit code> <time limit> <log>: what became of a workload. One that hung, crashed or
+# failed didn't do all it was run for, and the edges it would have added are missing without a trace.
+ended() {
+    echo "  $1 exit=$2"
+    case "$2" in
+        0) return ;;
+        124) echo "  FAIL: $1 timed out after ${3}s" ;;
+        *)
+            echo "  FAIL: $1 crashed or failed, the last it said besides its lock report:"
+            grep -vE '^$|^=== lock order|^  [A-Za-z]+ +-> |^no inversion' "$4" | tail -n 25 | sed 's/^/    /'
+            ;;
+    esac
+    broken=$((broken + 1))
+}
+
 for mode in default staging; do
     [ "$mode" = staging ] && FS=1 || FS=""
     env ${FS:+VS_VULKAN_FORCE_STAGING=1} \
         timeout "$SUITE_TIMEOUT" "$PY" -m unittest discover -s "$SRCROOT/test" -p "$TESTS" \
         > "$WORK/suite_$mode.log" 2>&1
-    rc=$?
-    echo "  suite/$mode exit=$rc"
-    if [ "$rc" = 124 ]; then
-        echo "  FAIL: suite/$mode timed out after ${SUITE_TIMEOUT}s"
-        timedout=1
-    fi
+    ended "suite/$mode" $? "$SUITE_TIMEOUT" "$WORK/suite_$mode.log"
 done
 # Not queueorder_probe, which allocates inside the lockVulkanQueue bracket on purpose: the bracket is
 # tracked as the queue lock it holds, so that shows up as the edges a plugin may not make.
@@ -71,10 +86,10 @@ for p in lo_coverage timelinewait_probe freecore_probe gpu_stress api_fuzz tiled
     if [ -x "$HERE/bin/$p" ]; then
         timeout "$PROBE_TIMEOUT" "$HERE/bin/$p" > "$WORK/probe_$p.log" 2>&1
         rc=$?
-        echo "  probe/$p exit=$rc"
-        if [ "$rc" = 124 ]; then
-            echo "  FAIL: probe/$p timed out after ${PROBE_TIMEOUT}s"
-            timedout=1
+        if [ "$rc" = 3 ]; then
+            echo "  probe/$p exit=3, there is no GPU for it"
+        else
+            ended "probe/$p" "$rc" "$PROBE_TIMEOUT" "$WORK/probe_$p.log"
         fi
     else
         echo "  probe/$p not built, skipped"
@@ -89,8 +104,7 @@ echo
 echo "edges observed:"
 sed 's/^/  /' "$WORK/observed.txt"
 
-fails=0
-[ "$timedout" = 1 ] && fails=$((fails + 1))
+fails=$broken
 
 NEW="$(comm -23 "$WORK/observed.txt" "$WORK/expected.txt")"
 if [ -n "$NEW" ]; then

@@ -282,6 +282,10 @@ endif
 # The core names every extension it enables, the newest of them from 1.4.370, and doesn't build
 # with older headers (see vsvulkan.h). Those count as missing here, so that the subproject takes
 # over instead.
+#
+# The include directory of another dependency, such as zimg's, can hold older ones as well. So these
+# come before the other dependencies of a target, and aren't marked as system headers, which the
+# compiler would search last whatever their order.
 vulkan_headers_check = '''#include <vulkan/vulkan_core.h>
 #if VK_HEADER_VERSION < 370
 #error "Vulkan headers older than 1.4.370"
@@ -293,13 +297,13 @@ if vulkan_headers.found()
 elif is_win
     vulkan_sdk = run_command(py, '-c', 'import os; print(os.environ.get("VULKAN_SDK", ""))', check: true).stdout().strip()
     if vulkan_sdk != ''
-        vulkan_headers = declare_dependency(include_directories: include_directories(vulkan_sdk / 'Include', is_system: true))
+        vulkan_headers = declare_dependency(include_directories: include_directories(vulkan_sdk / 'Include'))
     endif
 endif
 if not cxx.compiles(vulkan_headers_check, dependencies: vulkan_headers, name: 'Vulkan headers 1.4.370 or newer')
     vulkan_headers = subproject('vulkan-headers').get_variable('vulkan_headers_dep')
     if not cxx.compiles(vulkan_headers_check, dependencies: vulkan_headers, name: 'bundled Vulkan headers 1.4.370 or newer')
-        error('Vulkan headers 1.4.370 or newer not found and the bundled fallback did not provide them. Run "meson subprojects update" if it was fetched for an older version, install a current vulkan-headers package or set VULKAN_SDK on Windows; no Vulkan runtime or driver is needed at build or load time.')
+        error('Vulkan headers 1.4.370 or newer not found and the bundled fallback did not provide them. Run "meson subprojects update --reset vulkan-headers glslang" if it was fetched for an older version, install a current vulkan-headers package or set VULKAN_SDK on Windows; no Vulkan runtime or driver is needed at build or load time.')
     endif
 endif
 
@@ -328,7 +332,7 @@ libvapoursynth = library('libvapoursynth',
     ),
     c_args: '-DVS_CORE_EXPORTS',
     cpp_args: '-DVS_CORE_EXPORTS',
-    dependencies: deps + [vulkan_headers, glslang_dep],
+    dependencies: [vulkan_headers] + deps + [glslang_dep],
     gnu_symbol_visibility: 'hidden',
     include_directories: incdir,
     install: true,

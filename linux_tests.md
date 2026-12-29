@@ -98,8 +98,8 @@ Run these first on the plain build; anything failing here makes the rest meaning
 
 | Command | Expected |
 |---|---|
-| `python3 -m unittest discover -s test -p "*_test.py"` | 230 tests, OK with 3 expected failures |
-| `python3 -m unittest discover -s test -p "test*.py"` | 51 tests, OK |
+| `python3 -m unittest discover -s test -p "*_test.py"` | OK with 3 expected failures |
+| `python3 -m unittest discover -s test -p "test*.py"` | OK |
 | `cd test && python3 gpuresize_test.py all` | `all audit checks passed` |
 
 A warning about a plugin using API 3 is normal on a machine with old plugins installed and is not a
@@ -387,8 +387,9 @@ ninja -C build-lockorder install
 It drives both suites, with and without forced staging, and the probes and fuzzers that keep to the
 rules, merges every edge reported, and **fails** on an edge not in `lock_order_expected.txt`, on any
 pair seen in both orders, on anything held at one of the boundaries `lockorder.h` names, on a wait
-for the GPU under the thread pool's lock, and on any workload timing out. An expected edge a run does
-not reach is a coverage note rather than a failure.
+for the GPU under the thread pool's lock, and on any workload that hangs, crashes or fails. An
+expected edge a run does not reach is a coverage note rather than a failure, and so is a probe that
+finds no GPU to run on.
 
 Adding a line to `lock_order_expected.txt` is the point at which someone has to say why a new edge
 is safe. That is the whole purpose: the graph changes silently otherwise.

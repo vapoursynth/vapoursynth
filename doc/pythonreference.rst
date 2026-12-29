@@ -261,9 +261,10 @@ Classes and Functions
    .. py:attribute:: vulkan_devices
 
       A list with one dict per Vulkan device on the system, usable or not:
-      *index*, *name*, *api_version*, *type*, *device_memory*, *usable* and
-      *reason* (why an unusable device is unusable). Works without initializing
-      GPU support on the core.
+      *index*, *name*, *api_version*, *type*, *device_memory*, *usable*,
+      *reason* (why an unusable device is unusable) and *uuid* (in hexadecimal,
+      the same one other APIs such as CUDA report for the device). Works without
+      initializing GPU support on the core.
 
    .. py:attribute:: vulkan_device_info
 
@@ -272,9 +273,14 @@ Classes and Functions
       *device_memory*, *budget* (what the driver says the process may use
       right now), *allocated* (current VapourSynth VRAM use), *limit* (the
       eviction limit), *unified_memory* (whether the device's memory is
-      system RAM) and *extensions* (a tuple with the names of the enabled
-      Vulkan device extensions, see :doc:`gpufilters`). Accessing it
-      initializes the device like the first GPU filter would.
+      system RAM), *extensions* (a tuple with the names of the enabled
+      Vulkan device extensions, see :doc:`gpufilters`), *uuid* (as in
+      *vulkan_devices*) and *export_handle_type* and
+      *semaphore_export_handle_type* (the kinds of handle GPU frames and
+      semaphores can be exported as, a ``VkExternalMemoryHandleTypeFlagBits``
+      and a ``VkExternalSemaphoreHandleTypeFlagBits`` value, 0 where the device
+      can't export them). Accessing it initializes the device like the first
+      GPU filter would.
 
    .. py:attribute:: max_vram_cache_size
 

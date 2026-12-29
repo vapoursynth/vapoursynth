@@ -617,7 +617,7 @@ static void VS_CC shufflePlanesCreate(const VSMap *in, VSMap *out, void *userDat
         RETERROR(residencyMismatchError("ShufflePlanes", planeResidency.mixedAt).c_str());
 
     for (int i = 0; i < outplanes; i++) {
-        if (d->plane[i] < 0 || (vsapi->getVideoInfo(d->nodes[i])->format.colorFamily != cfUndefined && d->plane[i] >= vsapi->getVideoInfo(d->nodes[i])->format.numPlanes))
+        if (d->plane[i] < 0 || d->plane[i] >= vsapi->getVideoInfo(d->nodes[i])->format.numPlanes)
             RETERROR("ShufflePlanes: invalid plane specified");
     }
 
@@ -625,13 +625,10 @@ static void VS_CC shufflePlanesCreate(const VSMap *in, VSMap *out, void *userDat
 
     // compatible format checks
     if (d->format == cfGray) {
-        // gray is always compatible and special, it can work with variable input size clips
-        if (d->vi.format.colorFamily != cfUndefined)
-             vsapi->queryVideoFormat(&d->vi.format, cfGray, d->vi.format.sampleType, d->vi.format.bitsPerSample, 0, 0, core);
+        vsapi->queryVideoFormat(&d->vi.format, cfGray, d->vi.format.sampleType, d->vi.format.bitsPerSample, 0, 0, core);
         d->vi.width = planeWidth(vsapi->getVideoInfo(d->nodes[0]), d->plane[0]);
         d->vi.height = planeHeight(vsapi->getVideoInfo(d->nodes[0]), d->plane[0]);
     } else {
-        // no variable size video with more than one plane, it's just crazy
         int c0height = planeHeight(vsapi->getVideoInfo(d->nodes[0]), d->plane[0]);
         int c0width = planeWidth(vsapi->getVideoInfo(d->nodes[0]), d->plane[0]);
         int c1height = planeHeight(vsapi->getVideoInfo(d->nodes[1]), d->plane[1]);
@@ -2939,17 +2936,17 @@ static void VS_CC setFramePropsCreate(const VSMap *in, VSMap *out, void *userDat
 
     d->node = vsapi->mapGetNode(in, "clip", 0, nullptr);
 
+    int numKeys = vsapi->mapNumKeys(in);
+    for (int i = 0; i < numKeys; i++) {
+        const char *key = vsapi->mapGetKey(in, i);
+        int type = vsapi->mapGetType(in, key);
+        if ((type == ptVideoNode || type == ptAudioNode || type == ptFunction) && strcmp(key, "clip"))
+            RETERROR(("SetFrameProps: nodes and functions cannot be stored as frame properties ('" + std::string(key) + "')").c_str());
+    }
+
     d->props = vsapi->createMap();
     vsapi->copyMap(in, d->props);
     vsapi->mapDeleteKey(d->props, "clip");
-
-    int numKeys = vsapi->mapNumKeys(d->props);
-    for (int i = 0; i < numKeys; i++) {
-        const char *key = vsapi->mapGetKey(d->props, i);
-        int type = vsapi->mapGetType(d->props, key);
-        if (type == ptVideoNode || type == ptAudioNode || type == ptFunction)
-            RETERROR(("SetFrameProps: nodes and functions cannot be stored as frame properties ('" + std::string(key) + "')").c_str());
-    }
 
     createPropertyFilter(out, "SetFrameProps", d->node, setFramePropsBeginFrame, setFramePropsFree, d.get(), core, vsapi);
     d.release();

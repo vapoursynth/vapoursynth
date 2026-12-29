@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <algorithm>
@@ -416,10 +417,11 @@ bool maskRowsOf(const VSMap *props, const VSVideoInfo *vi, const char *what, int
     return true;
 }
 
-/* What beginFrame finds for a frame, in frameState: the range offset, the chroma location and the
-   MaskRows. Float formats keep 0 for the offset, which their kernels never read. */
-void *packMaskFrame(unsigned offset, int loc, int rows) {
-    return reinterpret_cast<void *>((static_cast<uintptr_t>(offset) << 6) | (static_cast<uintptr_t>(rows) << 3) | static_cast<uintptr_t>(loc));
+/* What beginFrame finds for a frame, in frameState: the range offset, whether the frame is past the
+   mask's end (StillMask), the MaskRows and the chroma location. Float formats keep 0 for the
+   offset, which their kernels never read. */
+void *packMaskFrame(unsigned offset, bool still, int rows, int loc) {
+    return reinterpret_cast<void *>((static_cast<uintptr_t>(offset) << 6) | (static_cast<uintptr_t>(still) << 5) | (static_cast<uintptr_t>(rows) << 3) | static_cast<uintptr_t>(loc));
 }
 
 unsigned frameOffset(void *frameState) {
@@ -431,7 +433,11 @@ int frameLocation(void *frameState) {
 }
 
 int frameRows(void *frameState) {
-    return static_cast<int>((reinterpret_cast<uintptr_t>(frameState) >> 3) & 7);
+    return static_cast<int>((reinterpret_cast<uintptr_t>(frameState) >> 3) & 3);
+}
+
+bool frameStill(void *frameState) {
+    return (reinterpret_cast<uintptr_t>(frameState) >> 5) & 1;
 }
 
 int mirrorIndex(int i, int n) {
@@ -451,30 +457,45 @@ enum class MaskSample { Byte, Word, Half, Float };
 template<MaskSample K>
 using MaskSampleType = std::conditional_t<K == MaskSample::Byte, uint8_t, std::conditional_t<K == MaskSample::Float, float, uint16_t>>;
 
+/* The sums are exact integers for integer samples and float otherwise, of type Acc. loadMask and
+   maskWeight give a sample and the weight of an axis's tap j in that type, and maskResult the
+   output sample for a sum, integer ones rounded half up. */
+template<MaskSample K, typename Acc>
+Acc loadMask(MaskSampleType<K> x) {
+    if constexpr (K == MaskSample::Half)
+        return halfToFloat(x);
+    else
+        return static_cast<Acc>(x);
+}
+
+template<MaskSample K, typename Acc>
+Acc maskWeight(const MaskAxis &axis, int j) {
+    if constexpr (K == MaskSample::Byte || K == MaskSample::Word)
+        return static_cast<Acc>(axis.weight[j]);
+    else
+        return axis.fweight[j];
+}
+
+template<MaskSample K, typename Acc>
+MaskSampleType<K> maskResult(Acc sum, [[maybe_unused]] int shift, [[maybe_unused]] unsigned maxval) {
+    if constexpr (K == MaskSample::Half) {
+        return floatToHalf(sum);
+    } else if constexpr (K == MaskSample::Float) {
+        return sum;
+    } else {
+        const Acc half = shift ? static_cast<Acc>(Acc(1) << (shift - 1)) : Acc(0);
+        return static_cast<MaskSampleType<K>>(std::min<Acc>(static_cast<Acc>(static_cast<Acc>(sum + half) >> shift), static_cast<Acc>(maxval)));
+    }
+}
+
 /* Samples x0 to x0 + count - 1 of one row of a chroma plane's mask into out, from rows, the mask
-   rows its vertical taps read in a plane width samples wide. Acc holds the sums: exact integers for
-   integer samples, float otherwise. S is the horizontal factor when it is a constant, 0 to take it
-   from h; a constant one lets the horizontal pass load its columns as vectors. */
-template<MaskSample K, typename Acc, int S>
+   rows its vertical taps read in a plane width samples wide. */
+template<MaskSample K, typename Acc>
 void resampleMaskChunk(const MaskAxis &v, const uint8_t *const *rows, const MaskAxis &h, int width, int x0, int count, unsigned maxval, void *dst) {
     using T = MaskSampleType<K>;
-    constexpr bool integer = K == MaskSample::Byte || K == MaskSample::Word;
-    auto load = [](T x) -> Acc {
-        if constexpr (K == MaskSample::Half)
-            return halfToFloat(x);
-        else
-            return static_cast<Acc>(x);
-    };
-    auto weight = [](const MaskAxis &axis, int j) -> Acc {
-        if constexpr (integer)
-            return axis.weight[j];
-        else
-            return axis.fweight[j];
-    };
-    auto vweight = [&](int j) { return weight(v, j); };
 
     Acc tmp[maskChunkColumns + maxChromaTaps];
-    const int s = S ? S : h.factor;
+    const int s = h.factor;
     const int first = s * x0 + h.origin;
     const int columns = s * (count - 1) + h.taps;
     /* The columns that need no mirroring in one pass that vectorizes, the few at the edges apart. */
@@ -484,9 +505,9 @@ void resampleMaskChunk(const MaskAxis &v, const uint8_t *const *rows, const Mask
         tmp[k] = 0;
     for (int j = 0; j < v.taps; j++) {
         const T *row = reinterpret_cast<const T *>(rows[j]);
-        const Acc w = vweight(j);
+        const Acc w = maskWeight<K, Acc>(v, j);
         for (int k = lo; k < hi; k++)
-            tmp[k] += w * load(row[first + k]);
+            tmp[k] += w * loadMask<K, Acc>(row[first + k]);
     }
     for (int k = 0; k < columns; k++) {
         if (k == lo)
@@ -496,44 +517,32 @@ void resampleMaskChunk(const MaskAxis &v, const uint8_t *const *rows, const Mask
         const int column = mirrorIndex(first + k, width);
         Acc sum = 0;
         for (int j = 0; j < v.taps; j++)
-            sum += vweight(j) * load(reinterpret_cast<const T *>(rows[j])[column]);
+            sum += maskWeight<K, Acc>(v, j) * loadMask<K, Acc>(reinterpret_cast<const T *>(rows[j])[column]);
         tmp[k] = sum;
     }
 
     /* The horizontal pass a tap at a time over the whole chunk, which is the loop that vectorizes.
        Each sample still adds its taps in order, so float sums are the same as one sample at a time. */
-    int shift = 0;
-    Acc init = 0;
-    if constexpr (integer) {
-        shift = v.shift + h.shift;
-        init = shift ? Acc(1) << (shift - 1) : 0;
-    }
     Acc sum[maskChunkColumns];
     for (int i = 0; i < count; i++)
-        sum[i] = init;
+        sum[i] = 0;
     for (int j = 0; j < h.taps; j++) {
-        const Acc w = weight(h, j);
+        const Acc w = maskWeight<K, Acc>(h, j);
         const Acc *column = tmp + j;
         for (int i = 0; i < count; i++)
             sum[i] += w * column[s * i];
     }
 
     T *out = static_cast<T *>(dst);
-    for (int i = 0; i < count; i++) {
-        if constexpr (integer)
-            out[i] = static_cast<T>(std::min<Acc>(sum[i] >> shift, maxval));
-        else if constexpr (K == MaskSample::Half)
-            out[i] = floatToHalf(sum[i]);
-        else
-            out[i] = sum[i];
-    }
+    for (int i = 0; i < count; i++)
+        out[i] = maskResult<K, Acc>(sum[i], v.shift + h.shift, maxval);
 }
 
-/* The integer resample for the tap counts subsampling by 2 and 4 gives (and 1 for an axis that
-   isn't subsampled), with the counts constants: each output of a pass then adds all its taps in a
-   register and is stored once, where resampleMaskChunk adds a tap at a time to sums in memory.
-   Integer sums are exact, so the result is the same. VT is the vertical taps; S and HT the
-   horizontal factor and taps. */
+/* The same for the tap counts subsampling by 2 and 4 gives (and 1 for an axis that isn't
+   subsampled), with the counts constants: each output of a pass then adds all its taps in a
+   register and is stored once, where resampleMaskChunk adds a tap at a time to sums in memory. The
+   taps are added in the same order, so float sums are the same as well. VT is the vertical taps; S
+   and HT the horizontal factor and taps. */
 template<MaskSample K, typename Acc, int VT>
 void resampleMaskVertical(const MaskAxis &v, const uint8_t *const *rows, int width, int first, int columns, Acc *tmp) {
     using T = MaskSampleType<K>;
@@ -541,14 +550,14 @@ void resampleMaskVertical(const MaskAxis &v, const uint8_t *const *rows, int wid
     Acc w[VT];
     for (int j = 0; j < VT; j++) {
         row[j] = reinterpret_cast<const T *>(rows[j]);
-        w[j] = static_cast<Acc>(v.weight[j]);
+        w[j] = maskWeight<K, Acc>(v, j);
     }
     const int lo = std::clamp(-first, 0, columns);
     const int hi = std::clamp(width - first, lo, columns);
     for (int k = lo; k < hi; k++) {
-        Acc sum = static_cast<Acc>(w[0] * row[0][first + k]);
+        Acc sum = static_cast<Acc>(w[0] * loadMask<K, Acc>(row[0][first + k]));
         for (int j = 1; j < VT; j++)
-            sum = static_cast<Acc>(sum + w[j] * row[j][first + k]);
+            sum = static_cast<Acc>(sum + w[j] * loadMask<K, Acc>(row[j][first + k]));
         tmp[k] = sum;
     }
     for (int k = 0; k < columns; k++) {
@@ -559,7 +568,7 @@ void resampleMaskVertical(const MaskAxis &v, const uint8_t *const *rows, int wid
         const int column = mirrorIndex(first + k, width);
         Acc sum = 0;
         for (int j = 0; j < VT; j++)
-            sum = static_cast<Acc>(sum + w[j] * row[j][column]);
+            sum = static_cast<Acc>(sum + w[j] * loadMask<K, Acc>(row[j][column]));
         tmp[k] = sum;
     }
 }
@@ -569,15 +578,13 @@ void resampleMaskHorizontal(const MaskAxis &h, const Acc *tmp, int count, int sh
     using T = MaskSampleType<K>;
     Acc w[HT];
     for (int j = 0; j < HT; j++)
-        w[j] = static_cast<Acc>(h.weight[j]);
-    const Acc init = shift ? static_cast<Acc>(Acc(1) << (shift - 1)) : Acc(0);
-    const Acc limit = static_cast<Acc>(maxval);
+        w[j] = maskWeight<K, Acc>(h, j);
     T *out = static_cast<T *>(dst);
     for (int i = 0; i < count; i++) {
-        Acc sum = init;
-        for (int j = 0; j < HT; j++)
+        Acc sum = static_cast<Acc>(w[0] * tmp[S * i]);
+        for (int j = 1; j < HT; j++)
             sum = static_cast<Acc>(sum + w[j] * tmp[S * i + j]);
-        out[i] = static_cast<T>(std::min<Acc>(static_cast<Acc>(sum >> shift), limit));
+        out[i] = maskResult<K, Acc>(sum, shift, maxval);
     }
 }
 
@@ -604,26 +611,19 @@ bool resampleMaskFixedV(const MaskAxis &v, const uint8_t *const *rows, const Mas
     return true;
 }
 
-/* resampleMaskChunk with the factor of 4:2:0 and 4:2:2 made a constant, or for integer masks the
-   fixed tap counts above when they apply. */
+/* The fixed tap counts above cover everything but an axis subsampled by 8 or 16. */
 template<MaskSample K, typename Acc>
 void resampleMask(const MaskAxis &v, const uint8_t *const *rows, const MaskAxis &h, int width, int x0, int count, unsigned maxval, void *dst) {
-    if constexpr (K == MaskSample::Byte || K == MaskSample::Word) {
-        bool done = false;
-        switch (v.taps) {
-        case 1: done = resampleMaskFixedV<K, Acc, 1>(v, rows, h, width, x0, count, maxval, dst); break;
-        case 3: done = resampleMaskFixedV<K, Acc, 3>(v, rows, h, width, x0, count, maxval, dst); break;
-        case 4: done = resampleMaskFixedV<K, Acc, 4>(v, rows, h, width, x0, count, maxval, dst); break;
-        case 7: done = resampleMaskFixedV<K, Acc, 7>(v, rows, h, width, x0, count, maxval, dst); break;
-        case 8: done = resampleMaskFixedV<K, Acc, 8>(v, rows, h, width, x0, count, maxval, dst); break;
-        }
-        if (done)
-            return;
+    bool done = false;
+    switch (v.taps) {
+    case 1: done = resampleMaskFixedV<K, Acc, 1>(v, rows, h, width, x0, count, maxval, dst); break;
+    case 3: done = resampleMaskFixedV<K, Acc, 3>(v, rows, h, width, x0, count, maxval, dst); break;
+    case 4: done = resampleMaskFixedV<K, Acc, 4>(v, rows, h, width, x0, count, maxval, dst); break;
+    case 7: done = resampleMaskFixedV<K, Acc, 7>(v, rows, h, width, x0, count, maxval, dst); break;
+    case 8: done = resampleMaskFixedV<K, Acc, 8>(v, rows, h, width, x0, count, maxval, dst); break;
     }
-    if (h.factor == 2)
-        resampleMaskChunk<K, Acc, 2>(v, rows, h, width, x0, count, maxval, dst);
-    else
-        resampleMaskChunk<K, Acc, 0>(v, rows, h, width, x0, count, maxval, dst);
+    if (!done)
+        resampleMaskChunk<K, Acc>(v, rows, h, width, x0, count, maxval, dst);
 }
 
 /* Calls fn(y, x0, count, maskChunk) for every chunk of the rows of region, a subsampled chroma
@@ -669,6 +669,41 @@ void forEachResampledMaskChunk(const MaskResampler &r, const VSVideoFormat &fmt,
             fn(y, x0, count, static_cast<const void *>(maskChunk));
         }
     }
+}
+
+/* A mask shorter than the clip, often a single image, repeats its last frame for all the frames of
+   the clip past its end. Those share its resampled chroma, which the first of them makes, once for
+   each chroma location, as that is a property of the clip's frames. */
+struct StillMask {
+    struct alignas(64) Block { uint8_t bytes[64]; }; /* rows are aligned like a frame's */
+    int length = 0; /* of the mask */
+    std::mutex lock;
+    std::vector<Block> plane[numChromaLocations];
+};
+
+/* forEachResampledMaskChunk, or past the mask's end the same with whole rows from still. */
+template<typename Fn>
+void forEachMaskChunk(const MaskResampler &r, StillMask &still, const VSVideoFormat &fmt, const VSTileBuffer &mask, int width, int height, void *frameState, const VSTileRegion *region, Fn fn) {
+    if (!frameStill(frameState)) {
+        forEachResampledMaskChunk(r, fmt, mask, width, height, frameState, region, fn);
+        return;
+    }
+    const size_t stride = (static_cast<size_t>(region->width) * fmt.bytesPerSample + sizeof(StillMask::Block) - 1) / sizeof(StillMask::Block);
+    std::vector<StillMask::Block> &plane = still.plane[frameLocation(frameState)];
+    {
+        std::lock_guard<std::mutex> lock(still.lock);
+        if (plane.empty()) {
+            plane.resize(stride * region->height);
+            VSTileRegion whole = *region;
+            whole.rowStart = 0;
+            whole.rowEnd = region->height;
+            forEachResampledMaskChunk(r, fmt, mask, width, height, frameState, &whole, [&](int y, int x0, int count, const void *chunk) {
+                std::memcpy(reinterpret_cast<uint8_t *>(plane.data() + y * stride) + static_cast<size_t>(x0) * fmt.bytesPerSample, chunk, static_cast<size_t>(count) * fmt.bytesPerSample);
+            });
+        }
+    }
+    for (int y = region->rowStart; y < region->rowEnd; y++)
+        fn(y, 0, region->width, static_cast<const void *>(plane.data() + y * stride));
 }
 
 } // namespace
@@ -719,6 +754,7 @@ typedef struct {
     const VSVideoInfo *vi;
     PreMultiplyKernel kernel;
     MaskResampler resampler; /* the alpha for subsampled chroma */
+    mutable StillMask still;
 } PreMultiplyDataExtra;
 
 typedef VariableNodeData<PreMultiplyDataExtra> PreMultiplyData;
@@ -746,7 +782,7 @@ static unsigned getLimitedRangeOffset(const VSFrame *f, const VSVideoFormat &fmt
 
 /* The offset, and for subsampled chroma the chroma location and how resize reads the alpha's rows,
    which the clip's and the alpha's properties give. */
-static int VS_CC preMultiplyBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC preMultiplyBeginFrame(int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const PreMultiplyData *d = static_cast<const PreMultiplyData *>(instanceData);
     const VSVideoFormat &fmt = d->vi->format;
     const unsigned offset = fmt.sampleType == stInteger ? getLimitedRangeOffset(inputProps[0], fmt, vsapi) : 0;
@@ -757,7 +793,7 @@ static int VS_CC preMultiplyBeginFrame([[maybe_unused]] int n, [[maybe_unused]] 
         if (!maskRowsOf(inputProps[1], d->vi, "alpha", rows, errorMessage, errorMessageSize, vsapi))
             return 0;
     }
-    *frameState = packMaskFrame(offset, loc, rows);
+    *frameState = packMaskFrame(offset, n >= d->still.length, rows, loc);
     return 1;
 }
 
@@ -768,7 +804,7 @@ static void VS_CC preMultiplyProcess(const VSTileRegion *region, const VSTileBuf
     const unsigned depth = static_cast<unsigned>(f.bitsPerSample);
     const unsigned offset = (region->plane > 0 && f.colorFamily == cfYUV) ? (1u << (depth - 1)) : frameOffset(frameState);
     if (region->plane > 0 && d->resampler.active) {
-        forEachResampledMaskChunk(d->resampler, f, src[1], d->vi->width, d->vi->height, frameState, region, [&](int y, int x0, int count, const void *alpha) {
+        forEachMaskChunk(d->resampler, d->still, f, src[1], d->vi->width, d->vi->height, frameState, region, [&](int y, int x0, int count, const void *alpha) {
             const size_t at = static_cast<size_t>(x0) * f.bytesPerSample;
             d->kernel(vsh::tileRow(&src[0], y) + at, alpha, vsh::tileRow(dst, y) + at, depth, offset, static_cast<unsigned>(count));
         });
@@ -862,6 +898,7 @@ static void VS_CC preMultiplyCreate(const VSMap *in, VSMap *out, void *userData,
 
     /* The alpha's first plane serves every plane, resampled for subsampled chroma. */
     d->resampler = maskResampler(fmt, subsampled);
+    d->still.length = alphavi->numFrames;
     VSNode *inputs[] = { d->nodes[0], d->nodes[1] };
     createTiledFilter(out, "PreMultiply", d->vi, inputs, 2, 0, preMultiplyProcess, preMultiplyBeginFrame, filterFree<PreMultiplyData>, d.get(), core, vsapi,
         0, nullptr, nullptr, fmt.numPlanes > 1 ? 1 << 1 : 0);
@@ -1028,6 +1065,7 @@ typedef struct {
     bool checkRange;        // premultiplied integer, so clipa and clipb must agree on range
     MaskMergeKernel kernel;
     MaskResampler resampler; /* the mask's first plane for subsampled chroma */
+    mutable StillMask still;
 } MaskedMergeDataExtra;
 
 typedef VariableNodeData<MaskedMergeDataExtra> MaskedMergeData;
@@ -1055,7 +1093,7 @@ static const KernelTable<MaskMergeKernel> maskMergePremulKernels = {
    Leaves clipa's range offset in *frameState for maskedMergeProcess, and when the mask's first
    plane is resampled for subsampled chroma, clipa's chroma location and how resize reads the mask's
    rows. */
-static int VS_CC maskedMergeBeginFrame([[maybe_unused]] int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
+static int VS_CC maskedMergeBeginFrame(int n, [[maybe_unused]] const VSVideoInfo *const *inputInfo, [[maybe_unused]] VSVideoInfo *outputInfo, const VSMap *const *inputProps, [[maybe_unused]] VSMap *outputProps, void **frameState, void *instanceData, char *errorMessage, int errorMessageSize, [[maybe_unused]] VSCore *core, const VSAPI *vsapi) {
     const MaskedMergeData *d = static_cast<const MaskedMergeData *>(instanceData);
     const VSVideoFormat &fmt = d->vi->format;
     int loc = 0;
@@ -1076,7 +1114,7 @@ static int VS_CC maskedMergeBeginFrame([[maybe_unused]] int n, [[maybe_unused]] 
     int rows = mrFrame;
     if (d->resampler.active && !maskRowsOf(inputProps[2], d->vi, "mask", rows, errorMessage, errorMessageSize, vsapi))
         return 0;
-    *frameState = packMaskFrame(offset1, loc, rows);
+    *frameState = packMaskFrame(offset1, n >= d->still.length, rows, loc);
     return 1;
 }
 
@@ -1088,7 +1126,7 @@ static void VS_CC maskedMergeProcess(const VSTileRegion *region, const VSTileBuf
     const unsigned depth = static_cast<unsigned>(f.bitsPerSample);
     const unsigned offset = (region->plane > 0 && f.colorFamily == cfYUV) ? (1u << (depth - 1)) : frameOffset(frameState);
     if (region->plane > 0 && d->resampler.active) {
-        forEachResampledMaskChunk(d->resampler, f, src[2], d->vi->width, d->vi->height, frameState, region, [&](int y, int x0, int count, const void *mask) {
+        forEachMaskChunk(d->resampler, d->still, f, src[2], d->vi->width, d->vi->height, frameState, region, [&](int y, int x0, int count, const void *mask) {
             const size_t at = static_cast<size_t>(x0) * f.bytesPerSample;
             d->kernel(vsh::tileRow(&src[0], y) + at, vsh::tileRow(&src[1], y) + at, mask, vsh::tileRow(dst, y) + at, depth, offset, static_cast<unsigned>(count));
         });
@@ -1261,6 +1299,7 @@ static void VS_CC maskedMergeCreate(const VSMap *in, VSMap *out, void *userData,
        whole, and subsampled chroma resamples it. */
     const bool firstPlaneForAll = d->first_plane && d->vi->format.numPlanes > 1 && (d->process[1] || d->process[2]);
     d->resampler = maskResampler(d->vi->format, need_chroma_resize);
+    d->still.length = maskvi->numFrames;
     VSNode *inputs[] = { d->nodes[0], d->nodes[1], d->nodes[2] };
     createTiledFilter(out, "MaskedMerge", d->vi, inputs, 3, unprocessedPlanes(d->process, d->vi->format.numPlanes), maskedMergeProcess,
         maskedMergeBeginFrame, filterFree<MaskedMergeData>, d.get(), core, vsapi, 0, nullptr, nullptr, firstPlaneForAll ? 1 << 2 : 0);

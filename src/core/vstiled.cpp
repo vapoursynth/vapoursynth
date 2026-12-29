@@ -2232,9 +2232,9 @@ VSNode *createFusableFilterNode(const char *name, const VSPlaneMapFilterDesc *de
     /* An output whose format or size varies has those of each frame of the input giving its planes,
        which can only work when that one input gives all of them, each as itself. */
     const bool variable = vi->format.colorFamily == cfUndefined || !vi->width;
-    const int numPlanes = variable ? 3 : vi->format.numPlanes;
+    const int numPlanes = vi->format.colorFamily == cfUndefined ? 3 : vi->format.numPlanes;
     if (variable)
-        for (int p = 0; p < 3; p++)
+        for (int p = 0; p < numPlanes; p++)
             if (desc->planeInput[p] != desc->planeInput[0] || desc->planeSource[p] != p)
                 return fail("an output whose format or size varies must be every plane of one input, each as itself");
     std::vector<char> givesPlanes(desc->numInputs, 0);

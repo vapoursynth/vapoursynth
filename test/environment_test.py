@@ -1014,6 +1014,86 @@ class DestroyCallbackTest(unittest.TestCase):
             self.assertTrue(frame.closed)
 
     @subprocess_runner
+    def test_callbacks_can_use_the_core(self):
+        results = []
+        with _with_policy() as pol:
+            env = pol._api.create_environment()
+            with pol._api.wrap_environment(env).use():
+                clip = vs.core.std.BlankClip(width=16, height=16, length=3)
+
+                def callback():
+                    vs.core.clear_cache()
+                    clip.clear_cache()
+                    results.append(vs.core.std.Invert(clip).num_frames)
+                vs.register_on_destroy(callback)
+            pol._api.destroy_environment(env)
+        self.assertEqual(results, [3])
+
+    @subprocess_runner
+    def test_core_being_freed_is_not_found(self):
+        # Freeing the core lets go of its log handlers, so this one goes in the middle of that.
+        seen = []
+
+        class Handler:
+            def __init__(self, core):
+                self.core = core
+
+            def __call__(self, level, message):
+                pass
+
+            def __del__(self):
+                try:
+                    seen.append(self.core.num_threads)
+                except vs.Error as e:
+                    seen.append(str(e))
+
+        with _with_policy() as pol:
+            env = pol._api.create_environment()
+            with pol._api.wrap_environment(env).use():
+                vs.core.core.add_log_handler(Handler(vs.core.core))
+            pol._api.destroy_environment(env)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("invalidated", str(seen[0]))
+
+    @subprocess_runner
+    def test_core_is_not_freed_during_a_call(self):
+        # These use the core or a node of it without the GIL. Destroying the environment on another
+        # thread waits for the calls in progress, and any after that find the core gone, where it
+        # used to be freed under them.
+        calls = (lambda core, clip: core.clear_cache(), lambda core, clip: clip.clear_cache(), lambda core, clip: core.std.Invert(clip),
+                 lambda core, clip: core.remove_log_handler(core.add_log_handler(lambda level, message: None)))
+        with _with_policy() as pol:
+            for n in range(120):
+                env = pol._api.create_environment()
+                wrapped = pol._api.wrap_environment(env)
+                with wrapped.use():
+                    core = vs.core.core
+                    clip = core.std.BlankClip(width=320, height=240, length=8)
+                    for frame in clip.frames():
+                        frame.close()
+                started = threading.Barrier(5)
+                ended = []
+
+                def run(call=calls[n % len(calls)], core=core, clip=clip, wrapped=wrapped, started=started, ended=ended):
+                    with wrapped.use():
+                        started.wait()
+                        try:
+                            while True:
+                                call(core, clip)
+                        except vs.Error as e:
+                            ended.append(str(e))
+
+                threads = [threading.Thread(target=run) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                started.wait()
+                time.sleep(0.0003 * (n % 5))
+                pol._api.destroy_environment(env)
+                for thread in threads:
+                    thread.join()
+                self.assertEqual(["invalidated" in message for message in ended], [True] * 4, ended)
+
+    @subprocess_runner
     def test_rejected_filter_creation_does_not_strand_the_input(self):
         # resize hands its instance to the factory; a rejected VSVideoInfo used to leave the
         # instance, and the input node reference it holds, alive for the life of the process

@@ -1211,6 +1211,11 @@ class AudioNode(RawNode):
     @property
     def channels(self) -> ChannelLayout: ...
 
+    def output(
+        self, fileobj: BinaryIO, wav: bool = False, w64: bool = False,
+        progress_update: Callable[[int, int], None] | None = None, prefetch: int = 0, backlog: int = -1
+    ) -> None: ...
+
     def get_frame(self, n: int) -> AudioFrame: ...
 
     @overload  # type: ignore[override]

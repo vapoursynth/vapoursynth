@@ -49,10 +49,10 @@ echo "prefix:        $PREFIX"
 echo "python:        $PY"
 echo "forced staging: ${VS_VULKAN_FORCE_STAGING:-0}"
 
-run "unit tests (expect 230, OK with 3 expected failures)" \
+run "unit tests (expect OK with 3 expected failures)" \
     "$PY" -m unittest discover -s "$SRCROOT/test" -p "*_test.py"
 
-run "unit tests (expect 51, OK)" \
+run "binding tests (expect OK)" \
     "$PY" -m unittest discover -s "$SRCROOT/test" -p "test*.py"
 
 # Three sections, three steps. Running them as one "all" reports a gpu-section failure under an

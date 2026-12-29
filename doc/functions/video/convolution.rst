@@ -17,7 +17,7 @@ Convolution
 
    *clip*
       Clip to process. It must have integer sample type and bit depth
-      between 8 and 16, or float sample type and bit depth of 32. If
+      between 8 and 16, or float sample type and bit depth of 16 or 32. If
       there are any frames with other formats, an error will be
       returned.
 

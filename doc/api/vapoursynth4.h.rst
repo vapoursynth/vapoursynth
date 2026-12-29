@@ -1269,11 +1269,12 @@ struct VSTileBuffer
 
    Rows are addressed by their number in the plane, counted from the top: row
    *r* starts at ``ptr + (r & mask) * stride``, which is what vsh::tileRow
-   computes. With a *mask* of all ones the buffer is a whole plane; otherwise
-   it is a ring of a power of two rows where only the rows the current call
-   may read or write are present and the others alias them, so nothing outside
-   those rows may be touched. Within a row the padding up to *stride* may be
-   read and written exactly as in a frame.
+   computes. Only the rows the current call may read or write are guaranteed to
+   be present, so nothing outside those rows may be touched. The buffer is
+   often a ring of a power of two rows, where the others alias them, and even
+   with a *mask* of all ones, which gives every row of the plane its own place,
+   the others may not have been written yet. Within a row the padding up to
+   *stride* may be read and written exactly as in a frame.
 
    Every row is aligned like a frame's, to at least 32 bytes. A filter making
    whole frames (see `Tiled filters`_) always gets a *mask* of all ones: its

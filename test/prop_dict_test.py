@@ -1,4 +1,6 @@
+import gc
 import unittest
+import weakref
 
 import vapoursynth as vs
 
@@ -124,6 +126,24 @@ class PropDictTest(unittest.TestCase):
             self.core.std.SetFrameProps(clip, ref=clip)
         with self.assertRaises(vs.Error):
             self.core.std.SetFrameProps(clip, fn=lambda: None)
+
+    def test_refused_clips_and_functions_are_let_go(self):
+        std = self.core.std
+        clip = std.BlankClip(length=1)
+
+        class Function:
+            def __call__(self, n, f):
+                return f
+
+        for name, make in (("function", lambda function: function), ("clip", lambda function: std.ModifyFrame(clip, clip, function))):
+            with self.subTest(name):
+                function = Function()
+                gone = weakref.ref(function)
+                with self.assertRaises(vs.Error):
+                    std.SetFrameProps(clip, value=make(function))
+                del function
+                gc.collect()
+                self.assertIsNone(gone())
 
     def test_setting_a_property_survives_the_frame_closing_mid_iteration(self):
         # the values are converted before the native map is fetched, so a generator that closes

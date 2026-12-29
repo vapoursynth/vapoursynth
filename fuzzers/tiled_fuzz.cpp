@@ -832,6 +832,47 @@ std::vector<RenderedFrame> renderAll(VSNode *node) {
     return render.frames;
 }
 
+/* No graph has a clip whose size varies. This hands a gray one on through a plane map that leaves
+   the entries for the planes gray doesn't have zero, which must be accepted. */
+void checkGrayOfVaryingSize() {
+    VSPlugin *plugin = vsapi->getPluginByID(VSH_STD_PLUGIN_ID, core);
+    const int widths[] = { 64, 96 };
+    VSMap *clips = vsapi->createMap();
+    for (int width : widths) {
+        VSMap *args = vsapi->createMap();
+        vsapi->mapSetInt(args, "format", pfGray8, maReplace);
+        vsapi->mapSetInt(args, "width", width, maReplace);
+        vsapi->mapSetInt(args, "height", 32, maReplace);
+        vsapi->mapSetInt(args, "length", 1, maReplace);
+        VSMap *result = vsapi->invoke(plugin, "BlankClip", args);
+        vsapi->mapConsumeNode(clips, "clips", vsapi->mapGetNode(result, "clip", 0, nullptr), maAppend);
+        vsapi->freeMap(args);
+        vsapi->freeMap(result);
+    }
+    vsapi->mapSetInt(clips, "mismatch", 1, maReplace);
+    VSMap *result = vsapi->invoke(plugin, "Splice", clips);
+    VSNode *varying = vsapi->mapGetNode(result, "clip", 0, nullptr);
+    vsapi->freeMap(clips);
+    vsapi->freeMap(result);
+
+    VSPlaneMapFilterDesc desc = {};
+    desc.vi = vsapi->getVideoInfo(varying);
+    desc.inputs = &varying;
+    desc.numInputs = 1;
+    if (VSNode *node = vsapi->createPlaneMapVideoFilter2("PlaneMap", &desc, core)) {
+        for (int n = 0; n < 2; n++) {
+            const VSFrame *frame = vsapi->getFrame(n, node, nullptr, 0);
+            if (!frame || vsapi->getFrameWidth(frame, 0) != widths[n])
+                fail("a plane map of a gray clip whose size varies gives the wrong frames");
+            vsapi->freeFrame(frame);
+        }
+        vsapi->freeNode(node);
+    } else {
+        fail("a plane map of a gray clip whose size varies was refused");
+    }
+    vsapi->freeNode(varying);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -859,6 +900,7 @@ int main(int argc, char **argv) {
     vsapi->setThreadCount(threads, core);
     printf("tiled_fuzz: %g s, seed %llu, %d threads\n", seconds, static_cast<unsigned long long>(seed), threads);
 
+    checkGrayOfVaryingSize();
     int graphs = 0, together = 0, frames = 0, failedFrames = 0;
     const auto start = std::chrono::steady_clock::now();
     do {

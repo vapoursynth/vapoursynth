@@ -26,6 +26,11 @@ except ImportError:
 core = vs.core
 
 FUSION_DISABLED = os.environ.get('VS_TILED_FUSION') == '0'
+# The budgets, which are set to measure them, change which filters run together and in how many rows at
+# a time as well. The tests that look at that count on the default ones, while those that compare
+# frames hold for any.
+BUDGETS_SET = 'VS_TILED_BAND_BUDGET' in os.environ or 'VS_TILED_RING_MEMORY' in os.environ
+checks_plans = unittest.skipIf(FUSION_DISABLED or BUDGETS_SET, 'needs fusion with the default budgets')
 
 # Heights just above a power of two, so the rings wrap with a short last band, in every plane.
 SIZES = [(96, 262), (40, 130)]
@@ -137,7 +142,7 @@ class TiledTest(unittest.TestCase):
                 with self.subTest(format=core.get_video_format(fmt).name, size=(width, height)):
                     check(noise(fmt, width, height), core.get_video_format(fmt))
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_unread_input_is_never_computed(self):
         # Where running together shows from the outside: an input none of whose rows are read is
         # skipped when it runs together with its consumer, and computed in full when it is
@@ -157,7 +162,7 @@ class TiledTest(unittest.TestCase):
         self.assertNeverComputed([unread_b, unread_a], *outputs)
         self.assertGreater(pinned.timings, 0)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_filters_running_together_are_timed_as_one(self):
         # They share bands, rings and caches, so no part of the time is any one's: it is the time
         # of the filter whose frames were requested, which lists the others instead, with in how
@@ -183,7 +188,7 @@ class TiledTest(unittest.TestCase):
         self.assertEqual([(node.node_name, frames) for node, frames in d.unit_members], [('Invert', 3), ('Convolution', 3), ('Median', 3)])
         self.assertEqual([node.unit_members for node in (src, a, b, c)], [(), (), (), ()])
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_inputs_run_together_while_threads_are_idle(self):
         # A filter reading several inputs runs them together with itself one after the other, also
         # when the pool has threads with nothing to do, as one frame requested at a time leaves it.
@@ -198,7 +203,7 @@ class TiledTest(unittest.TestCase):
         self.assertEqual([a.timings, b.timings], [0, 0])
         self.assertEqual([node.node_name for node, _ in out.unit_members], ['Median', 'Invert', 'Minimum', 'Invert'])
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_filters_computing_no_rows_are_no_unit_members(self):
         # A crop keeping one of two stacked clips reads no rows of the filter making the other one,
         # which runs together with it all the same, computing nothing.
@@ -336,12 +341,15 @@ class TiledTest(unittest.TestCase):
         self.for_each_format(check)
 
     def test_shorter_input_repeats_its_last_frame(self):
+        # an input one frame shorter still runs together with the filter past its end, one that is
+        # shorter than that is requested as a frame there
         src = noise(vs.YUV420P8, 64, 66, length=5)
-
-        def build(keep):
-            short = keep(core.std.Invert(src[:2]))
-            return core.std.Invert(keep(core.std.Merge(keep(core.std.Invert(src)), short, weight=0.6)))
-        self.assertSameAsWholeFrames(build, frames=5)
+        for length in (2, 4):
+            def build(keep):
+                short = keep(core.std.Invert(keep(src[:length])))
+                return core.std.Invert(keep(core.std.Merge(keep(core.std.Invert(src)), short, weight=0.6)))
+            with self.subTest(length=length):
+                self.assertSameAsWholeFrames(build, frames=None)
 
     def test_long_chain(self):
         # longer than one tree may be, so it is cut into several
@@ -440,7 +448,7 @@ class TiledTest(unittest.TestCase):
         for out in (mapped, core.std.Invert(mapped)):
             self.assertEqual([frame.props['N'] for frame in out.frames()], expected)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_frame_maps_are_seen_through(self):
         # test_unread_input_is_never_computed with frame maps between: the filters behind them
         # run together with the consumer, which never reads them, so they are never computed
@@ -484,6 +492,8 @@ class TiledTest(unittest.TestCase):
                     # one plane alpha the same way
                     c = keep(core.std.MaskedMerge(c, other, keep(core.std.Deflate(mask)), first_plane=True))
                     c = keep(core.std.PreMultiply(c, keep(core.std.ShufflePlanes(keep(core.std.Invert(mask)), 0, vs.GRAY))))
+                    # a single image, resampled once for all but the first frame
+                    c = keep(core.std.MaskedMerge(c, src, mask[0], first_plane=True))
                 return core.std.Invert(c)
             self.assertSameAsWholeFrames(build)
         self.for_each_format(check)
@@ -513,9 +523,12 @@ class TiledTest(unittest.TestCase):
                 parts = [keep(core.std.Invert(keep(p))) for p in core.std.SplitPlanes(c)]
                 return core.std.Invert(keep(core.std.CopyFrameProps(core.std.ShufflePlanes(parts, [0, 0, 0], f.color_family), src)))
             self.assertSameAsWholeFrames(build)
+            if f.num_planes == 3:
+                # the two planes ShufflePlanes swaps, handed on by the filter that reads it
+                self.assertSameAsWholeFrames(lambda keep: core.std.Invert(keep(core.std.ShufflePlanes(src, [0, 2, 1], f.color_family)), planes=[0]))
         self.for_each_format(check)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_plane_maps_and_new_tiled_filters_are_seen_through(self):
         # test_unread_input_is_never_computed for plane maps, and for MaskedMerge and the one
         # dimensional convolutions, which run tiled: what is behind them is never computed
@@ -548,7 +561,7 @@ class TiledTest(unittest.TestCase):
                 self.assertEqual(planes(out.get_frame(n)), planes(src420.get_frame(n)))
         self.assertNeverComputed(unread420, *merged)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_nothing_behind_an_unread_input_is_computed(self):
         # One level further down than test_unread_input_is_never_computed: the filter read only for
         # its properties, or not at all, reads two inputs of its own. Nothing of them is read
@@ -566,7 +579,7 @@ class TiledTest(unittest.TestCase):
                 self.assertEqual(planes(out.get_frame(n)), expected[n])
         self.assertNeverComputed(unread, *(out for out, _ in outputs))
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_long_properties_only_chains_leave_room_for_what_is_read(self):
         # A tree takes a bounded number of nodes, 64, and CopyFrameProps plans prop_src, which is
         # only read for its properties, ahead of clip. While both shared the bound, a prop_src chain
@@ -667,7 +680,7 @@ class TiledTest(unittest.TestCase):
                 clip.get_frame(1)
             self.assertEqual(str(raised.exception), message)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_crop_borders_and_stacks_run_together(self):
         # Crop, AddBorders and the Stack filters read their inputs at other rows than they write,
         # from inputs of other sizes than theirs: they run together with the tiled filters around
@@ -718,7 +731,7 @@ class TiledTest(unittest.TestCase):
         self.assertSameAsWholeFrames(build, frames=1)
         self.assertLess(time.perf_counter() - start, 1)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_parts_of_clips_run_together_with_whole_ones(self):
         # A filter whose reader furthest ahead only wants a part of it stands still once that
         # reader has its rows, or until it starts, while the clip it reads is moved on by the other
@@ -795,7 +808,7 @@ class TiledTest(unittest.TestCase):
                     for offset in (0, 1):
                         self.assertSameAsWholeFrames(lambda keep: filtered(keep, offset), frames=None)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_reinterlacing_runs_as_one_tree(self):
         # The woven frames picked read each field once, so all that makes the fields runs together
         # with them (test_filtered_fields_run_together). SeparateFields shows each frame of bob
@@ -809,7 +822,7 @@ class TiledTest(unittest.TestCase):
         self.assertEqual(sorted((node.node_name, frame) for node, frame, _ in plan.nodes if node.node_name in ('Invert', 'SeparateFields', 'DoubleWeave')),
                          [('DoubleWeave', 2), ('DoubleWeave', 2), ('Invert', 1), ('Invert', 2), ('Invert', 3), ('SeparateFields', 4), ('SeparateFields', 4), ('SeparateFields', 7), ('SeparateFields', 7)])
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_filtered_fields_run_together(self):
         # DoubleWeave reads each field for two of its frames, so a filter on the fields that isn't
         # cheap to compute again is a frame of its own. But when no two woven frames next to each
@@ -859,7 +872,7 @@ class TiledTest(unittest.TestCase):
         out = std.Maximum(std.SelectEvery(std.DoubleWeave(std.Invert(std.SelectEvery(x, 4, [0, 3]))), 2, 0))
         self.assertEqual(made(out.tiled_plan(1), 'Median'), [4, 7])
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_costly_filter_other_trees_request_is_computed_once(self):
         # Three filters read a cheap one, one of them at the next frame. A tree holding the other
         # two computes the cheap filter again and requests the costly one below it as a frame. At
@@ -899,7 +912,7 @@ class TiledTest(unittest.TestCase):
                     out.get_frame(n)
                 self.assertIn(costly, out.tiled_plan())
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_properties_of_a_filter_other_trees_request(self):
         # A tree taking only frame properties from a filter computes nothing of it, so it stays in
         # the tree also while others request its frames.
@@ -916,7 +929,7 @@ class TiledTest(unittest.TestCase):
         self.assertEqual([(node.node_name, props_only) for node, _, props_only in plan.nodes if node.node_name == 'Median'], [('Median', True)])
         self.assertIsNone(plan.reason(costly))
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_slices_are_made_of_as_few_maps_as_possible(self):
         # SelectEvery leaves out what is before the first frame of a slice by itself, up to a cycle
         # of it, and reads the clip directly where a Trim is needed as well.
@@ -928,7 +941,7 @@ class TiledTest(unittest.TestCase):
                 plan = core.std.Invert(clip[start:stop:step]).tiled_plan()
                 self.assertEqual([node.node_name for node, _, _ in plan.nodes], [*maps, 'Invert'])
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_fields_something_else_reads_are_frames(self):
         # What keeps test_filtered_fields_run_together's fields out of the tree again: any other
         # reader of the fields or of the woven frames, a filter or a request from outside, and a
@@ -973,7 +986,7 @@ class TiledTest(unittest.TestCase):
         self.assertIn(woven, plan)
         self.assertEqual({(node.node_name, frame, reason) for node, frame, reason in plan.externals}, {('Median', n, 'other_readers') for n in (2, 3, 4, 5)})
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_node_read_at_two_rates_is_a_frame(self):
         # Read row for row and through SeparateFields' two rows for one in the same tree, a node's
         # two readers drift apart over the plane: it is requested as a frame.
@@ -1025,7 +1038,7 @@ class TiledTest(unittest.TestCase):
                     self.assertSameAsWholeFrames(build)
         self.for_each_format(check)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_whole_plane_reader_makes_a_shared_node_a_frame_in_either_order(self):
         # In the tree a node FlipVertical reads would need a ring as large as the plane, so it is a
         # frame for every reader, also when the planner reaches the other reader first. That shows
@@ -1049,7 +1062,7 @@ class TiledTest(unittest.TestCase):
             with self.subTest(flip_first=flip_first):
                 check(flip_first)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_flips_run_together_with_their_consumer(self):
         # test_unread_input_is_never_computed for the flips: unread, running together with Merge,
         # nothing behind them is computed, the frame FlipVertical and Turn180 read included.
@@ -1117,7 +1130,7 @@ class TiledTest(unittest.TestCase):
             self.assertEqual(planes(diff.get_frame(n)), planes(core.std.MakeFullDiff(core.std.Invert(src[n]), short[last]).get_frame(0)), f'MakeFullDiff frame {n}')
             self.assertEqual(planes(merged.get_frame(n)), planes(core.std.MergeFullDiff(core.std.Maximum(src[n]), diff[last]).get_frame(0)), f'MergeFullDiff frame {n}')
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_full_diffs_run_together_with_their_consumer(self):
         # test_unread_input_is_never_computed for the full diffs: unread, running together with
         # Merge, nothing behind them is computed
@@ -1194,7 +1207,7 @@ class TiledTest(unittest.TestCase):
             with self.subTest(graph=build.__name__):
                 self.assertSameAsWholeFrames(build, frames=2)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_shared_node_nothing_reads_is_never_computed(self):
         # test_unread_input_is_never_computed for a node two filters of the tree read: shared, it is
         # planned for its properties alone and never computed, where a whole frame for its cache, as
@@ -1206,7 +1219,7 @@ class TiledTest(unittest.TestCase):
             self.assertEqual(planes(out.get_frame(n)), planes(src.get_frame(n)))
         self.assertNeverComputed([shared], out)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_nodes_read_outside_or_at_other_frames_are_not_shared(self):
         # The same, except that a consumer outside the tree reads the node as well, or the tree reads
         # it at two frames: one that isn't cheap to compute again then produces whole frames, which
@@ -1226,7 +1239,7 @@ class TiledTest(unittest.TestCase):
             self.assertGreater(node.timings, 0)
         del reader
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_cheap_nodes_are_recomputed(self):
         # A node cheap to compute (test_which_filters_are_recomputed), which a consumer outside the
         # tree reads as well, or the tree at two frames, runs together with the tree anyway: the
@@ -1258,7 +1271,7 @@ class TiledTest(unittest.TestCase):
             self.assertSameAsWholeFrames(build)
         self.readers.clear()
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_which_filters_are_recomputed(self):
         # Only the filters that copy rows, Invert and Limiter are faster computed again than read
         # from their cache whatever the format, size and number of threads. A crop keeping less
@@ -1294,7 +1307,7 @@ class TiledTest(unittest.TestCase):
             with self.subTest(shuffle=i):
                 self.assertSameAsWholeFrames(build, frames=2)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_plane_in_several_output_planes_is_computed_once(self):
         # The planes of the output are produced one after the other, so a node running together
         # with them would compute such a plane once for each. It is requested as a frame instead,
@@ -1326,7 +1339,7 @@ class TiledTest(unittest.TestCase):
                 self.assertEqual([node.timings, chroma.timings], [0, 0])
                 self.assertEqual(len(out.unit_members), 1)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_shared_node_without_a_cache_runs_together(self):
         # SetVideoCache(clip, 0) takes away the cache that would compute a frame of a node once for
         # all its readers, so a tree reading the node through all of them computes it once instead,
@@ -1349,7 +1362,7 @@ class TiledTest(unittest.TestCase):
             return core.std.Merge(keep(core.std.Minimum(x)), keep(core.std.Maximum(x)))
         self.assertSameAsWholeFrames(build)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_plan_lists_what_runs_together(self):
         # VideoNode.tiled_plan plans a frame the way requesting it does, computing nothing: the
         # filters running together, in the order they run and each with the frame it makes, which
@@ -1378,7 +1391,7 @@ class TiledTest(unittest.TestCase):
         self.assertIsNone(base.tiled_plan())
         self.assertNeverComputed([base, a, b, c], c)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_plan_says_why_filters_do_not_run_together(self):
         # Every way std filters keep a tiled filter out of the tree, by the name tiled_plan gives it.
         base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=66, length=4)
@@ -1443,7 +1456,7 @@ class TiledTest(unittest.TestCase):
         self.assertEqual(plan.reason(chain[7]), 'ring_limit')
         self.assertEqual(plan.planes, ((8, 4 * 2**20),))
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_band_stays_within_its_cap(self):
         # The band doubles from the most rows a reader reads around its own while the budget
         # allows, never past 64 rows, also from a start that isn't a power of two: two 7-tap
@@ -1452,7 +1465,7 @@ class TiledTest(unittest.TestCase):
         v = core.std.Convolution(core.std.Convolution(src, matrix=[1] * 7, mode='v'), matrix=[1] * 7, mode='v')
         self.assertEqual([band for band, _ in v.tiled_plan().planes], [48])
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_band_fills_the_rings_of_fields(self):
         # The rings of fields that are woven back hold 2 rows more, for rounding. Behind a 3x3
         # filter that makes 5 rows for a band of 2, which writes 1 row of each field, and a ring of
@@ -1485,7 +1498,7 @@ class TiledTest(unittest.TestCase):
         self.assertEqual(core.std.Invert(var, planes=[0]).tiled_plan().planes, ((-1, 0), (0, 0), (0, 0)))
         self.assertIn('plane 0: the whole plane at once', str(core.std.Invert(var).tiled_plan()))
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_node_below_a_recomputed_one_is_computed_once(self):
         # A node that isn't cheap, read by a cheap consumer that other trees read as well, so that
         # every tree computes it again, is requested as a frame whichever reader reaches it first:
@@ -1543,7 +1556,7 @@ class TiledTest(unittest.TestCase):
             return f
         return core.std.ModifyFrame(blank, blank, fill), calls
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_frame_shown_often_is_computed_once(self):
         # Cheap filters and maps are computed again where two frames of their consumer read them,
         # as the fields of a frame are, but a frame more than two frames show (a still under a
@@ -1574,7 +1587,7 @@ class TiledTest(unittest.TestCase):
             out.get_frame(n)
         self.assertEqual(calls[0], 4)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_frames_below_recomputed_filters_are_computed_once(self):
         # What a tree requests below a filter it computes again is requested by every tree doing
         # so, so the core keeps the cache of such a node on, whose one consumer never asks twice.
@@ -1604,7 +1617,7 @@ class TiledTest(unittest.TestCase):
                 out.get_frame(n)
             self.assertEqual(calls[0], 8)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_filter_also_requested_from_outside_is_one_frame(self):
         # Two tiled filters of one tree read the mask, whose frames are requested from outside the
         # graph as well, as vspipe does for an alpha output: from then on it is one cached frame for
@@ -1650,7 +1663,7 @@ class TiledTest(unittest.TestCase):
             main.get_frame(n)
         self.assertEqual(calls[0], 11)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_a_look_from_outside_lapses(self):
         # A frame requested from outside once, after the graph is built, as a preview or a script
         # looking at a clip does, keeps the filter out of the trees reading it only until 256 of its
@@ -1685,7 +1698,7 @@ class TiledTest(unittest.TestCase):
             reader.get_frame(n)
         self.assertEqual(calls[0], 10)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_recomputing_is_bounded(self):
         # What a tree computes again counts every filter below the one other trees read as well,
         # not only that one, and a chain past the bound is a frame of its own, at every frame.
@@ -1704,7 +1717,7 @@ class TiledTest(unittest.TestCase):
         plan = core.std.Merge(two[:-1], two[1:]).tiled_plan(3)
         self.assertEqual([plan.reason(two, 3), plan.reason(two, 4)], ['other_readers', 'other_readers'])
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_frame_made_anyway_is_not_computed_again(self):
         # A cheap filter another consumer takes as a whole frame whatever trees do (a filter that
         # isn't tiled, also through a map, or a tiled one reading it through another plane) is
@@ -1733,7 +1746,7 @@ class TiledTest(unittest.TestCase):
         often = core.std.Limiter(core.std.SelectEvery(cheap, 2, [0, 1, 0, 1, 0, 1]))
         self.assertEqual([often.tiled_plan(n).reason(cheap) for n in (0, 2, 4)], ['request_pattern'] * 3)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_cache_kept_for_trees_lapses(self):
         # The cache kept on below a filter several trees compute again stays on while they do, and
         # lapses once the filter has one reader again, after which what is below runs with it.
@@ -1753,7 +1766,7 @@ class TiledTest(unittest.TestCase):
             out.get_frame(n)
         self.assertIn(costly, out.tiled_plan())
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_tiled_plan_changes_nothing(self):
         # Planning frames without making them leaves the cache kept on below a filter several trees
         # computed again as it is, so the next frame made is made as it would have been.
@@ -1772,7 +1785,7 @@ class TiledTest(unittest.TestCase):
         out.get_frame(1)
         self.assertGreater(costly.timings, 0)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_one_chain_past_the_bound_leaves_the_others(self):
         def chain(length):
             clips = [core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=8)]
@@ -1787,7 +1800,7 @@ class TiledTest(unittest.TestCase):
                 self.assertEqual(plan.reason(long), 'other_readers')
                 self.assertIn(short, plan)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_reader_of_properties_alone_decides_nothing_about_rows(self):
         # FlipVertical reads its input whole, but one only properties are taken from reads no rows,
         # so the Expr another filter reads runs in the tree.
@@ -1798,7 +1811,7 @@ class TiledTest(unittest.TestCase):
         self.assertSameAsWholeFrames(lambda keep: core.std.Expr(core.std.CopyFrameProps(
             keep(core.std.Expr(keep(core.std.Expr(noise(vs.YUV420P8, 64, 64), 'x 1 +')), 'x 2 +')), core.std.FlipVertical(noise(vs.YUV420P8, 64, 64, seed=2))), 'x 3 +'))
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_separatefields_keeps_two_rows_for_each_it_writes(self):
         fields = core.std.SeparateFields(core.std.Invert(core.std.BlankClip(format=vs.GRAY8, width=1024, height=1080)), tff=True)
         self.assertEqual(fields.tiled_plan().planes, ((64, 128 * 1024),))
@@ -1816,7 +1829,7 @@ class TiledTest(unittest.TestCase):
             woven = core.std.DoubleWeave(core.std.SeparateFields(clip, tff=tff), tff=tff)
             self.assertEqual([woven.get_frame(n).props['_FieldBased'] for n in range(woven.num_frames)][-1], 2)
 
-    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    @checks_plans
     def test_ring_limit_cuts_where_the_rings_are_largest(self):
         # One wide vertical convolution among many 3x3 filters raises the band of the whole plane,
         # and every ring with it, past what a tree may hold although each would fit on its own. Its

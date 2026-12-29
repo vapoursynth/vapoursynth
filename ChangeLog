@@ -4,7 +4,7 @@ invert, invertmask, limiter, binarize, binarizemask, levels, lut, lut2, expr, me
 fliphorizontal, flipvertical and turn180 are now tiled filters as well, flipvertical and turn180 read every row of their input so it comes as a whole frame, but what reads them runs together with them
 makefulldiff and mergefulldiff are now tiled filters as well, the one bit wider difference between them never becomes a whole frame when they run together
 maskedmerge with a mask the size of the luma plane for subsampled chroma (first_plane or a one plane mask) and premultiply are now tiled filters as well, they resample the mask for the chroma planes themselves instead of through resize and round only once, so a chroma sample can be one off from before
-a maskedmerge or premultiply mask that is a single field (_Field) with top or bottom chroma siting is now sited the way resize sites that field's chroma, and an interlaced mask needs an even number of chroma rows when the chroma is subsampled vertically
+a maskedmerge or premultiply mask that is a single field (_Field) with top or bottom chroma siting is now sited the way resize sites that field's chroma, and an interlaced mask can have an odd height when the chroma isn't subsampled vertically
 tiled filters declare a window for every input and output plane instead of halos (api 4.4, vstilewindow and vstileinput): which plane of the input writing the plane reads and which of its rows, by an offset and a rate, so inputs can have other sizes than the output and a mask the size of the luma plane can serve every plane
 separatefields and doubleweave are now tiled filters reading their input at two rows for one and half a row for one, and the core's cheapest tiled filters (the ones that only copy rows, invert, invertmask and limiter) and frame and plane maps now run together with every tree reading them, computed again instead of read from a cache where other frames or consumers read them too, so the usual reinterlacing chain of separatefields, selectevery, doubleweave and selectevery runs as one tree, 2x faster on its own and 4-5x between chains of convolutions at 4k
 tiled filters on fields now run together with the doubleweave that weaves the fields back into frames when selectevery (or a slice like [::2]) picks every second woven frame, about 3-7x faster at 4k
@@ -25,6 +25,9 @@ building now needs vulkan headers 1.4.370 or later, meson fetches them when the 
 fixed boxblur blurring a one plane clip whatever planes said, it now leaves the plane alone when planes leaves it out, as it already did for clips with more planes and on the gpu
 fixed ccfenableframerefdebug listing frames that were still being allocated as empty lines
 fixed another case of all threads waiting for the gpu, when a cached gpu resident frame was returned and released before the gpu was done with it
+fixed crashes when clear_cache, vulkan_device_info, set_vulkan_device or remove_log_handler was called in python while another thread destroyed the environment
+fixed setframeprops never freeing a clip or function it refused
+fixed vspipe -g simple showing the arguments of the wrong function for filters made by a function that calls others, such as splitplanes
 
 r83:
 fixed many gpu resize issues and it should now match cpu resize much better in accepted and rejected options/frame properties

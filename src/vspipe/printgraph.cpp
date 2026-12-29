@@ -270,15 +270,15 @@ static void printNodeGraphHelper(NodePrintMode mode, std::set<std::string> &line
         int maxLevel = getMaxLevel(n, vsapi);
         // how to detect groups of dependencies now? go through the graph and lump them all in by the same vsapi->getNodeCreationFunctionArguments(node, 0) pointer?
 
-        std::string setArgsStr = printVSMap(vsapi->getNodeCreationFunctionArguments(n, 0), 5, vsapi);
-
         std::string thisNode = mangleNode(n, vsapi);
         std::string thisFrame = mangleFrame(n, 0, vsapi);
         std::string baseFrame = mangleFrame(n, maxLevel, vsapi);
 
         bool simple = (mode == NodePrintMode::Simple);
 
-        nodes[simple ? baseFrame : thisFrame].insert("label=\"" + std::string(vsapi->getNodeCreationPluginNS(n, simple ? maxLevel : 0)) + "." + std::string(vsapi->getNodeCreationFunctionName(n, simple ? maxLevel : 0)) + setArgsStr + "\"");
+        // the call that made the node, or in the simple graph the outermost one around it
+        const int level = simple ? maxLevel : 0;
+        nodes[simple ? baseFrame : thisFrame].insert("label=\"" + std::string(vsapi->getNodeCreationPluginNS(n, level)) + "." + std::string(vsapi->getNodeCreationFunctionName(n, level)) + printVSMap(vsapi->getNodeCreationFunctionArguments(n, level), 5, vsapi) + "\"");
         if (mode == NodePrintMode::FullWithTimes) {
             auto style = styles.find(n);
             nodes[simple ? baseFrame : thisFrame].insert(thisNode + " [label=\"" + (style == styles.end() ? std::string(vsapi->getNodeName(n)) : style->second.name) + "\\nMode: " + filterModeToString(vsapi->getNodeFilterMode(n)) + "\\nTime (%): " + printWithTwoDecimals((vsapi->getNodeProcessingTime(n, 0)) / (processingTime * 10000000)) + "\\nTime (s): " + printWithTwoDecimals(vsapi->getNodeProcessingTime(n, 0) / 1000000000.) + "\", shape=oval" + (style == styles.end() ? std::string() : style->second.attributes) + "]");
