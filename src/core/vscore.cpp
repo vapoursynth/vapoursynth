@@ -1133,6 +1133,11 @@ bool VSNode::takesFramesOf(const VSNode *source) const {
     return false;
 }
 
+/* Whether this node is a frame map that never shows two frames next to each other. */
+bool VSNode::showsFramesApart() const {
+    return fusable && fusable->framesApart;
+}
+
 bool VSNode::framesTaken() {
     std::lock_guard<std::mutex> lock(cacheMutex);
     VS_LOCK_HELD(vsLockNodeCache);
@@ -1175,6 +1180,7 @@ void VSNode::addConsumer(VSNode *consumer, int strictSpatial) {
         before = frameTakers > 0;
         if (consumer->takesFramesOf(this))
             frameTakers++;
+        apartConsumers += consumer->showsFramesApart();
         /* A change of consumers, as happens while a script builds the graph, ends what an earlier
            request from outside said, until the next such request. */
         frameTakers -= requestedOutside;
@@ -1199,6 +1205,7 @@ void VSNode::removeConsumer(VSNode *consumer, int strictSpatial) {
                 consumers.erase(iter);
                 if (consumer->takesFramesOf(this))
                     frameTakers--;
+                apartConsumers -= consumer->showsFramesApart();
                 break;
             }
         }
@@ -1215,6 +1222,19 @@ void VSNode::removeConsumer(VSNode *consumer, int strictSpatial) {
 }
 
 
+/* Called with cacheMutex held when a tree that computes this node's consumers once asks to
+   compute the node as well. The trees that had the cache kept on say so again for every frame
+   they make, which starts the count over (requestedAgainByTrees). So when treeCacheLapse asks
+   came in a row with none of them in between, they are gone, and the cache isn't kept on for them
+   any longer. Returns whether that is so just now. */
+bool VSNode::lapseCacheForTrees() {
+    if (!cacheForTrees || cacheOverride || ++cacheForTreesRefusals < treeCacheLapse)
+        return false;
+    cacheForTrees = false;
+    updateCacheState();
+    return true;
+}
+
 bool VSNode::fusableInto(const VSNode *consumer, bool counts) {
     if (!fusable)
         return false;
@@ -1225,15 +1245,7 @@ bool VSNode::fusableInto(const VSNode *consumer, bool counts) {
         VS_LOCK_HELD(vsLockNodeCache);
         const bool only = !cacheLinear && consumers.size() == 1 && consumers[0].source == consumer &&
             (consumers[0].requestPattern == rpStrictSpatial || consumers[0].requestPattern == rpNoFrameReuse);
-        /* The trees that had the cache kept on say so again for every frame they make, which
-           starts the count over (requestedAgainByTrees). So when a tree that computes the consumer
-           once has asked treeCacheLapse times in a row with none of them in between, they are
-           gone, and the node may run together with its consumer again. */
-        if (only && counts && cacheForTrees && !cacheOverride && ++cacheForTreesRefusals >= treeCacheLapse) {
-            cacheForTrees = false;
-            updateCacheState();
-            lapsed = true;
-        }
+        lapsed = only && counts && lapseCacheForTrees();
         result = !cacheEnabled && only;
     }
     if (lapsed)
@@ -1241,7 +1253,7 @@ bool VSNode::fusableInto(const VSNode *consumer, bool counts) {
     return result;
 }
 
-size_t VSNode::sharedConsumerEdges() {
+size_t VSNode::sharedConsumerEdges(bool costly, bool counts) {
     if (!fusable)
         return 0;
     std::lock_guard<std::mutex> lock(cacheMutex);
@@ -1251,7 +1263,31 @@ size_t VSNode::sharedConsumerEdges() {
     for (const VSFilterDependency &consumer : consumers)
         if (consumer.requestPattern != rpStrictSpatial && consumer.requestPattern != rpNoFrameReuse)
             return 0;
-    return consumers.size();
+    /* No registerCache when it lapses: the cache of a node with several consumers stays on. */
+    if (costly && counts)
+        lapseCacheForTrees();
+    return costly && cacheForTrees && !cacheOverride ? 0 : consumers.size();
+}
+
+bool VSNode::framesReadApart() {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    VS_LOCK_HELD(vsLockNodeCache);
+    return !requestedOutside && consumers.size() == 1 && apartConsumers == 1;
+}
+
+bool VSNode::readOnlyBy(const VSNode *a, const VSNode *b, bool counts) {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    VS_LOCK_HELD(vsLockNodeCache);
+    if ((cacheOverride && cacheEnabled) || cacheLinear || requestedOutside || consumers.size() != 2)
+        return false;
+    const VSNode *first = consumers[0].source;
+    const VSNode *second = consumers[1].source;
+    if (!(first == a && second == b) && !(first == b && second == a))
+        return false;
+    /* As in sharedConsumerEdges. */
+    if (counts)
+        lapseCacheForTrees();
+    return !cacheForTrees || cacheOverride;
 }
 
 const char *VSNode::fusionRefusal() {

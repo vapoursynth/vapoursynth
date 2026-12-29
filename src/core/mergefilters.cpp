@@ -1010,7 +1010,7 @@ static void VS_CC mergeCreate(const VSMap *in, VSMap *out, void *userData, VSCor
         }
     }
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "Merge", d->vi, inputs, 2, passthrough, mergeProcess, nullptr, filterFree<MergeData>, d.get(), core, vsapi, 0, passthroughInput, nullptr, 0, internalCheapRows);
+    createTiledFilter(out, "Merge", d->vi, inputs, 2, passthrough, mergeProcess, nullptr, filterFree<MergeData>, d.get(), core, vsapi, 0, passthroughInput);
     d.release();
 }
 
@@ -1343,7 +1343,7 @@ static void VS_CC makeDiffCreate(const VSMap *in, VSMap *out, void *userData, VS
     }
 
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "MakeDiff", d->vi, inputs, 2, unprocessedPlanes(d->process, d->vi->format.numPlanes), diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
+    createTiledFilter(out, "MakeDiff", d->vi, inputs, 2, unprocessedPlanes(d->process, d->vi->format.numPlanes), diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi);
     d.release();
 }
 
@@ -1410,7 +1410,7 @@ static void VS_CC makeFullDiffCreate(const VSMap *in, VSMap *out, void *userData
     /* The output is one bit wider than the clips, which a tiled filter may be: only the sizes of
        the planes have to match. */
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "MakeFullDiff", &outvi, inputs, 2, 0, diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
+    createTiledFilter(out, "MakeFullDiff", &outvi, inputs, 2, 0, diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi);
     d.release();
 }
 
@@ -1457,7 +1457,7 @@ static void VS_CC mergeDiffCreate(const VSMap *in, VSMap *out, void *userData, V
     }
 
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "MergeDiff", d->vi, inputs, 2, unprocessedPlanes(d->process, d->vi->format.numPlanes), diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
+    createTiledFilter(out, "MergeDiff", d->vi, inputs, 2, unprocessedPlanes(d->process, d->vi->format.numPlanes), diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi);
     d.release();
 }
 
@@ -1510,7 +1510,7 @@ static void VS_CC mergeFullDiffCreate(const VSMap *in, VSMap *out, void *userDat
     /* clipb is one bit wider than clipa and the output, which a tiled filter's inputs may be:
        only the sizes of the planes have to match. */
     VSNode *inputs[] = { d->node1, d->node2 };
-    createTiledFilter(out, "MergeFullDiff", d->vi, inputs, 2, 0, diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi, 0, nullptr, nullptr, 0, internalCheapRows);
+    createTiledFilter(out, "MergeFullDiff", d->vi, inputs, 2, 0, diffProcess, nullptr, filterFree<DiffData>, d.get(), core, vsapi);
     d.release();
 }
 

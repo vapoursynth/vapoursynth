@@ -41,6 +41,9 @@ struct VSFusableFilter {
        input the node reads whole or through another plane. Empty for a map, which requests its
        inputs' frames only when its own are requested (see VSNode::framesTaken). */
     std::vector<char> takesFrames;
+    /* For a frame map: whether it never shows two frames of its input that are next to each
+       other, nor one twice (internalFramesApart). */
+    bool framesApart = false;
     VSFilterBeginFrame beginFrame = nullptr;
     VSFilterFree freeFunc = nullptr;
     void *instanceData = nullptr;
@@ -51,11 +54,30 @@ struct VSFusableFilter {
     virtual ~VSFusableFilter() = default;
 };
 
-/* A VSTiledFilterDesc::flags bit that the std filters set and the API doesn't describe. It says
+/* A VSTiledFilterDesc::flags bit that some std filters set and the API doesn't describe. It says
    that the filter's rows are cheap: computing them again in every tree that reads them, even
    where other frames or other consumers read them too, beats requesting its frames from a cache
-   (see the recompute rules in vstiled.cpp). Copies, point operations and 3x3 kernels set it. */
+   (see the recompute rules in vstiled.cpp).
+
+   That takes a filter that reads no more than it writes and does next to nothing with it. Then
+   computing a row again costs what reading it from the cached frame would, and writing that frame
+   is saved. The filters that only copy rows are like that, and so are Invert and Limiter. Others
+   were slower computed again (measured on a 9800X3D): by up to 2x with one thread when there are
+   two inputs to read, as for Merge, or a kernel to compute, as for Minimum, and with four threads
+   as well for convolutions and table lookups. */
 constexpr int internalCheapRows = 1 << 30;
+
+/* Two more bits the API doesn't describe. Together they say when fields that are woven back into
+   frames are each read only once (see addInputs in vstiled.cpp).
+
+   DoubleWeave sets internalReadsNext in VSTiledFilterDesc::flags. It says that input 1 is a frame
+   map that shows frame n + 1 of input 0 as its frame n, and that nothing else reads that map.
+
+   SelectEvery sets internalFramesApart in the request pattern of its input when it never shows
+   two frames that are next to each other, nor one twice. The bit is taken out again before the
+   node is made. */
+constexpr int internalReadsNext = 1 << 29;
+constexpr int internalFramesApart = 1 << 28;
 
 /* createTiledVideoFilter, createFrameMapVideoFilter and createPlaneMapVideoFilter: validates the
    description and makes the node, whose getFrame is the core's own. On failure returns null with

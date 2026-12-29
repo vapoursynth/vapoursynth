@@ -1,4 +1,6 @@
+import itertools
 import unittest
+from fractions import Fraction
 
 import vapoursynth as vs
 
@@ -36,6 +38,30 @@ class CoreTestSequence(unittest.TestCase):
         for e, frame in enumerate(clip.frames()):
             self.assertIsInstance(frame, vs.VideoFrame)
         self.assertEqual(e, 199)
+
+    def test_slices_have_the_frames_a_list_would_have(self):
+        # Every slice of a few short clips. The frames last as many times longer as the step says,
+        # whatever is cut off at the ends.
+        std = self.core.std
+        for length in (1, 4):
+            numbers = list(range(length))
+            clip = std.Splice([std.BlankClip(format=vs.GRAY8, width=1, height=1, length=1, color=n, fpsnum=30, fpsden=1) for n in numbers])
+            edges = [None, *range(-length - 1, length + 2)]
+            for start, stop, step in itertools.product(edges, edges, edges):
+                with self.subTest(length=length, start=start, stop=stop, step=step):
+                    if step == 0:
+                        with self.assertRaises(ValueError):
+                            clip[start:stop:step]
+                        continue
+                    wanted = numbers[start:stop:step]
+                    if not wanted:
+                        with self.assertRaises(vs.Error):
+                            clip[start:stop:step]
+                        continue
+                    sliced = clip[start:stop:step]
+                    duration = Fraction(abs(step or 1), 30)
+                    self.assertEqual(sliced.fps, 1 / duration)
+                    self.assertEqual([(f[0][0, 0], Fraction(f.props['_DurationNum'], f.props['_DurationDen'])) for f in sliced.frames(close=True)], [(n, duration) for n in wanted])
 
     ### Filter-Call-Tests
 

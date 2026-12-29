@@ -386,15 +386,12 @@ static void VS_CC selectEveryCreate(const VSMap *in, VSMap *out, void *userData,
             RETERROR("SelectEvery: invalid offset specified");
     }
 
-    bool duplicateOffset = false;
-    for (int i = 0; i < d->num; i++) {
-        for (int j = i + 1; j < d->num; j++) {
-            if (d->offsets[i] == d->offsets[j]) {
-                duplicateOffset = true;
-                break;
-            }
-        }
-    }
+    // the smallest distance between two of the frames picked, also from one cycle to the next
+    std::vector<int> sorted = d->offsets;
+    std::sort(sorted.begin(), sorted.end());
+    int distance = d->cycle - (sorted.back() - sorted.front());
+    for (size_t i = 1; i < sorted.size(); i++)
+        distance = std::min(distance, sorted[i] - sorted[i - 1]);
 
     d->node = vsapi->mapGetNode(in, "clip", 0, 0);
 
@@ -419,7 +416,8 @@ static void VS_CC selectEveryCreate(const VSMap *in, VSMap *out, void *userData,
     if (d->modifyDuration)
         muldivRational(&vi.fpsNum, &vi.fpsDen, d->num, d->cycle);
 
-    VSFilterDependency deps[] = {{d->node, duplicateOffset ? rpGeneral : rpNoFrameReuse}};
+    const int requestPattern = distance == 0 ? rpGeneral : rpNoFrameReuse;
+    VSFilterDependency deps[] = {{d->node, distance >= 2 ? requestPattern | internalFramesApart : requestPattern}};
     createFrameMap(out, "SelectEvery", &vi, deps, 1, selectEveryMapFrame, d->modifyDuration ? selectEveryBeginFrame : nullptr, filterFree<SelectEveryData>, d.get(), core, vsapi);
     d.release();
 }

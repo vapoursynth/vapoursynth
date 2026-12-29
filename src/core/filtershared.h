@@ -275,8 +275,7 @@ static inline void createTiledFilter(VSMap *out, const char *name, const VSVideo
 
 /* The same for what most std filters read: every input through the plane of the same number, row
    for row, with halo rows above and below. The exception is the inputs whose bit is set in
-   firstPlaneInputs: every output plane reads the first plane of those, whole. Copies, point
-   operations and 3x3 kernels pass internalCheapRows in flags. */
+   firstPlaneInputs: every output plane reads the first plane of those, whole. */
 static inline void createTiledFilter(VSMap *out, const char *name, const VSVideoInfo *vi, VSNode *const *inputs, int numInputs, int passthroughPlanes,
     VSTiledFilterProcess process, VSFilterBeginFrame beginFrame, VSFilterFree free, void *instanceData, VSCore *core, const VSAPI *vsapi, int halo = 0,
     const int *passthroughInput = nullptr, VSTiledFilterEndFrame endFrame = nullptr, int firstPlaneInputs = 0, int flags = 0) {

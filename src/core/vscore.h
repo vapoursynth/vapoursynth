@@ -1046,15 +1046,18 @@ private:
     std::atomic<bool> cacheEnabled = false;
     bool cacheLastOnly = false;
     /* Keeps the cache on while several trees each request this node's frames
-       (requestedAgainByTrees). Cleared when the consumers change, and when the node's one consumer
-       has asked to run together with it treeCacheLapse times in a row without any such tree
-       saying so again (fusableInto), which cacheForTreesRefusals counts. */
+       (requestedAgainByTrees). Cleared when the consumers change, and when a tree computing the
+       consumers once has asked to run together with the node treeCacheLapse times in a row without
+       any of those trees saying so again (lapseCacheForTrees), which cacheForTreesRefusals counts. */
     bool cacheForTrees = false;
     int cacheForTreesRefusals = 0;
     static constexpr int treeCacheLapse = 64;
     /* How many consumer edges take the node's frames whole (see framesTaken), plus one while
        requestedOutside is set. */
     int frameTakers = 0;
+    /* How many consumer edges are those of a frame map that never shows two frames next to each
+       other (VSFusableFilter::framesApart). */
+    int apartConsumers = 0;
     /* Set when a frame is requested from outside the graph (getFrame), as an output's frames are.
        Whoever requested it takes the node's frames whole as well, so while this is set a tiled
        node or map keeps its cache for them and joins no tree.
@@ -1082,6 +1085,8 @@ private:
     static constexpr int maxMapDepth = 1000;
 
     bool takesFramesOf(const VSNode *source) const;
+    bool showsFramesApart() const;
+    bool lapseCacheForTrees();
     void changeFrameTakers(int delta);
     void passOnFrameTakers(int delta);
 
@@ -1158,8 +1163,24 @@ public:
        rpStrictSpatial or rpNoFrameReuse, whose cache no SetVideoCache override keeps on and whose
        frames nothing requests from outside the graph (requestedOutside). A tree holding every one
        of those edges at the same frame computes each of the node's rows once for all of them (see
-       vstiled.cpp). Asked anew for every frame, like fusableInto. */
-    size_t sharedConsumerEdges();
+       vstiled.cpp). Asked anew for every frame, like fusableInto.
+
+       costly says that the tree would compute rows of the node and that the node isn't cheap. Then
+       the count is also 0 while other trees request its frames (requestedAgainByTrees), as this
+       tree would compute them a second time. counts is as for fusableInto. */
+    size_t sharedConsumerEdges(bool costly, bool counts);
+
+    /* Whether two frames next to each other are never both requested from this node: its one
+       consumer is a frame map that never shows two such frames, and nothing requests its frames
+       from outside the graph. */
+    bool framesReadApart();
+
+    /* Whether a and b are the node's only consumers, with one edge each, and nothing else keeps a
+       tree holding both from computing its frames: no SetVideoCache override keeping its cache
+       on, no request from outside the graph, no other trees requesting its frames
+       (requestedAgainByTrees), and the node isn't linear. The tree asking computes a and b once,
+       and counts is as for fusableInto. */
+    bool readOnlyBy(const VSNode *a, const VSNode *b, bool counts);
 
     /* Why neither fusableInto nor sharedConsumerEdges accepts the node, as getTiledPlan reports
        it. The first of these that applies:
@@ -1176,7 +1197,7 @@ public:
        tree reading that consumer does (see addInput in vstiled.cpp). Each of those trees requests
        this node's frames, so they are requested once per tree whatever the consumers' request
        patterns say. The cache therefore stays on, for every frame, until the consumers change or
-       it lapses (fusableInto). A SetVideoCache override still decides. */
+       it lapses (lapseCacheForTrees). A SetVideoCache override still decides. */
     void requestedAgainByTrees();
 
     /* Whether something requests the node's frames whole whatever tiled trees do:

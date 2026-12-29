@@ -98,9 +98,15 @@
 
    Recomputing. Cheap nodes, which are the frame maps, the plane maps and the tiled nodes flagged
    internalCheapRows, also join where other frames or consumers read the same rows, which the tree
-   then computes again (addInput). Each field of the reinterlacing idiom is read by two woven
-   frames, for instance, and the SelectEvery, DoubleWeave and SeparateFields between them still
-   run together that way.
+   then computes again (addInput). DoubleWeave reads each field for two of its frames, for
+   instance, and a SeparateFields making those fields still runs together with it that way.
+
+   Fields. A filter on the fields DoubleWeave reads would be an external when it isn't cheap. But
+   filtered fields are mostly woven back into the frames they came from, by a SelectEvery picking
+   every second woven frame, and then only one of the two woven frames reading a field is ever
+   requested. What DoubleWeave weaves then joins the tree, at both fields, as if it had a single
+   consumer (addInputs). The reinterlacing idiom, SeparateFields, SelectEvery, DoubleWeave and
+   SelectEvery, runs as one tree that way, with any tiled filters in between.
 
    Threads. A tree runs on the one thread that produces the root's frame, which is what keeps its
    rows in that core's cache. It also means that the inputs of a node with several fused inputs
@@ -179,6 +185,9 @@ struct VSTiledFilter : VSFusableFilter {
     int passthroughInput[3] = {};
     /* internalCheapRows: computing its rows again for every tree reading them beats caching them. */
     bool cheap = false;
+    /* internalReadsNext: input 1 is a frame map only this node reads, whose frame n is frame n + 1
+       of input 0. */
+    bool readsNext = false;
     /* The node makes its frames whole and never runs together with other filters. That is asked
        for with tfWholeFrames, and always so when vi's format or size varies, each frame then
        taking the format and size beginFrame leaves it. Its inputs come as frames of any format
@@ -227,11 +236,11 @@ constexpr int maxTreeNodes = 64;
 /* The most a tree may compute again where other trees or frames read the same rows (see
    addInput). What counts is every tiled node whose rows the tree computes at or below a
    recomputed node, once for each frame of it. That work is repeated by every such tree, which
-   beats reading a cached frame for copies, point operations and 3x3 kernels, but not without
-   bound. Measured against the same chain with a cache (9800X3D, 16 threads, 1080p 8 bit and 4K
-   16 bit): a chain read by two trees ran 1.4-2.9x faster computed again up to 8 filters, and at
-   16 still 1.5-1.9x for Inverts but 0.92-1.07x for 3x3 minimums and maximums; a chain of 8 read
-   at two frames, which counts 16, 2.3-2.7x and 1.04-1.40x. */
+   beats reading a cached frame for the filters flagged internalCheapRows, but not without bound.
+   Measured against the same chain with a cache (9800X3D, 1080p 8 bit, 4K 8 and 16 bit) for
+   chains of Invert, Limiter, FlipHorizontal or AddBorders and Crop read at two frames, which
+   counts every filter twice: 4 in a row ran 1.2-1.9x faster computed again with 4 threads and
+   1.8-3.0x with 16, and 8 in a row 0.94-1.4x and 1.8-2.5x. */
 constexpr int maxRecomputed = 16;
 
 /* The bytes one band of rows may take in all the rings of a plane together, which sets the band
@@ -472,6 +481,9 @@ struct Plan {
        the trees of the frames around would have each of them made both ways. */
     std::vector<Recomputed> overBudget;
     bool wentOverBudget = false; /* in this walk */
+    /* The nodes that two consumers in the tree read, but never one frame of them twice, whatever
+       the request patterns say. They join like a node with a single consumer (addInputs). */
+    std::vector<const VSNode *> readOnce;
     /* Set for explainTiledPlan, which must change nothing about how frames are made: its asks
        don't count toward the lapse of a cache kept on for trees (VSNode::fusableInto). */
     bool explaining = false;
@@ -603,7 +615,8 @@ struct ReadOften {
    consumer's inputs: source's plan node when it joins the tree, else an external.
 
    source joins when it is fusable and the limits allow, a frame or plane map along with what it
-   takes its frames from. A source several consumers read can join as well, once. A consumer
+   takes its frames from. So does one that is read once although its consumers' request patterns
+   allow more (Plan::readOnce). A source several consumers read can join as well, once. A consumer
    reaching it again adds an edge to the node already there, which planTree checks against the
    edges the node has in all, and adds the rows that consumer reads (addReader). What the rings of
    the tree take is only known once a walk is done; see planTree.
@@ -634,7 +647,9 @@ struct ReadOften {
    Everything below a recomputed node is computed again with it, and there only a cheap source
    joins. Every other source is requested as a frame, by each of the trees computing the node
    above again. So its cache has to keep the frame for all of them, which its consumers' request
-   patterns alone would not have it do (Plan::requestedAgain).
+   patterns alone would not have it do (Plan::requestedAgain). As long as they do, a tree computing
+   the node above only once requests such a source as well, or it would be computed a second time
+   there: neither fusableInto nor sharedConsumerEdges nor readOnlyBy accepts it then.
 
    What a tree computes again is bounded by maxRecomputed. The node that would pass the bound
    makes the nearest recomputed node above it an external in a new walk, at every frame of it. As
@@ -721,7 +736,10 @@ Ref addInput(Plan &plan, VSNode *consumer, VSNode *source, int frame, bool reads
         else
             recomputed = true;
     }
-    if (!keptOut && !recomputed && !source->fusableInto(consumer, consumerOnce && !plan.explaining) && !(consumerEdges = source->sharedConsumerEdges())) {
+    const bool readOnce = std::find(plan.readOnce.begin(), plan.readOnce.end(), source) != plan.readOnce.end();
+    /* One ask per walk, however many readers in the tree reach the source. */
+    const bool counts = consumerOnce && !plan.explaining && !find(plan.externals, source, frame);
+    if (!keptOut && !recomputed && !readOnce && !source->fusableInto(consumer, counts) && !(consumerEdges = source->sharedConsumerEdges(read && !cheap, counts))) {
         refusal = source->fusionRefusal();
         if (cheap && (!strcmp(refusal, "request_pattern") || !strcmp(refusal, "other_readers")) && !source->framesTaken() && !readOften())
             recomputed = true;
@@ -813,6 +831,15 @@ void addInputs(Plan &plan, PlanNode &planNode, const std::vector<char> &reads, c
     /* A node making whole frames reads every input whole, which only a frame holds. */
     const VSTiledFilter *filter = as<VSTiledFilter>(planNode.desc);
     const char *const keptOutAll = filter && filter->wholeFrames ? "whole_frames" : fusionEnabled() ? nullptr : "fusion_disabled";
+
+    /* Frame n of a node with readsNext reads frames n and n + 1 of input 0, so input 0's frame n
+       is read by the node's frames n - 1 and n. When two frames next to each other are never both
+       requested from the node, only one of those is, and as long as nothing else reads input 0,
+       each of its frames is read once. Not when other trees compute the node again, though. They
+       request what isn't cheap below it as frames (addInput), and so must a tree that computes
+       the node once. */
+    if (filter && filter->readsNext && !recomputing && !belowRecomputed && node->framesReadApart() && inputs[0]->readOnlyBy(node, inputs[1], !plan.explaining))
+        plan.readOnce.push_back(inputs[0]);
 
     /* An input shorter than the node shows its last frame to every frame of the node from there
        on. That frame is read often (ReadOften) when those are more than two. */
@@ -1211,9 +1238,6 @@ void measureReaders(PlaneRun &run, int top) {
         producer.alphaDen = 1;
         producer.fractional = false;
         producer.mixed = false;
-        producer.positionExcess = 0;
-        producer.backFloor = false;
-        producer.callExcess = 0;
     }
     run.producers[top].full = true;
     for (size_t i = run.producers.size(); i-- > 0;) {
@@ -1310,8 +1334,12 @@ int ringRows(const Producer &producer, int band) {
    need (see Producer::positionExcess). top has no excess to start with, as it stops exactly at
    the end of each band. One pass from the end suffices, as in measureReaders. */
 void setChunks(PlaneRun &run, int top) {
-    for (Producer &producer : run.producers)
+    for (Producer &producer : run.producers) {
         producer.chunk = producer.alpha < 1 ? std::max(1, static_cast<int>(std::ceil(producer.alpha * run.band))) : run.band;
+        producer.positionExcess = 0;
+        producer.backFloor = false;
+        producer.callExcess = 0;
+    }
     for (size_t i = run.producers.size(); i-- > 0;) {
         const Producer &reader = run.producers[i];
         if (!isCalled(run, i, top))
@@ -1331,18 +1359,37 @@ void setChunks(PlaneRun &run, int top) {
     }
 }
 
-/* Picks the band height and lays out the rings of every producer but top, which writes the
-   frame. Returns the bytes the rings take. */
+/* Lays out the rings of every producer but top, which writes the frame, for a band of `band`
+   rows. Returns the bytes they take. */
+size_t layoutRings(PlaneRun &run, int top, int band) {
+    run.band = band;
+    setChunks(run, top);
+    size_t total = 0;
+    for (size_t i = 0; i < run.producers.size(); i++) {
+        if (static_cast<int>(i) == top)
+            continue;
+        Producer &producer = run.producers[i];
+        producer.ringRows = ringRows(producer, band);
+        producer.dst.mask = producer.ringRows == producer.height ? ~0u : static_cast<unsigned>(producer.ringRows - 1);
+        producer.offset = total;
+        total += (static_cast<size_t>(producer.ringRows) * static_cast<size_t>(producer.dst.stride) + 63) & ~static_cast<size_t>(63);
+    }
+    return total;
+}
+
+/* Picks the band height and lays out the rings (layoutRings). Returns the bytes the rings take. */
 size_t layoutPlane(PlaneRun &run, int top) {
     measureReaders(run, top);
     /* What the rings take for a row of top's, which is alpha rows of each. */
     double rowBytes = 0;
+    bool fractional = false;
     for (size_t i = 0; i < run.producers.size(); i++) {
         if (static_cast<int>(i) == top)
             continue;
         Producer &producer = run.producers[i];
         producer.dst.stride = ringStride(producer.width, producer.filter->vi.format);
         rowBytes += static_cast<double>(producer.dst.stride) * producer.alpha;
+        fractional = fractional || producer.fractional;
     }
 
     if (!rowBytes) {
@@ -1361,18 +1408,24 @@ size_t layoutPlane(PlaneRun &run, int top) {
     /* Doubling a floor that isn't a power of two must stop short of maxBandRows too. */
     while (band * 2 <= maxBandRows && band * 2 * rowBytes <= static_cast<double>(budget))
         band *= 2;
-    run.band = band;
-    setChunks(run, top);
+    size_t total = layoutRings(run, top, band);
 
-    size_t total = 0;
-    for (size_t i = 0; i < run.producers.size(); i++) {
-        if (static_cast<int>(i) == top)
-            continue;
-        Producer &producer = run.producers[i];
-        producer.ringRows = ringRows(producer, band);
-        producer.dst.mask = producer.ringRows == producer.height ? ~0u : static_cast<unsigned>(producer.ringRows - 1);
-        producer.offset = total;
-        total += (static_cast<size_t>(producer.ringRows) * static_cast<size_t>(producer.dst.stride) + 63) & ~static_cast<size_t>(63);
+    /* The ring of a fractional producer has 2 rows for the rounding, and like every ring a power
+       of two rows. With a low band much of that is room for a higher one, which takes fewer calls
+       and hardly any more memory: a 3x3 filter on fields that are woven back gets a ring of 8 rows
+       for a band of 2, which is one row of each field, and for a band of 8 as well.
+
+       Other rings double with the band, though, so all of them together may only grow by an
+       eighth, and not past the budget of a tree, which would be cut for it (planTree). Measured at
+       8K float (9800X3D, 16 threads), 6 convolutions on fields and 3 on the frames ran 1.2x slower
+       with rings of 4.7 MiB for a band of 8 than with 3.4 to 3.75 MiB for one of 2 or 4. */
+    const size_t most = std::min(total + total / 8, ringMemoryBudget());
+    while (fractional && band * 2 <= maxBandRows) {
+        const size_t higher = layoutRings(run, top, band * 2);
+        if (higher > most)
+            return layoutRings(run, top, band);
+        total = higher;
+        band *= 2;
     }
     return total;
 }
@@ -1458,6 +1511,7 @@ void planTree(Plan &plan, VSNode *root, int n) {
         plan.walkAgain = false;
         plan.requestedAgain.clear();
         plan.wentOverBudget = false;
+        plan.readOnce.clear();
         plan.nodes[addTiled(plan, root, n, true, nullptr, false)].read = true;
         bool again = plan.walkAgain;
         for (const PlanNode &node : plan.nodes) {
@@ -1991,7 +2045,7 @@ VSNode *createFusableFilterNode(const char *name, const VSTiledFilterDesc *desc,
     const VSVideoInfo *vi = desc->vi;
     if (!vi || !VSCore::isValidVideoInfo(*vi))
         return fail("the output's VSVideoInfo is invalid");
-    if (desc->flags & ~(tfWholeFrames | internalCheapRows))
+    if (desc->flags & ~(tfWholeFrames | internalCheapRows | internalReadsNext))
         return fail("flags has bits no VSTiledFilterFlags value has");
 
     /* An output whose format or size varies only has them once a frame exists, which a node making
@@ -2105,6 +2159,7 @@ VSNode *createFusableFilterNode(const char *name, const VSTiledFilterDesc *desc,
     filter->passthroughPlanes = desc->passthroughPlanes;
     filter->wholeFrames = wholeFrames;
     filter->cheap = (desc->flags & internalCheapRows) != 0;
+    filter->readsNext = (desc->flags & internalReadsNext) != 0;
     for (int p = 0; p < numPlanes; p++) {
         if (desc->passthroughPlanes & (1 << p)) {
             filter->passthroughInput[p] = desc->passthroughInput[p];
@@ -2151,14 +2206,18 @@ VSNode *createFusableFilterNode(const char *name, const VSFrameMapFilterDesc *de
 
     std::unique_ptr<VSFrameMapFilter> map(new VSFrameMapFilter);
     map->inputs.reserve(desc->numInputs);
-    for (int i = 0; i < desc->numInputs; i++)
-        map->inputs.push_back(desc->inputs[i].source);
+    std::vector<VSFilterDependency> deps(desc->inputs, desc->inputs + desc->numInputs);
+    map->framesApart = desc->numInputs == 1 && (deps[0].requestPattern & internalFramesApart);
+    for (VSFilterDependency &dep : deps) {
+        dep.requestPattern &= ~internalFramesApart;
+        map->inputs.push_back(dep.source);
+    }
     map->mapFrame = desc->mapFrame;
     map->beginFrame = desc->beginFrame;
     map->freeFunc = desc->free;
     map->instanceData = desc->instanceData;
 
-    return makeNode(name, vi, frameMapGetFrame, desc->inputs, desc->numInputs, gpu, std::move(map), core, errorMessage);
+    return makeNode(name, vi, frameMapGetFrame, deps.data(), desc->numInputs, gpu, std::move(map), core, errorMessage);
 }
 
 VSNode *createFusableFilterNode(const char *name, const VSPlaneMapFilterDesc *desc, VSCore *core, std::string &errorMessage) {

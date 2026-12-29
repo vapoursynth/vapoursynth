@@ -184,8 +184,11 @@ static void createCropFilter(VSMap *out, std::unique_ptr<CropData> d, const VSVi
     VSTileInput input = { d->node };
     for (int p = 0; p < 3; p++)
         input.windows[p].offset = d->y >> (p && constant ? d->vi->format.subSamplingH : 0);
+    /* Computing a crop again keeps its input's frames cached instead of its own, which only makes
+       sense when they aren't much larger. */
+    const bool keepsHalf = constant && static_cast<int64_t>(vi->width) * vi->height * 2 >= static_cast<int64_t>(d->vi->width) * d->vi->height;
     createTiledFilter(out, "Crop", vi, &input, 1, 0, cropProcess, (!constant || (d->y & 1)) ? cropBeginFrame : nullptr, filterFree<CropData>, d.get(), core, vsapi,
-        nullptr, nullptr, internalCheapRows | (constant ? 0 : tfWholeFrames));
+        nullptr, nullptr, (keepsHalf ? internalCheapRows : 0) | (constant ? 0 : tfWholeFrames));
     d.release();
 }
 
@@ -1054,7 +1057,7 @@ static void VS_CC doubleWeaveCreate(const VSMap *in, VSMap *out, void *userData,
         }
     }
     createTiledFilter(out, "DoubleWeave", &d->vi, inputs, 2, 0, doubleWeaveProcess, doubleWeaveBeginFrame, filterFree<DoubleWeaveData>, d.get(), core, vsapi,
-        nullptr, nullptr, internalCheapRows);
+        nullptr, nullptr, internalCheapRows | internalReadsNext);
     d.release();
 }
 

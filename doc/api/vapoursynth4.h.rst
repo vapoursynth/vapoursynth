@@ -3790,7 +3790,8 @@ struct VSAPI
            input shorter than the output, which repeats its last frame. A cheap
            filter is only kept out for it when more than two frames of the
            consumer show the frame, as far as the core looks (see
-           `Tiled filters`_).
+           `Tiled filters`_). The clip DoubleWeave reads is kept out for it
+           unless every second woven frame is picked (see there as well).
 
          * cache_override: SetVideoCache keeps its cache.
 
@@ -4082,12 +4083,14 @@ whole frames when:
   made without another, whatever reads them.
 
 Some of the core's own filters are cheap enough that computing their rows again
-beats reading them from a cache: the ones that only copy, compute a point
-operation or a 3x3 kernel. The core runs them together with every tree that
-reads them, even where other frames or other consumers read the same rows, and
-so does it with frame and plane maps, which compute nothing. That is what lets
-the usual reinterlacing chain of SeparateFields, SelectEvery, DoubleWeave and
-SelectEvery run as one tree, although each field is read by two woven frames.
+beats reading them from a cache: the ones that only copy rows, which are
+SeparateFields, DoubleWeave, StackVertical, StackHorizontal, AddBorders, the
+flips and a crop that keeps at least half of the frame, as well as Invert,
+InvertMask and Limiter. The core runs them together with every tree that reads
+them, even where other frames or other consumers read the same rows, and so does
+it with frame and plane maps, which compute nothing. DoubleWeave reads each
+field for two of its frames, for instance, and the SeparateFields before it
+still runs together with it.
 
 A cheap filter is still requested as a frame, and computed once, when:
 
@@ -4105,11 +4108,23 @@ A tree computes at most 16 filters again that way, counting everything below
 the one read elsewhere, and a chain longer than that is a frame of its own.
 What those filters read that isn't cheap is requested as a frame, by each of
 the trees, so the core keeps that filter's cache on for as long as they do.
+Meanwhile a tree that computes the cheap filters only once requests it as well,
+as it would otherwise compute the same frame a second time.
 
 To find a frame shown more than twice, the core asks a frame map about the 16
 frames on either side and about those one and two of its input's lengths away.
 A frame shown again only farther off than that, as SelectEvery with a long
 cycle can show it, is computed again for each frame showing it.
+
+Filters on fields run together with the DoubleWeave that weaves the fields back
+into frames, whatever they cost, when each field is read by only one of the
+woven frames requested. For that, nothing but DoubleWeave may read the filtered
+fields, and nothing but a SelectEvery that never picks two frames next to each
+other may read what it returns. ``SelectEvery(clip, 2, 0)`` picks frames like
+that, and so does every slice in Python with a step of two or more, in either
+direction, such as ``clip[::2]`` and ``clip[1::2]``. The usual reinterlacing
+chain of SeparateFields, SelectEvery, DoubleWeave and SelectEvery runs as one
+tree this way, with any tiled filters in between.
 
 Filters running together are computed one after the other on the one thread
 producing the last filter's frame, which is what keeps their rows in that core's
@@ -4175,6 +4190,8 @@ for measuring them on other CPUs. Each is a number of bytes:
 
 * ``VS_TILED_BAND_BUDGET`` is what one band of rows may take in all the buffers
   of a plane together, which sets how many rows a band has (131072 unless set).
+  It has more rows where the buffers are large enough for them anyway, as those
+  for fields that are woven back often are.
 
 * ``VS_TILED_RING_MEMORY`` is what the rows kept around for the halos of the
   filters running together may take (5242880 unless set).

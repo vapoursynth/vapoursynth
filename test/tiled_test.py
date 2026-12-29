@@ -784,14 +784,23 @@ class TiledTest(unittest.TestCase):
                         woven = keep(core.std.DoubleWeave(keep(core.std.SelectEvery(keep(core.std.SeparateFields(bob)), 4, [0, 3]))))
                         return core.std.Invert(keep(core.std.SelectEvery(woven, 2, 0)))
 
+                    def filtered(keep, offset):
+                        # both fields of a frame in one tree, see test_filtered_fields_run_together
+                        x = keep(core.std.SeparateFields(keep(core.std.Invert(src))))
+                        x = keep(core.std.Median(keep(core.std.Convolution(x, matrix=CONV3))))
+                        return core.std.Maximum(keep(core.std.SelectEvery(keep(core.std.DoubleWeave(x, tff=True)), 2, offset)))
+
                     self.assertSameAsWholeFrames(fields, frames=5)
                     self.assertSameAsWholeFrames(reinterlaced, frames=3)
+                    for offset in (0, 1):
+                        self.assertSameAsWholeFrames(lambda keep: filtered(keep, offset), frames=None)
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_reinterlacing_runs_as_one_tree(self):
-        # The fields are read by two woven frames each, so the filters and maps between run
-        # together recomputed (test_cheap_nodes_are_recomputed): an output frame is one tree from
-        # the frames of the clip being reinterlaced, nothing in between a frame.
+        # The woven frames picked read each field once, so all that makes the fields runs together
+        # with them (test_filtered_fields_run_together). SeparateFields shows each frame of bob
+        # twice, which is cheap to compute again (test_cheap_nodes_are_recomputed). An output frame
+        # is one tree from the frames of the clip being reinterlaced, nothing in between a frame.
         src = core.std.SetFieldBased(noise(vs.YUV420P8, 64, 68, length=6), 2)
         bob = core.std.Invert(src)
         out = core.std.Invert(core.std.SelectEvery(core.std.DoubleWeave(core.std.SelectEvery(core.std.SeparateFields(bob), 4, [0, 3])), 2, 0))
@@ -799,6 +808,170 @@ class TiledTest(unittest.TestCase):
         self.assertEqual([reason for _, _, reason in plan.externals], ['not_tiled', 'not_tiled'])
         self.assertEqual(sorted((node.node_name, frame) for node, frame, _ in plan.nodes if node.node_name in ('Invert', 'SeparateFields', 'DoubleWeave')),
                          [('DoubleWeave', 2), ('DoubleWeave', 2), ('Invert', 1), ('Invert', 2), ('Invert', 3), ('SeparateFields', 4), ('SeparateFields', 4), ('SeparateFields', 7), ('SeparateFields', 7)])
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_filtered_fields_run_together(self):
+        # DoubleWeave reads each field for two of its frames, so a filter on the fields that isn't
+        # cheap to compute again is a frame of its own. But when no two woven frames next to each
+        # other are picked, each field is read once, and what is filtered joins the tree of the
+        # woven frame.
+        std = core.std
+        src = std.SetFieldBased(noise(vs.YUV420P8, 64, 68, length=10), 2)
+        apart = [(2, [0]), (2, [1]), (3, [0]), (4, [0, 2]), (4, [3, 1]), (5, [0, 2]), (5, [1, 3])]
+        neighbours = [(2, [0, 1]), (3, [0, 2]), (4, [0, 1]), (4, [0, 3]), (4, [2, 2]), (5, [0, 2, 4]), (5, [3, 1, 0])]
+
+        def made(plan, name):
+            """The frames of the filter called name that the tree makes."""
+            return sorted(frame for node, frame, _ in plan.nodes if node.node_name == name)
+
+        for picks, together in ((apart, True), (neighbours, False)):
+            for cycle, offsets in picks:
+                with self.subTest(cycle=cycle, offsets=offsets):
+                    fields = std.Median(std.Convolution(std.SeparateFields(src), matrix=CONV3))
+                    woven = std.DoubleWeave(fields)
+                    picked = std.SelectEvery(woven, cycle, offsets)
+                    last = woven.num_frames - 1
+                    computed = []
+                    for n in range(woven.num_frames):
+                        if n % cycle not in offsets:
+                            continue
+                        plan = woven.tiled_plan(n)
+                        if together:
+                            both = sorted({n, min(n + 1, last)})
+                            self.assertEqual([made(plan, 'Median'), made(plan, 'Convolution')], [both, both])
+                            self.assertEqual({reason for _, _, reason in plan.externals}, {'not_tiled'})
+                            computed += both
+                        else:
+                            self.assertEqual(plan.reason(fields), 'request_pattern')
+                    self.assertEqual(len(computed), len(set(computed)))
+                    # the same with the woven frames in the tree of what reads them
+                    self.assertEqual(fields in std.Maximum(picked).tiled_plan(), together)
+
+        # and with a slice, wherever it starts and ends and in either direction
+        for start, stop, step, together in ((None, None, 2, True), (1, None, 2, True), (4, 9, 2, True), (None, None, -2, True), (8, 2, -3, True), (1, None, None, False), (None, None, -1, False)):
+            with self.subTest(slice=(start, stop, step)):
+                fields = std.Median(std.SeparateFields(src))
+                picked = std.DoubleWeave(fields)[start:stop:step]
+                self.assertEqual(fields in std.Maximum(picked).tiled_plan(), together)
+
+        # a cheap filter or a map in between leaves what it reads in the tree as well
+        x = std.Median(std.SeparateFields(src))
+        out = std.Maximum(std.SelectEvery(std.DoubleWeave(std.Invert(std.SelectEvery(x, 4, [0, 3]))), 2, 0))
+        self.assertEqual(made(out.tiled_plan(1), 'Median'), [4, 7])
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_costly_filter_other_trees_request_is_computed_once(self):
+        # Three filters read a cheap one, one of them at the next frame. A tree holding the other
+        # two computes the cheap filter again and requests the costly one below it as a frame. At
+        # the next frame the cheap one is a frame of its own, whose tree must request the costly
+        # one too instead of computing it a second time. It would by the rules for fields that are
+        # woven back and for a filter with several readers in the tree.
+        std = core.std
+        src = std.SetFieldBased(std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=200), 2)
+
+        def fields():
+            costly = std.Median(std.SeparateFields(src))
+            woven = std.DoubleWeave(costly)
+            return costly, woven, std.SelectEvery(woven, 2, 0), 2
+
+        def stack():
+            costly = std.Median(src)
+            stacked = std.StackHorizontal([costly, std.FlipHorizontal(costly)])
+            return costly, stacked, stacked, 1
+
+        for build in (fields, stack):
+            with self.subTest(graph=build.__name__):
+                costly, cheap, read, rate = build()
+                self.assertIn(costly, cheap.tiled_plan(6 * rate))
+                out = std.Expr([read, std.Convolution(read, matrix=CONV3), read[1:]], 'x y - x z - * x +')
+                for n in range(4):
+                    out.get_frame(n)
+                plan = out.tiled_plan(5)
+                self.assertIn(cheap, plan)
+                self.assertEqual([plan.reason(costly), plan.reason(read, 6)], ['other_readers'] * 2)
+                self.assertEqual(cheap.tiled_plan(6 * rate).reason(costly), 'other_readers')
+                # Once those trees are gone for a while it joins again, as in
+                # test_cache_kept_for_trees_lapses. The plan holds on to the filters as well.
+                del out, plan
+                out = std.Maximum(read)
+                self.assertEqual(out.tiled_plan().reason(costly), 'other_readers')
+                for n in range(100):
+                    out.get_frame(n)
+                self.assertIn(costly, out.tiled_plan())
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_properties_of_a_filter_other_trees_request(self):
+        # A tree taking only frame properties from a filter computes nothing of it, so it stays in
+        # the tree also while others request its frames.
+        std = core.std
+        base = std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=20)
+        costly = std.Median(base)
+        cheap = std.StackHorizontal([costly, std.FlipHorizontal(costly)])
+        reader = std.Maximum(cheap)
+        copied = std.Invert(std.CopyFrameProps(std.StackHorizontal([base, base]), cheap))
+        for n in range(4):
+            reader.get_frame(n)
+        self.assertEqual(reader.tiled_plan().reason(costly), 'other_readers')
+        plan = copied.tiled_plan(10)
+        self.assertEqual([(node.node_name, props_only) for node, _, props_only in plan.nodes if node.node_name == 'Median'], [('Median', True)])
+        self.assertIsNone(plan.reason(costly))
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_slices_are_made_of_as_few_maps_as_possible(self):
+        # SelectEvery leaves out what is before the first frame of a slice by itself, up to a cycle
+        # of it, and reads the clip directly where a Trim is needed as well.
+        clip = core.std.BlankClip(format=vs.GRAY8, width=64, height=64, length=10)
+        for start, stop, step, maps in ((None, None, None, []), (2, 5, None, ['Trim']), (None, None, -1, ['Reverse']), (None, None, 2, ['SelectEvery']), (1, None, 2, ['SelectEvery']),
+                                        (2, 9, 3, ['SelectEvery']), (3, None, 2, ['SelectEvery', 'Trim']), (1, 5, 2, ['SelectEvery', 'Trim']),
+                                        (None, None, -2, ['SelectEvery', 'Reverse']), (7, 1, -3, ['SelectEvery', 'Trim', 'Reverse'])):
+            with self.subTest(slice=(start, stop, step)):
+                plan = core.std.Invert(clip[start:stop:step]).tiled_plan()
+                self.assertEqual([node.node_name for node, _, _ in plan.nodes], [*maps, 'Invert'])
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_fields_something_else_reads_are_frames(self):
+        # What keeps test_filtered_fields_run_together's fields out of the tree again: any other
+        # reader of the fields or of the woven frames, a filter or a request from outside, and a
+        # cache forced on. They join when the other reader is gone.
+        std = core.std
+        src = std.SetFieldBased(noise(vs.YUV420P8, 64, 68, length=10), 2)
+
+        def graph():
+            fields = std.Median(std.SeparateFields(src))
+            woven = std.DoubleWeave(fields)
+            return fields, woven, std.SelectEvery(woven, 2, 0)
+
+        fields, woven, picked = graph()
+        for reader, reads in ((lambda: std.Trim(fields, first=1), 'fields'), (lambda: std.SelectEvery(woven, 2, 1), 'woven'), (lambda: std.SelectEvery(woven, 2, 0), 'woven')):
+            with self.subTest(second_reader_of=reads):
+                self.assertIsNone(woven.tiled_plan(2).reason(fields))
+                other = reader()
+                self.assertEqual(woven.tiled_plan(2).reason(fields), 'request_pattern')
+                del other
+                self.assertIsNone(woven.tiled_plan(2).reason(fields))
+        woven.get_frame(1)
+        self.assertEqual(woven.tiled_plan(2).reason(fields), 'request_pattern')
+
+        fields, woven, picked = graph()
+        fields.get_frame(1)
+        self.assertEqual(woven.tiled_plan(2).reason(fields), 'other_readers')
+
+        fields, woven, picked = graph()
+        std.SetVideoCache(fields, mode=1)
+        self.assertEqual(woven.tiled_plan(2).reason(fields), 'cache_override')
+
+        # a Trim between the two hides which frames are picked
+        fields, woven, picked = graph()
+        del picked
+        picked = std.SelectEvery(std.Trim(woven, first=1), 2, 0)
+        self.assertEqual(woven.tiled_plan(1).reason(fields), 'request_pattern')
+
+        # woven frames computed again by two trees: the fields' cache computes them once for both
+        fields, woven, picked = graph()
+        out = std.Merge(std.Minimum(picked[:-1]), std.Maximum(picked[1:]))
+        plan = out.tiled_plan(1)
+        self.assertIn(woven, plan)
+        self.assertEqual({(node.node_name, frame, reason) for node, frame, reason in plan.externals}, {('Median', n, 'other_readers') for n in (2, 3, 4, 5)})
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_node_read_at_two_rates_is_a_frame(self):
@@ -1055,10 +1228,10 @@ class TiledTest(unittest.TestCase):
 
     @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
     def test_cheap_nodes_are_recomputed(self):
-        # A node cheap to compute, a copy, a point operation or a 3x3 kernel, which a consumer
-        # outside the tree reads as well, or the tree at two frames, runs together with the tree
-        # anyway: the tree computes its rows again instead of reading its cached frame. What it
-        # reads that isn't cheap is requested as a frame, which its cache keeps for both.
+        # A node cheap to compute (test_which_filters_are_recomputed), which a consumer outside the
+        # tree reads as well, or the tree at two frames, runs together with the tree anyway: the
+        # tree computes its rows again instead of reading its cached frame. What it reads that
+        # isn't cheap is requested as a frame, which its cache keeps for both.
         src = noise(vs.YUV420P8, 64, 66, length=4)
 
         def outside(keep):
@@ -1068,7 +1241,7 @@ class TiledTest(unittest.TestCase):
             return core.std.Merge(keep(core.std.Minimum(cheap)), keep(core.std.Maximum(cheap)))
 
         def frames(keep):
-            cheap = keep(core.std.Convolution(src, matrix=CONV3))
+            cheap = keep(core.std.FlipHorizontal(src))
             return core.std.Merge(keep(core.std.Minimum(cheap[:3])), keep(core.std.Maximum(cheap[1:])))
 
         self.readers = []
@@ -1078,12 +1251,33 @@ class TiledTest(unittest.TestCase):
         plan = core.std.Merge(core.std.Minimum(cheap), core.std.Maximum(cheap)).tiled_plan()
         self.assertIn(cheap, plan)
         self.assertEqual(plan.reason(costly), 'other_readers')
-        cheap = core.std.Convolution(src, matrix=CONV3)
+        cheap = core.std.FlipHorizontal(src)
         plan = core.std.Merge(core.std.Minimum(cheap[:3]), core.std.Maximum(cheap[1:])).tiled_plan(1)
-        self.assertEqual(sorted(frame for node, frame, _ in plan.nodes if node.node_name == 'Convolution'), [1, 2])
+        self.assertEqual(sorted(frame for node, frame, _ in plan.nodes if node.node_name == 'FlipHorizontal'), [1, 2])
         for build in (outside, frames):
             self.assertSameAsWholeFrames(build)
         self.readers.clear()
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_which_filters_are_recomputed(self):
+        # Only the filters that copy rows, Invert and Limiter are faster computed again than read
+        # from their cache whatever the format, size and number of threads. A crop keeping less
+        # than half of the frame isn't recomputed either, as its cache holds much less than that of
+        # its input.
+        std = core.std
+        src = std.SetFieldBased(std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=8), 2)
+        identity = list(range(256))
+        recomputed = [std.SeparateFields(src), std.DoubleWeave(std.SeparateFields(src)), std.StackVertical([src, src]), std.StackHorizontal([src, src]),
+                      std.AddBorders(src, left=2), std.CropRel(src, bottom=32), std.FlipHorizontal(src), std.FlipVertical(src), std.Turn180(src),
+                      std.Invert(src), std.InvertMask(src), std.Limiter(src)]
+        cached = [std.CropRel(src, bottom=34), std.Binarize(src), std.BinarizeMask(src), std.Levels(src), std.Lut(src, lut=identity), std.Lut2(src, src, lut=identity * 256),
+                  std.Merge(src, src), std.MakeDiff(src, src), std.MergeDiff(src, src), std.MakeFullDiff(src, src), std.MergeFullDiff(src, std.MakeFullDiff(src, src)),
+                  std.MaskedMerge(src, src, src), std.Expr(src, 'x 1 +'), std.Minimum(src), std.Maximum(src), std.Median(src), std.Deflate(src), std.Inflate(src),
+                  std.Prewitt(src), std.Sobel(src), std.Convolution(src, matrix=CONV3), std.Convolution(src, matrix=[1, 2, 1], mode='hv')]
+        for clips, check in ((recomputed, self.assertIn), (cached, self.assertNotIn)):
+            for clip in clips:
+                with self.subTest(filter=clip.node_name, size=(clip.width, clip.height)):
+                    check(clip, std.Merge(clip[:-1], clip[1:]).tiled_plan(1))
 
     def test_plane_in_several_output_planes(self):
         # Plane maps can make one plane of a node part of several planes of the output: given
@@ -1257,6 +1451,30 @@ class TiledTest(unittest.TestCase):
         src = core.std.BlankClip(format=vs.GRAY8, width=1024, height=1080)
         v = core.std.Convolution(core.std.Convolution(src, matrix=[1] * 7, mode='v'), matrix=[1] * 7, mode='v')
         self.assertEqual([band for band, _ in v.tiled_plan().planes], [48])
+
+    @unittest.skipIf(FUSION_DISABLED, 'VS_TILED_FUSION=0')
+    def test_band_fills_the_rings_of_fields(self):
+        # The rings of fields that are woven back hold 2 rows more, for rounding. Behind a 3x3
+        # filter that makes 5 rows for a band of 2, which writes 1 row of each field, and a ring of
+        # 8. The budget only allows that band here, but one of 8 fits the same rings.
+        fields = core.std.SeparateFields(core.std.BlankClip(format=vs.GRAY16, width=1920, height=1080), tff=True)
+        for _ in range(16):
+            fields = core.std.Convolution(fields, matrix=CONV3)
+        woven = core.std.DoubleWeave(fields, tff=True)
+        picked = core.std.SelectEvery(woven, 2, 0)
+        # for each of the two fields a ring for SeparateFields and one per convolution
+        self.assertEqual(woven.tiled_plan().planes, ((8, 2 * 17 * 8 * 1920 * 2),))
+        del picked
+
+        # The rings of the filters after DoubleWeave double with the band, so it stays lower where
+        # many of them would take the tree past the 5 MiB it may have, which would cut it.
+        clip = core.std.SeparateFields(core.std.BlankClip(format=vs.GRAYS, width=3840, height=2160), tff=True)
+        for _ in range(14):
+            clip = core.std.Convolution(clip, matrix=CONV3)
+        clip = core.std.DoubleWeave(clip, tff=True)[::2]
+        for _ in range(8):
+            clip = core.std.Convolution(clip, matrix=CONV3)
+        self.assertEqual([reason for _, _, reason in clip.tiled_plan().externals], ['not_tiled'])
 
     def test_plan_of_a_filter_whose_size_varies(self):
         # It makes each plane whole, at the size of each frame, which the plan reports as -1, and a
@@ -1493,7 +1711,7 @@ class TiledTest(unittest.TestCase):
         # requested as that frame by its tiled readers, not computed again, and computed again
         # once that consumer is gone.
         base = core.std.BlankClip(format=vs.YUV444P8, width=64, height=64, length=4)
-        mask = core.std.Maximum(core.std.Maximum(core.std.BlankClip(base, format=vs.GRAY8)))
+        mask = core.std.Invert(core.std.Invert(core.std.BlankClip(base, format=vs.GRAY8)))
         merged = core.std.MaskedMerge(base, core.std.Invert(base), mask)
         reader = core.std.Limiter(mask)
         self.assertEqual(merged.tiled_plan().reason(mask), 'other_plane')

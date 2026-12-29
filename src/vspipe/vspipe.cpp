@@ -1091,17 +1091,17 @@ static bool outputMatroska(const VSPipeOptions &opts, FILE *outFile, FILE *timec
     for (auto &stream : streams)
         stream.ctx = &ctx;
 
-    /* Spread the request budget evenly. The cap is per stream rather than global so that the one
-       the muxer is about to need can never be crowded out by a stream running ahead of it. */
-    int budget = opts.requests;
-    if (budget < 1) {
+    /* How many frames a stream may hold. The cap is per stream rather than global so that the one
+       the muxer is about to need can never be crowded out by a stream running ahead of it. Every
+       stream gets the full number, not a share of it: filters that run together make a video frame
+       a single task, so with fewer frames than threads some threads have nothing to do, and the
+       audio frames requested next to them take no time worth mentioning. */
+    int perStream = opts.requests;
+    if (perStream < 1) {
         VSCoreInfo info;
         vsapi->getCoreInfo(vssapi->getCore(se), &info);
-        budget = info.numThreads;
+        perStream = info.numThreads;
     }
-    /* The stream list can be empty when setting the tracks up failed, and the loop below never runs
-       in that case, but the division still has to be kept away from zero. */
-    const int perStream = streams.empty() ? 1 : std::max(1, budget / static_cast<int>(streams.size()));
     std::vector<std::pair<MuxStream *, int>> toRequest;
     std::vector<std::pair<MuxStream *, int>> toRequestAlpha;
 

@@ -36,7 +36,8 @@ Options
     Select output index
 
 ``-r, --requests N``
-    Set number of concurrent frame requests
+    Set number of concurrent frame requests. When writing several outputs to a Matroska file this
+    is the number for each of them.
 
 ``-c, --container <y4m/wav/w64/mkv>``
     Add headers for the specified format to the output.

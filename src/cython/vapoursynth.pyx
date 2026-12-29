@@ -3310,37 +3310,25 @@ cdef class VideoNode(RawNode):
             if val.step is not None and val.step == 0:
                 raise ValueError('Slice step cannot be zero')
 
-            indices = val.indices(self.num_frames)
-
-            step = indices[2]
-
-            if step > 0:
-                start = indices[0]
-                stop = indices[1]
-            else:
-                start = indices[1]
-                stop = indices[0]
+            frames = range(self.num_frames)[val]
+            if not frames:
+                raise Error('The slice has no frames, a clip must have at least one')
+            backwards = frames.step < 0
+            if backwards:
+                frames = frames[::-1]
 
             ret = self
-
-            if step > 0 and stop is not None:
-                stop -= 1
-            if step < 0 and start is not None:
-                start += 1
-
-            if start is not None and stop is not None:
-                ret = self.core.std.Trim(clip=ret, first=start, last=stop)
-            elif start is not None:
-                ret = self.core.std.Trim(clip=ret, first=start)
-            elif stop is not None:
-                ret = self.core.std.Trim(clip=ret, last=stop)
-
-            if step < 0:
+            first = frames.start
+            if frames.step != 1:
+                # Its offset skips the frames before the first one, up to a cycle of them, so that
+                # most slices need no Trim. SelectEvery also comes before a Trim that is needed, as
+                # the core looks for it right after DoubleWeave (see "Tiled filters" in the docs).
+                ret = self.core.std.SelectEvery(clip=ret, cycle=frames.step, offsets=[first % frames.step])
+                first //= frames.step
+            # returns the clip itself when all of its frames are kept
+            ret = self.core.std.Trim(clip=ret, first=first, length=len(frames))
+            if backwards:
                 ret = self.core.std.Reverse(clip=ret)
-
-            if abs(step) != 1:
-                ret = self.core.std.SelectEvery(clip=ret, cycle=abs(step), offsets=[0])
-
             return ret
         elif isinstance(val, int):
             if val < 0:
