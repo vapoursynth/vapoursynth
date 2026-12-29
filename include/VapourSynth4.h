@@ -441,8 +441,8 @@ typedef struct VSFilterDependency {
  *
  * A plane map makes each output plane a plane of one of its inputs, unchanged, all at the same
  * frame: ShufflePlanes, SplitPlanes and CopyFrameProps are plane maps. Tiled filters see through
- * them as well, and an input that a plane map only takes properties from costs no pixels when a
- * tiled filter produces it.
+ * them as well, and an input that a plane map only takes properties from costs no pixels when the
+ * tiled filter producing it runs together with them.
  *
  * The callbacks of one filter can be called on several threads at the same time, for different
  * frames and also for the same frame, which more than one of its consumers may be computing. So

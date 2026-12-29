@@ -1712,6 +1712,17 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* The functions the graphs are made with aren't part of the stable API, other versions of the
+       core have them elsewhere. Checked before any file is opened, which empties it. */
+    const bool printsGraph = opts.mode == VSPipeMode::PrintSimpleGraph || opts.mode == VSPipeMode::PrintFullGraph
+        || (opts.mode == VSPipeMode::Output && !opts.filterTimeGraphFilename.empty());
+    const int apiVersion = vsapi->getAPIVersion();
+    if (printsGraph && apiVersion != VAPOURSYNTH_API_VERSION) {
+        fprintf(stderr, "Error: printing graphs needs a core with API %d.%d, the one vspipe was built for, but this one has %d.%d\n",
+            VAPOURSYNTH_API_MAJOR, VAPOURSYNTH_API_MINOR, apiVersion >> 16, apiVersion & 0xFFFF);
+        return 1;
+    }
+
     OutputFile outFileHolder;
 
     if (opts.outputFilename.empty() || opts.outputFilename == "-") {
@@ -1797,7 +1808,7 @@ int main(int argc, char **argv) {
     int creationFlags = 0;
     if (opts.frameRefDebug)
         creationFlags |= ccfEnableFrameRefDebug;
-    if (opts.mode == VSPipeMode::PrintSimpleGraph || opts.mode == VSPipeMode::PrintFullGraph || filterTimeGraphFile)
+    if (printsGraph)
         creationFlags |= ccfEnableGraphInspection;
     VSCore *core = vsapi->createCore(creationFlags);
     vsapi->addLogHandler(logMessageHandler, nullptr, nullptr, core);
@@ -1947,7 +1958,7 @@ int main(int argc, char **argv) {
     bool success = true;
 
     if (opts.mode == VSPipeMode::PrintSimpleGraph || opts.mode == VSPipeMode::PrintFullGraph) {
-        std::string graph = printNodeGraph(opts.mode == VSPipeMode::PrintSimpleGraph ? NodePrintMode::Simple : NodePrintMode::Full, node, 0, vsapi);
+        std::string graph = printNodeGraph(opts.mode == VSPipeMode::PrintSimpleGraph ? NodePrintMode::Simple : NodePrintMode::Full, node, alphaNode, 0, vsapi);
         if (outFile && fprintf(outFile, "%s\n", graph.c_str()) < 0)
             success = false;
         if (!finishOutput(outFile, outFileHolder, "output"))
@@ -2040,9 +2051,14 @@ int main(int argc, char **argv) {
         /* The single track case, now holding whatever the trim above produced. */
         if (matroskaSingleTrack) {
             /* The mux owns and frees the nodes it is handed, so the timing report holds its own
-               reference to walk the graph with afterwards. Timing collection itself was switched
-               on with the core earlier, all that happens here is reading the result out. */
-            VSNode *timingNode = (opts.printFilterTime || filterTimeGraphFile) ? vsapi->addNodeRef(node) : nullptr;
+               references to walk the graph with afterwards. Timing collection itself was switched
+               on with the core earlier, all that happens here is reading the result out. An alpha
+               the format has no layout for isn't written, so there is nothing to report for it. */
+            const bool timed = opts.printFilterTime || filterTimeGraphFile;
+            uint32_t fourCC;
+            const bool writesAlpha = alphaNode && MatroskaWriter::getVideoFourCC(vsapi->getVideoInfo(node)->format, true, fourCC);
+            NodeHandle timingNode = wrapNode(timed ? vsapi->addNodeRef(node) : nullptr, vsapi);
+            NodeHandle timingAlpha = wrapNode(timed && writesAlpha ? vsapi->addNodeRef(alphaNode) : nullptr, vsapi);
 
             auto muxStartTime = std::chrono::steady_clock::now();
             /* Released to the mux, which frees them itself once it is done with them. */
@@ -2050,13 +2066,12 @@ int main(int argc, char **argv) {
             std::chrono::duration<double> muxElapsed = std::chrono::steady_clock::now() - muxStartTime;
 
             if (opts.printFilterTime)
-                fprintf(stderr, "%s", printNodeTimes(timingNode, muxElapsed.count(), vsapi->getFreedNodeProcessingTime(core, 0), vsapi).c_str());
+                fprintf(stderr, "%s", printNodeTimes(timingNode.get(), timingAlpha.get(), muxElapsed.count(), vsapi->getFreedNodeProcessingTime(core, 0), vsapi).c_str());
             bool graphFailed = false;
             if (filterTimeGraphFile) {
-                std::string graph = printNodeGraph(NodePrintMode::FullWithTimes, timingNode, muxElapsed.count(), vsapi);
+                std::string graph = printNodeGraph(NodePrintMode::FullWithTimes, timingNode.get(), timingAlpha.get(), muxElapsed.count(), vsapi);
                 graphFailed = fprintf(filterTimeGraphFile, "%s", graph.c_str()) < 0;
             }
-            vsapi->freeNode(timingNode);
 
             return matroskaExit(muxFailed || graphFailed);
         }
@@ -2122,9 +2137,9 @@ int main(int argc, char **argv) {
         }
 
         if (opts.printFilterTime)
-            fprintf(stderr, "%s", printNodeTimes(node, elapsedSeconds.count(), vsapi->getFreedNodeProcessingTime(core, 0), vsapi).c_str());
+            fprintf(stderr, "%s", printNodeTimes(node, alphaNode, elapsedSeconds.count(), vsapi->getFreedNodeProcessingTime(core, 0), vsapi).c_str());
         if (filterTimeGraphFile) {
-            std::string graph = printNodeGraph(NodePrintMode::FullWithTimes, node, elapsedSeconds.count(), vsapi);
+            std::string graph = printNodeGraph(NodePrintMode::FullWithTimes, node, alphaNode, elapsedSeconds.count(), vsapi);
             if (fprintf(filterTimeGraphFile, "%s", graph.c_str()) < 0)
                 success = false;
         }

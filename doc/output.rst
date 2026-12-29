@@ -58,21 +58,22 @@ Options
     Print progress to stderr
 
 ``--filter-time``
-    Records the time spent in each filter and prints it out at the end of processing. Tiled filters
-    running together are timed as one unit. A unit is listed under the filter whose frames were
-    requested, followed by the number of filters whose rows were computed together with it, such as
-    ``MaskedMerge+11``. Which filters those were is listed after the times: the four most frequent
-    names with how many there were of each, then the number of the others.
+    Records the time spent in each filter, those of the alpha clip included, and prints it out at the
+    end of processing. Tiled filters running together are timed as one unit. A unit is listed under
+    the filter whose frames were requested, followed by the number of filters whose rows were computed
+    together with it, such as ``MaskedMerge+11``. Which filters those were is listed after the times:
+    the four most frequent names with how many there were of each, then the number of the others.
 
 ``--filter-time-graph FILE``
-    Write the output node's filter graph in dot format with time information to file after processing.
+    Write the filter graph of the output node and its alpha clip in dot format with time information to
+    file after processing.
     The filters of a unit share its colour, and the filter it is timed under has a thicker outline
 
 ``-i, --info``
     Print info about every output the script sets to outfile and exit
 
 ``-g, --graph <simple/full>``
-    Print output node filter graph in dot format to outfile and exit
+    Print the filter graph of the output node and its alpha clip in dot format to outfile and exit
 
 ``--frame-ref-debug``
     Print frame allocation debug information
@@ -165,7 +166,7 @@ both would silently misalign them. Trimming in the script itself has no such res
 track among the muxed outputs; audio tracks alongside it are fine. The timecodes are taken from
 the same timestamps written into the container, so the file describes the mkv exactly.
 
-``--filter-time`` and ``--filter-time-graph`` report times by walking the graph from one node,
+``--filter-time`` and ``--filter-time-graph`` report times by walking the graph from one output,
 so they follow the same single track rule as ``--start`` and ``--end``.
 
 Seeking

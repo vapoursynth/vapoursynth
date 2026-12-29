@@ -64,15 +64,6 @@ typedef SingleNodeData<LutDataExtra> LutData;
 
 } // namespace
 
-/* Goes before a loop of table lookups. clang would vectorize it although there is no fast way to do
-   the lookups themselves: it takes every index out of a vector and puts every sample back into one,
-   which is up to 1.4x slower. */
-#ifdef __clang__
-#define VS_SCALAR_LOOKUPS _Pragma("clang loop vectorize(disable)")
-#else
-#define VS_SCALAR_LOOKUPS
-#endif
-
 template<typename T, typename U>
 static void lutRow(const T * VS_RESTRICT srcp, U * VS_RESTRICT dstp, int w, const U * VS_RESTRICT lut, [[maybe_unused]] const LutData *d) {
 #ifdef VS_TARGET_CPU_X86

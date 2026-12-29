@@ -1,14 +1,14 @@
 #!/bin/sh
 # Builds every probe in this directory against a VapourSynth install prefix.
 #
-#   ./build_probes.sh /path/to/inst [extra compiler flags...]
+#   sh build_probes.sh /path/to/inst [extra compiler flags...]
 #
 # The prefix is whatever `meson setup --prefix=... && ninja install` produced. Pass sanitizer
 # flags as extra arguments, for example:
 #
-#   ./build_probes.sh "$PWD/../inst-tsan"  -fsanitize=thread -g
-#   ./build_probes.sh "$PWD/../inst-asan"  -fsanitize=address -g
-#   ./build_probes.sh "$PWD/../inst-ubsan" -fsanitize=undefined -g
+#   sh build_probes.sh "$PWD/../inst-tsan"  -fsanitize=thread -g
+#   sh build_probes.sh "$PWD/../inst-asan"  -fsanitize=address -g
+#   sh build_probes.sh "$PWD/../inst-ubsan" -fsanitize=undefined -g
 #
 # Binaries land in ./bin. Run them with the matching prefix on LD_LIBRARY_PATH; run_all.sh does
 # that for you.

@@ -30,7 +30,8 @@ enum class NodePrintMode {
     FullWithTimes
 };
 
-std::string printNodeGraph(NodePrintMode mode, VSNode *node, double processingTime, const VSAPI *vsapi);
-std::string printNodeTimes(VSNode *node, double processingTime, int64_t freedTime, const VSAPI *vsapi);
+// alphaNode is the clip's alpha, whose filters are included, or null
+std::string printNodeGraph(NodePrintMode mode, VSNode *node, VSNode *alphaNode, double processingTime, const VSAPI *vsapi);
+std::string printNodeTimes(VSNode *node, VSNode *alphaNode, double processingTime, int64_t freedTime, const VSAPI *vsapi);
 
 #endif

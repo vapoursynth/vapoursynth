@@ -1816,6 +1816,10 @@ struct LevelsOp {
     static FORCE_INLINE void processPlane(const T * VS_RESTRICT src, T * VS_RESTRICT dst, unsigned width, const LevelsOp &opts) {
         const T * VS_RESTRICT lut = static_cast<const T *>(opts.lut);
         const T maxval = static_cast<T>(opts.maxval);
+        /* as in Lut for float output, vectors are only slower in the build for Zen 4 */
+#ifdef __AVX512F__
+        VS_SCALAR_LOOKUPS
+#endif
         for (unsigned x = 0; x < width; x++)
             dst[x] = lut[std::min(src[x], maxval)];
     }

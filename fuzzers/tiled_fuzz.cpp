@@ -315,7 +315,8 @@ VSNode *create(bool useMap, ThroughMap throughMap, Direct direct, const char *na
 }
 
 /* A graph that only depends on its seed: the last node reads some of the others, and those the ones
-   before them. No draw shares an expression with another, as compilers evaluate those in any order. */
+   before them. No two draws or new filters are arguments of the same call, as compilers evaluate
+   those in any order. */
 class Graph {
     std::mt19937_64 random;
     const uint64_t seed;
@@ -444,7 +445,8 @@ class Graph {
         } else if (way == 3 && windowIsUsed) {
             window.plane = 4;
         } else if (way == 4) {
-            desc.flags = 64;
+            /* a flag nothing has, or the one the core keeps to filters with two inputs */
+            desc.flags = desc.numInputs == 2 || oneIn(2) ? 64 : 1 << 29;
         } else if (way == 5) {
             desc.passthroughPlanes |= 1 << 3;
         } else {
@@ -606,7 +608,8 @@ class Graph {
         }
         case 2: { /* moved down or up, the rest cropped off */
             VSNode *moved = bordered(filtered(node, third), lower ? cut : 0, lower ? 0 : cut);
-            merged(cropped(moved, lower ? 0 : cut, lower ? cut : 0), filtered(node, second));
+            VSNode *shifted = cropped(moved, lower ? 0 : cut, lower ? cut : 0);
+            merged(shifted, filtered(node, second));
             break;
         }
         case 3: { /* zoomed in a little at a time */
@@ -619,7 +622,8 @@ class Graph {
             VSNode *unseen = filtered(moved, third + 1);
             VSNode *other = filtered(node, second);
             VSNode *both = lower ? stacked(unseen, other) : stacked(other, unseen);
-            merged(merged(moved, node), cropped(both, lower ? height : 0, lower ? 0 : height));
+            VSNode *seen = merged(moved, node);
+            merged(seen, cropped(both, lower ? height : 0, lower ? 0 : height));
             break;
         }
         }
@@ -927,6 +931,10 @@ int main(int argc, char **argv) {
             fail(std::to_string(left) + " frame states were never given back");
         graphs++;
     } while (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < seconds);
+
+    /* about two graphs in five have some, so this many without any means that nothing was tested */
+    if (graphs >= 50 && !together)
+        fail("no graph had filters running together, is VS_TILED_FUSION=0 set?");
 
     vsapi->freeCore(core);
     if (const int left = liveFilters)

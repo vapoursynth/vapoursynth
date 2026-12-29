@@ -28,8 +28,8 @@ cd ..
 meson setup build --prefix="$PWD/inst" --buildtype=release
 ninja -C build install
 cd linux_tests
-./build_probes.sh "$PWD/../inst"
-./run_all.sh "$PWD/../inst"
+sh build_probes.sh "$PWD/../inst"
+sh run_all.sh "$PWD/../inst"
 ```
 
 Then the same again with `VS_VULKAN_FORCE_STAGING=1`, which is half of test L2.
@@ -37,7 +37,7 @@ Then the same again with `VS_VULKAN_FORCE_STAGING=1`, which is half of test L2.
 Sanitizer builds pass their flags through to both scripts:
 
 ```sh
-./build_probes.sh "$PWD/../inst-tsan" -fsanitize=thread -g
+sh build_probes.sh "$PWD/../inst-tsan" -fsanitize=thread -g
 ```
 
 ## The one to run first

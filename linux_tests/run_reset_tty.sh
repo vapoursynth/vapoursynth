@@ -2,8 +2,8 @@
 # Runs one of the two GPU-reset probes (L1 reset_next_submit, L7 p16_deviceloss) with the
 # logging set up so the result survives a machine that does not come back.
 #
-#   ./run_reset_tty.sh reset_next_submit 1000000
-#   ./run_reset_tty.sh p16_deviceloss
+#   sh run_reset_tty.sh reset_next_submit 1000000
+#   sh run_reset_tty.sh p16_deviceloss
 #
 # Two things this exists for:
 #   * logs go to $HOME, never /tmp -- /tmp is cleared on reboot and that is exactly when you

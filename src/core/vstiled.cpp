@@ -2045,7 +2045,9 @@ VSNode *createFusableFilterNode(const char *name, const VSTiledFilterDesc *desc,
     const VSVideoInfo *vi = desc->vi;
     if (!vi || !VSCore::isValidVideoInfo(*vi))
         return fail("the output's VSVideoInfo is invalid");
-    if (desc->flags & ~(tfWholeFrames | internalCheapRows | internalReadsNext))
+    /* internalReadsNext is about input 1, so only a filter with two inputs can set it. */
+    const int knownFlags = tfWholeFrames | internalCheapRows | (desc->numInputs == 2 ? internalReadsNext : 0);
+    if (desc->flags & ~knownFlags)
         return fail("flags has bits no VSTiledFilterFlags value has");
 
     /* An output whose format or size varies only has them once a frame exists, which a node making

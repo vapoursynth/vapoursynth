@@ -4367,8 +4367,10 @@ clip into planes, processing them and joining them again does not stop the
 processing from running together with what follows. An input giving the same
 plane for several output planes is requested as a frame instead, so the plane is
 computed once and shared. An input that gives no plane only gives properties:
-when a tiled filter makes it, that filter's *beginFrame* runs and its pixels are
-never computed.
+when the tiled filter making it runs together with the one reading the plane
+map, its *beginFrame* runs and its pixels are never computed. When its frame is
+requested instead, for one of the reasons getTiledPlan_ gives, such as being
+shorter than the output, it is computed like any other.
 
 Plane maps take CPU and GPU resident clips. Inputs giving planes must have a
 constant format and size, unless one input gives every plane as itself, which

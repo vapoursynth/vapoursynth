@@ -479,11 +479,10 @@ cdef const VSAPI *_vsapi = getVapourSynthAPI(VAPOURSYNTH_API_VERSION)
 
 
 cdef void _set_logger(EnvironmentData env, VSLogHandler handler, VSLogHandlerFree free, void *userData):
-    vsscript_get_core_internal(env)
-    _unset_logger(env)
-    cdef const VSAPI *funcs = env.core.funcs
-    cdef VSCore *core = env.core.core
-    env.log = funcs.addLogHandler(handler, free, userData, core)
+    cdef Core core = vsscript_get_core_internal(env)
+    with _CoreCall(core):
+        _unset_logger(env)
+        env.log = core.funcs.addLogHandler(handler, free, userData, core.core)
 
 cdef void _unset_logger(EnvironmentData env):
     if env.log == NULL or env.core is None:
@@ -564,7 +563,9 @@ cdef class EnvironmentPolicyAPI:
         env.coreCreationFlags = flags
         env.on_destroy = []
         env.env_locals = weakref.WeakKeyDictionary()
-        env.known_nodes = weakref.WeakSet()
+        # by id, as with graph inspection on all wrappers of a filter compare equal, and a set
+        # would only hold the first
+        env.known_nodes = weakref.WeakValueDictionary()
         env.known_frames = weakref.WeakSet()
         env.active_futures = weakref.WeakSet()
         env.callback_depth = {}
@@ -663,7 +664,7 @@ cdef class EnvironmentPolicyAPI:
         cdef const VSFrame *doomed
         cdef const VSAPI *doomed_funcs
         with env.lock:
-            nodes = list(env.known_nodes or [])
+            nodes = list(env.known_nodes.values()) if env.known_nodes is not None else []
             frames = list(env.known_frames or [])
 
         for node in nodes:
@@ -1323,6 +1324,9 @@ cdef EnvironmentData _node_env(RawNode node, EnvironmentData current):
     cdef EnvironmentData env = None
     if node.owner_env is not None:
         env = node.owner_env()
+        if env is None:
+            # gone, and if it was destroyed first then so is the node
+            node.ensure_valid()
     return env if env is not None else current
 
 
@@ -1522,7 +1526,8 @@ cdef int64_t rangeToIntFilter(object value, str key):
             value = Range.RANGE_FULL
     return int(value)
 
-cdef object mapToDict(const VSMap *map, bint flatten, Core core = None):
+# core and env are those the nodes and frames in the map belong to, the current ones when not given
+cdef object mapToDict(const VSMap *map, bint flatten, Core core = None, EnvironmentData env = None):
     cdef const VSAPI *funcs = getVSAPIInternal()
     cdef int numKeys = funcs.mapNumKeys(map)
     retdict = {}
@@ -1558,11 +1563,11 @@ cdef object mapToDict(const VSMap *map, bint flatten, Core core = None):
                 # would never be released
                 if core is None:
                     core = _get_core()
-                newval = createNode(funcs.mapGetNode(map, retkey, y, NULL), funcs, core)
+                newval = createNode(funcs.mapGetNode(map, retkey, y, NULL), funcs, core, env)
             elif proptype == ptVideoFrame or proptype == ptAudioFrame:
                 if core is None:
                     core = _get_core()
-                newval = createConstFrame(funcs.mapGetFrame(map, retkey, y, NULL), funcs, core.core)
+                newval = createConstFrame(funcs.mapGetFrame(map, retkey, y, NULL), funcs, core.core, env)
             elif proptype == ptFunction:
                 newval = createFuncRef(funcs.mapGetFunction(map, retkey, y, NULL), funcs)
 
@@ -1815,6 +1820,8 @@ cdef class FrameProps(object):
         return numelem > 0
 
     def __getitem__(self, str name):
+        if (name == '_ColorRange'):
+            warnings.warn('The _ColorRange frame property has been deprecated, use _Range instead', DeprecationWarning)
         self.frame._ensure_open()
         cdef const VSMap *m = self.funcs.getFramePropertiesRO(self.frame.constf)
         cdef bytes b = name.encode('utf-8')
@@ -1823,8 +1830,6 @@ cdef class FrameProps(object):
         cdef const int64_t *intArray
         cdef const double *floatArray
         cdef const char *data
-        if (name == '_ColorRange'):
-            warnings.warn('The _ColorRange frame property has been deprecated, use _Range instead', DeprecationWarning)
         if numelem < 0:
             raise KeyError('No key named ' + name + ' exists')
         cdef int t = self.funcs.mapGetType(m, b)
@@ -1861,6 +1866,8 @@ cdef class FrameProps(object):
             for i in range(numelem):
                 ol.append(createNode(self.funcs.mapGetNode(m, b, i, NULL), self.funcs, core))
         elif t == ptVideoFrame or t == ptAudioFrame:
+            # other threads run while the values are wrapped
+            held = self.frame._hold()
             for i in range(numelem):
                 ol.append(createConstFrame(self.funcs.mapGetFrame(m, b, i, NULL), self.funcs, self.core))
         elif t == ptFunction:
@@ -1902,13 +1909,13 @@ cdef class FrameProps(object):
         # Everything the caller controls runs in this loop: iterating what they passed, an int
         # subclass' __int__, a str's encoding. Any of it can close this frame, and the map
         # pointer belongs to the frame, so it is fetched only once nothing user written is left
-        # to run. Converting first is what makes that possible.
+        # to run. Converting first is what makes that possible. Frames are held for the same reason.
         converted = []
         for v in val:
             if isinstance(v, RawNode):
                 raise Error('Nodes cannot be stored in frame properties')
             elif isinstance(v, RawFrame):
-                converted.append(('frame', v))
+                converted.append(('frame', (<RawFrame>v)._hold()))
             elif isinstance(v, Func) or callable(v):
                 raise Error('Functions cannot be stored in frame properties')
             elif isinstance(v, (int, enum.Flag)):
@@ -1922,18 +1929,14 @@ cdef class FrameProps(object):
             else:
                 raise Error('Setter was passed an unsupported type (' + type(v).__name__ + ')')
 
-        # revalidated after that loop, which may have closed the frame it checked at entry
-        self.frame._ensure_open()
-        for kind, v in converted:
-            if kind == 'frame':
-                (<RawFrame>v)._ensure_open()
-
         self.__delitem__(name)
+        # checked again, since other threads ran while the old value was freed
+        self.frame._ensure_open()
         m = self.funcs.getFramePropertiesRW(self.frame.f)
         try:
             for i, (kind, v) in enumerate(converted):
                 if kind == 'frame':
-                    ret = funcs.mapSetFrame(m, b, (<RawFrame>v).constf, 1)
+                    ret = funcs.mapSetFrame(m, b, (<FramePtr>v).f, 1)
                 elif kind == 'int':
                     ret = funcs.mapSetInt(m, b, v, 1)
                 elif kind == 'float':
@@ -1958,8 +1961,11 @@ cdef class FrameProps(object):
         cdef VSMap *m = self.funcs.getFramePropertiesRW(self.frame.f)
         cdef bytes b = name.encode('utf-8')
         cdef const char *key = b
+        # another thread may close the frame meanwhile
+        cdef const VSFrame *held = self.funcs.addFrameRef(self.frame.constf)
         with nogil:
             self.funcs.mapDeleteKey(m, key)
+            self.funcs.freeFrame(held)
 
     def __iter__(self):
         # the keys are snapshotted: a caller may close the frame while iterating, and
@@ -2129,6 +2135,12 @@ cdef class RawFrame(object):
         if self.constf == NULL:
             raise RuntimeError("The Frame has already been released.")
 
+    cdef FramePtr _hold(self):
+        # A reference of its own, for using what the frame holds while other threads can run: they
+        # may close it, or destroy the environment, which closes all of its frames.
+        self._ensure_open()
+        return createFramePtr(self.funcs.addFrameRef(self.constf), self.funcs)
+
     def close(self):
         # The handle is detached before anything else, so a second close -- or the environment
         # teardown walking the same frame -- finds it already gone rather than freeing it
@@ -2251,14 +2263,15 @@ cdef class VideoFrame(RawFrame):
                     yield PyMemoryView_FromObject(view)
 
     def __getitem__(self, index):
-        self._ensure_open()
-        self._ensure_cpu()
         if PyIndex_Check(index):
             index = PyNumber_Index(index)
         else:
             raise TypeError("frame indices must be integers, not %s"
                             % (type(index).__name__,))
 
+        # only now, since an __index__ written in python may have closed the frame
+        self._ensure_open()
+        self._ensure_cpu()
         lib = self.funcs
         frame = <VSFrame*> self.constf
         format = lib.getVideoFrameFormat(frame)
@@ -2460,10 +2473,11 @@ cdef class AudioFrame(RawFrame):
         return ChannelLayout(self.channel_layout)
 
     def __getitem__(self, index):
-        self._ensure_open()
         if PyIndex_Check(index):
             index = PyNumber_Index(index)
 
+            # after the index for the reason VideoFrame gives
+            self._ensure_open()
             lib = self.funcs
             frame = <VSFrame*> self.constf
             format = lib.getAudioFrameFormat(frame)
@@ -2893,10 +2907,14 @@ cdef class RawNode(object):
     @property
     def dependencies(self):
         self.ensure_valid()
-        return tuple(
-            createNode(self.funcs.addNodeRef(self.funcs.getNodeDependency(self.node, idx).source), self.funcs, self.core)
-            for idx in range(self.funcs.getNumNodeDependencies(self.node))
-        )
+        cdef EnvironmentData env
+        # other threads get to run while the wrappers are made
+        with _CoreCall(self.core):
+            env = _node_env(self, _env_current())
+            return tuple([
+                createNode(self.funcs.addNodeRef(self.funcs.getNodeDependency(self.node, idx).source), self.funcs, self.core, env)
+                for idx in range(self.funcs.getNumNodeDependencies(self.node))
+            ])
 
     @property
     def _name(self):
@@ -2924,7 +2942,9 @@ cdef class RawNode(object):
         if not self._inspectable():
             raise Error("This node is not inspectable.")
 
-        return mapToDict(self.funcs.getNodeCreationFunctionArguments(self.node, 0), False)
+        # as for dependencies
+        with _CoreCall(self.core):
+            return mapToDict(self.funcs.getNodeCreationFunctionArguments(self.node, 0), False, self.core, _node_env(self, _env_current()))
 
     def __add__(self, other):
         raise NotImplementedError
@@ -2988,13 +3008,17 @@ cdef class TiledPlan(object):
     def __init__(self):
         raise Error('Class cannot be instantiated directly')
 
+    # The pointers say nothing once the environment is gone, new nodes can have them. All nodes of
+    # the plan go together with the planned one.
     def __contains__(self, other):
-        return isinstance(other, RawNode) and <uintptr_t>(<RawNode>other).node in self._fused
+        return self.node.node != NULL and isinstance(other, RawNode) and <uintptr_t>(<RawNode>other).node in self._fused
 
     def reason(self, RawNode node not None, frame=None):
         """Why a frame of node, or frame `frame` of it, is requested instead of computed in the
         tree, None when none is."""
         cdef uintptr_t ptr = <uintptr_t>node.node
+        if self.node.node == NULL:
+            return None
         for external_ptr, (_, external_frame, why) in zip(self._external_ptrs, self.externals):
             if external_ptr == ptr and (frame is None or external_frame == frame):
                 return why
@@ -3015,7 +3039,7 @@ cdef class TiledPlan(object):
                 lines.append(f'\tplane {plane}: shared with a requested frame')
         return '\n'.join(lines) + '\n'
 
-cdef TiledPlan createTiledPlan(VSMap *m, VideoNode root, int n):
+cdef TiledPlan createTiledPlan(VSMap *m, VideoNode root, int n, EnvironmentData env):
     cdef const VSAPI *funcs = root.funcs
     cdef TiledPlan plan = TiledPlan.__new__(TiledPlan)
     cdef int i
@@ -3029,11 +3053,11 @@ cdef TiledPlan createTiledPlan(VSMap *m, VideoNode root, int n):
         for i in range(funcs.mapNumElements(m, b'nodes')):
             ptr = funcs.mapGetNode(m, b'nodes', i, NULL)
             fused.append(<uintptr_t>ptr)
-            nodes.append((createNode(ptr, funcs, root.core), funcs.mapGetInt(m, b'frames', i, NULL), bool(funcs.mapGetInt(m, b'props_only', i, NULL))))
+            nodes.append((createNode(ptr, funcs, root.core, env), funcs.mapGetInt(m, b'frames', i, NULL), bool(funcs.mapGetInt(m, b'props_only', i, NULL))))
         for i in range(funcs.mapNumElements(m, b'externals')):
             ptr = funcs.mapGetNode(m, b'externals', i, NULL)
             external_ptrs.append(<uintptr_t>ptr)
-            externals.append((createNode(ptr, funcs, root.core), funcs.mapGetInt(m, b'external_frames', i, NULL), funcs.mapGetData(m, b'reasons', i, NULL).decode('utf-8')))
+            externals.append((createNode(ptr, funcs, root.core, env), funcs.mapGetInt(m, b'external_frames', i, NULL), funcs.mapGetData(m, b'reasons', i, NULL).decode('utf-8')))
         for i in range(funcs.mapNumElements(m, b'bands')):
             planes.append((funcs.mapGetInt(m, b'bands', i, NULL), funcs.mapGetInt(m, b'ring_bytes', i, NULL)))
     finally:
@@ -3096,15 +3120,16 @@ cdef class VideoNode(RawNode):
             raise Error('tiled_plan needs the core the module was built for')
         cdef VSMap *m
         cdef EnvironmentData current = _env_current()
+        cdef EnvironmentData env = _node_env(self, current)
         # makes environment teardown wait for this call or refuse it, as for a frame request,
         # since it would free the node while the GIL is released
-        fut = _admit_frame_request(_node_env(self, current), current)
+        fut = _admit_frame_request(env, current)
         try:
             with nogil:
                 m = self.funcs.getTiledPlan(self.node, n)
             if m == NULL:
                 return None
-            return createTiledPlan(m, self, n)
+            return createTiledPlan(m, self, n, env)
         finally:
             fut.set_result(None)
 
@@ -3120,15 +3145,16 @@ cdef class VideoNode(RawNode):
         cdef VSMap *m
         cdef int i
         cdef EnvironmentData current = _env_current()
+        cdef EnvironmentData env = _node_env(self, current)
         members = []
         # admitted for the reason tiled_plan gives
-        fut = _admit_frame_request(_node_env(self, current), current)
+        fut = _admit_frame_request(env, current)
         try:
             with nogil:
                 m = self.funcs.getNodeUnitMembers(self.node)
             try:
                 for i in range(self.funcs.mapNumElements(m, b'nodes')):
-                    members.append((createNode(self.funcs.mapGetNode(m, b'nodes', i, NULL), self.funcs, self.core), self.funcs.mapGetInt(m, b'frames', i, NULL)))
+                    members.append((createNode(self.funcs.mapGetNode(m, b'nodes', i, NULL), self.funcs, self.core, env), self.funcs.mapGetInt(m, b'frames', i, NULL)))
             finally:
                 self.funcs.freeMap(m)
         finally:
@@ -3221,6 +3247,7 @@ cdef class VideoNode(RawNode):
             int height
             int p
             const VSFrame *constf
+            FramePtr held
 
         # Pre-allocate buffer for packing
         buffer_size = <size_t>(self.width * self.height * self.format.bytes_per_sample)
@@ -3242,7 +3269,9 @@ cdef class VideoNode(RawNode):
                 if frame.width != self.width or frame.height != self.height or frame.format.id != self.format.id:
                     raise Error(f'Frame {idx} does not have the dimensions and format the clip declares')
 
-                constf = (<VideoFrame>frame).constf
+                # its planes are read between writes, during which other threads run
+                held = (<VideoFrame>frame)._hold()
+                constf = held.f
                 fi = lib.getVideoFrameFormat(constf)
                 for p in range(fi.numPlanes):
                     stride = lib.getStride(constf, p)
@@ -3268,7 +3297,8 @@ cdef class VideoNode(RawNode):
                     if alpha.width != frame.width or alpha.height != frame.height or alpha.format.bits_per_sample != frame.format.bits_per_sample:
                         raise ValueError(f'The _Alpha frame of frame {idx} must have the same dimensions and bit depth as the frame')
 
-                    constf = (<VideoFrame>alpha).constf
+                    held = (<VideoFrame>alpha)._hold()
+                    constf = held.f
                     fi = lib.getVideoFrameFormat(constf)
                     for p in range(fi.numPlanes):
                         stride = lib.getStride(constf, p)
@@ -3383,10 +3413,10 @@ cdef class VideoNode(RawNode):
             f'\tFPS: {self.fps or d}\n'
         )
 
-cdef VideoNode createVideoNode(VSNode *node, const VSAPI *funcs, Core core):
-    cdef:
-        VideoNode instance = VideoNode.__new__(VideoNode)
-        EnvironmentData env = _env_current()
+cdef VideoNode createVideoNode(VSNode *node, const VSAPI *funcs, Core core, EnvironmentData env = None):
+    cdef VideoNode instance = VideoNode.__new__(VideoNode)
+    if env is None:
+        env = _env_current()
     instance.core = core
     instance.node = node
     instance.funcs = funcs
@@ -3407,7 +3437,7 @@ cdef VideoNode createVideoNode(VSNode *node, const VSAPI *funcs, Core core):
         instance.owner_env = weakref.ref(env)
         with env.lock:
             if env.known_nodes is not None:
-                env.known_nodes.add(instance)
+                env.known_nodes[id(instance)] = instance
 
     return instance
 
@@ -3474,6 +3504,7 @@ cdef class AudioNode(RawNode):
             void (*pack_func)(const uint8_t *const *const, uint8_t *, size_t, size_t) noexcept nogil
 
             AudioFrame af
+            FramePtr held
             int num_samples_in_frame
             size_t required_size
 
@@ -3528,7 +3559,8 @@ cdef class AudioNode(RawNode):
 
             for idx, frame in enumerate(frame_gen):
                 af = <AudioFrame>frame
-                num_samples_in_frame = af.funcs.getFrameLength(af.constf)
+                held = af._hold()
+                num_samples_in_frame = af.funcs.getFrameLength(held.f)
                 required_size = <size_t>num_samples_in_frame * self.num_channels * bytes_per_output_sample
 
                 if required_size > buffer_size:
@@ -3542,7 +3574,7 @@ cdef class AudioNode(RawNode):
 
                 with nogil:
                     for c in range(self.num_channels):
-                        src_ptrs[c] = af.funcs.getReadPtr(af.constf, c)
+                        src_ptrs[c] = af.funcs.getReadPtr(held.f, c)
 
                     pack_func(src_ptrs, interleave_buffer, num_samples_in_frame, self.num_channels)
 
@@ -3669,10 +3701,10 @@ cdef class AudioNode(RawNode):
             f'\tNum Samples: {self.num_samples:d}\n'
         )
 
-cdef AudioNode createAudioNode(VSNode *node, const VSAPI *funcs, Core core):
-    cdef:
-        AudioNode instance = AudioNode.__new__(AudioNode)
-        EnvironmentData env = _env_current()
+cdef AudioNode createAudioNode(VSNode *node, const VSAPI *funcs, Core core, EnvironmentData env = None):
+    cdef AudioNode instance = AudioNode.__new__(AudioNode)
+    if env is None:
+        env = _env_current()
 
     instance.core = core
     instance.node = node
@@ -3691,7 +3723,7 @@ cdef AudioNode createAudioNode(VSNode *node, const VSAPI *funcs, Core core):
         instance.owner_env = weakref.ref(env)
         with env.lock:
             if env.known_nodes is not None:
-                env.known_nodes.add(instance)
+                env.known_nodes[id(instance)] = instance
 
     return instance
 
@@ -3782,9 +3814,9 @@ cdef CoreTimings createCoreTimings(Core core):
 
 @cython.final
 cdef class _CoreCall(object):
-    """Held around every call that uses a core or one of its nodes without the GIL, since teardown
-    on another thread would free them during the call. Core.close waits for the ones in progress
-    and lets no more begin."""
+    """Held around everything that uses a core or one of its nodes while other threads can run,
+    since teardown on one of them would free both. Core.close waits for the ones in progress and
+    lets no more begin."""
     cdef Core core
 
     def __init__(self, Core core not None):
@@ -4065,8 +4097,10 @@ cdef class Core(object):
         self.ensure_valid()
         handler_func(mtDebug, 'New message handler installed from python')
         cdef LogHandle lh = createLogHandle(handler_func)
-        Py_INCREF(lh)
-        lh.handle = self.funcs.addLogHandler(log_handler_wrapper, log_handler_free, <void *>lh, self.core)
+        # other threads ran during that first call and may have destroyed the environment
+        with _CoreCall(self):
+            Py_INCREF(lh)
+            lh.handle = self.funcs.addLogHandler(log_handler_wrapper, log_handler_free, <void *>lh, self.core)
         return lh
 
     def remove_log_handler(self, LogHandle handle):
@@ -4153,11 +4187,12 @@ cdef class Core(object):
             f'\tMax Cache Size: {self.max_cache_size:d}\n'
         )
 
-cdef object createNode(VSNode *node, const VSAPI *funcs, Core core):
+# env is the environment the node goes with, the current one when it isn't given
+cdef object createNode(VSNode *node, const VSAPI *funcs, Core core, EnvironmentData env = None):
     if funcs.getNodeType(node) == mtVideo:
-        return createVideoNode(node, funcs, core)
+        return createVideoNode(node, funcs, core, env)
     else:
-        return createAudioNode(node, funcs, core)
+        return createAudioNode(node, funcs, core, env)
 
 cdef object createConstFrame(const VSFrame *f, const VSAPI *funcs, VSCore *core, EnvironmentData env = None):
     if funcs.getFrameType(f) == mtVideo:

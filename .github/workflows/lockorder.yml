@@ -36,7 +36,7 @@ jobs:
         ninja -C build-lockorder install
 
     - name: Build the probes
-      run: ./linux_tests/build_probes.sh "$PWD/inst-lockorder" || true
+      run: sh linux_tests/build_probes.sh "$PWD/inst-lockorder"
 
     - name: Check the lock graph
-      run: ./linux_tests/check_lock_order.sh "$PWD/inst-lockorder" python3
+      run: sh linux_tests/check_lock_order.sh "$PWD/inst-lockorder" python3

@@ -3,9 +3,11 @@ import gc
 import io
 import multiprocessing
 import pickle
+import sys
 import threading
 import time
 import traceback
+import types
 import unittest
 import weakref
 from threading import Lock
@@ -1030,6 +1032,70 @@ class DestroyCallbackTest(unittest.TestCase):
         self.assertEqual(results, [3])
 
     @subprocess_runner
+    def test_nodes_got_from_a_node_go_with_its_environment(self):
+        # Those dependencies, tiled_plan(), unit_members and _inputs hand out, also when another
+        # environment is current or none, and when a wrapper of the same filter exists already,
+        # which with graph inspection on compares equal. One that is missed keeps the filters and
+        # the core alive.
+        class Function:
+            def __call__(self, n, f):
+                return f
+
+        for flags in (0, vs.CoreCreationFlags.ENABLE_GRAPH_INSPECTION):
+            with self.subTest(flags=flags), _with_policy() as pol:
+                env, other = pol._api.create_environment(int(flags)), pol._api.create_environment()
+                wrapped, wrapped_other = pol._api.wrap_environment(env), pol._api.wrap_environment(other)
+                function = Function()
+                gone = weakref.ref(function)
+                with wrapped.use():
+                    vs.core.timings.enabled = True
+                    clip = vs.core.std.BlankClip(width=64, height=64, length=2)
+                    clip = vs.core.std.Invert(vs.core.std.ModifyFrame(clip, clip, function))
+                    clip = vs.core.std.Median(clip)
+                    clip.get_frame(0).close()
+
+                def nodes_from(clip):
+                    plan = clip.tiled_plan()
+                    nodes = [*clip.dependencies, *(entry[0] for entry in (*plan.nodes, *plan.externals, *clip.unit_members))]
+                    if clip.is_inspectable(0):
+                        nodes.append(clip._inputs["clip"])
+                    return nodes
+
+                kept = nodes_from(clip)
+                with wrapped.use():
+                    kept += nodes_from(clip)
+                with wrapped_other.use():
+                    kept += nodes_from(clip)
+                self.assertEqual(len(kept), 18 if flags else 15)
+                del function, clip
+                pol._api.destroy_environment(env)
+                gc.collect()
+                self.assertIsNone(gone())
+                for node in kept:
+                    with self.assertRaisesRegex(vs.Error, "invalidated"):
+                        node.get_frame(0)
+                pol._api.destroy_environment(other)
+
+    @subprocess_runner
+    def test_plan_knows_no_filters_after_its_environment(self):
+        # filters made later can have the addresses of those that are gone
+        plans = []
+        with _with_policy() as pol:
+            for _ in range(20):
+                env = pol._api.create_environment()
+                with pol._api.wrap_environment(env).use():
+                    clips = [vs.core.std.BlankClip(format=vs.GRAY8, width=64, height=64, length=2)]
+                    for name in ("Convolution", "Median", "Invert"):
+                        clips.append(getattr(vs.core.std, name)(clips[-1], **({"matrix": [1] * 9} if name == "Convolution" else {})))
+                    for plan in plans:
+                        self.assertEqual([(clip in plan, plan.reason(clip)) for clip in clips], [(False, None)] * 4)
+                    plan = clips[-1].tiled_plan()
+                    self.assertEqual([(clip in plan, plan.reason(clip)) for clip in clips], [(False, "not_tiled")] + [(True, None)] * 3)
+                    plans.append(plan)
+                    del clips
+                pol._api.destroy_environment(env)
+
+    @subprocess_runner
     def test_core_being_freed_is_not_found(self):
         # Freeing the core lets go of its log handlers, so this one goes in the middle of that.
         seen = []
@@ -1057,20 +1123,26 @@ class DestroyCallbackTest(unittest.TestCase):
 
     @subprocess_runner
     def test_core_is_not_freed_during_a_call(self):
-        # These use the core or a node of it without the GIL. Destroying the environment on another
-        # thread waits for the calls in progress, and any after that find the core gone, where it
-        # used to be freed under them.
+        # These use the core or a node of it while other threads can run. Destroying the environment
+        # on another thread waits for the calls in progress, and any after that find the core gone,
+        # where it used to be freed under them. The last two make a wrapper after the other, and only
+        # let others run in between when a thread's turn is over, which the interval makes likely.
         calls = (lambda core, clip: core.clear_cache(), lambda core, clip: clip.clear_cache(), lambda core, clip: core.std.Invert(clip),
-                 lambda core, clip: core.remove_log_handler(core.add_log_handler(lambda level, message: None)))
+                 lambda core, clip: core.remove_log_handler(core.add_log_handler(lambda level, message: None)),
+                 lambda core, clip: clip.dependencies, lambda core, clip: clip._inputs)
+        sys.setswitchinterval(1e-5)
         with _with_policy() as pol:
-            for n in range(120):
-                env = pol._api.create_environment()
+            for n in range(180):
+                env = pol._api.create_environment(int(vs.CoreCreationFlags.ENABLE_GRAPH_INSPECTION))
                 wrapped = pol._api.wrap_environment(env)
                 with wrapped.use():
                     core = vs.core.core
                     clip = core.std.BlankClip(width=320, height=240, length=8)
-                    for frame in clip.frames():
-                        frame.close()
+                    if n % len(calls) >= 4:
+                        clip = core.std.Interleave([core.std.BlankClip(clip, length=1) for _ in range(200)])
+                    else:
+                        for frame in clip.frames():
+                            frame.close()
                 started = threading.Barrier(5)
                 ended = []
 
@@ -1091,7 +1163,88 @@ class DestroyCallbackTest(unittest.TestCase):
                 pol._api.destroy_environment(env)
                 for thread in threads:
                     thread.join()
-                self.assertEqual(["invalidated" in message for message in ended], [True] * 4, ended)
+                # an invalidated node isn't inspectable, which is what _inputs says
+                for message in ended:
+                    self.assertRegex(message, "invalidated|not inspectable")
+                self.assertEqual(len(ended), 4)
+
+    @subprocess_runner
+    def test_environment_can_go_during_any_call(self):
+        # Whenever a call runs Python code other threads can run too, so what it checked before that
+        # may be gone after it. Each of these is made once per Python function called inside it (the
+        # first 12, where most checks are, and up to 12 over the rest), with another thread
+        # destroying the environment in that function, and has to finish or raise. Then again with a
+        # clip from another environment than the current one, which is collected too.
+        class Index:
+            def __index__(self):
+                return 0
+
+        calls = (
+            lambda c: c.core.add_log_handler(lambda level, message: None),
+            lambda c: c.core.std.FrameEval(c.clip, lambda n: c.clip),
+            lambda c: [str(c.core), repr(c.core), dir(c.core), repr(c.clip.std)],
+            lambda c: c.clip.get_frame(0),
+            lambda c: c.clip.get_frame_async(0).result(),
+            lambda c: list(c.clip.frames(close=True)),
+            lambda c: c.clip.output(io.BytesIO()),
+            lambda c: c.audio.output(io.BytesIO()),
+            lambda c: [c.clip.dependencies, c.clip.unit_members, str(c.clip.tiled_plan())],
+            lambda c: c.clip._inputs,
+            lambda c: c.clip[::-1] + c.clip,
+            lambda c: dict(c.frame.props),
+            lambda c: c.frame.props.update(frames=[c.frame, c.frame], number=1),
+            lambda c: [bytes(chunk) for chunk in c.frame.readchunks()],
+            lambda c: c.frame[Index()],
+        )
+        flags = int(vs.CoreCreationFlags.ENABLE_GRAPH_INSPECTION | vs.CoreCreationFlags.DISABLE_AUTO_LOADING)
+
+        def attempt(call, foreign, point):
+            # returns how many functions were called; the environment goes in the one numbered point
+            envs = [pol._api.create_environment(flags)]
+            current = pol._api.wrap_environment(envs[0])
+            with current.use():
+                c = types.SimpleNamespace(core=vs.core.core)
+                blank = c.core.std.BlankClip(format=vs.YUV420P8, width=64, height=64, length=3)
+                c.clip = c.core.std.StackVertical([c.core.std.Invert(blank), blank, blank])
+                c.audio = c.core.std.BlankAudio(length=9000)
+                c.frame = c.clip.get_frame(0).copy()
+                c.frame.props["frames"] = [blank.get_frame(0), blank.get_frame(1)]
+            if foreign:
+                current = pol._api.wrap_environment(other)
+            destroyer = threading.Thread(target=lambda: pol._api.destroy_environment(envs.pop()))
+            count = 0
+
+            def called(frame, event, arg):
+                nonlocal count
+                if event == "call":
+                    if count == point:
+                        sys.setprofile(None)
+                        destroyer.start()
+                        # it waits for the calls that keep the environment meanwhile
+                        destroyer.join(0.01)
+                    count += 1
+
+            with current.use():
+                sys.setprofile(called)
+                try:
+                    call(c)
+                except (vs.Error, RuntimeError, AttributeError):
+                    pass
+                finally:
+                    sys.setprofile(None)
+            # how many functions run on this thread depends a little on timing
+            if destroyer.ident is None:
+                destroyer.start()
+            destroyer.join()
+            return count
+
+        with _with_policy() as pol:
+            other = pol._api.create_environment()
+            for foreign in (False, True):
+                for call in calls:
+                    count = attempt(call, foreign, None)
+                    for point in {*range(min(count, 12)), *range(0, count, count // 12 + 1)}:
+                        attempt(call, foreign, point)
 
     @subprocess_runner
     def test_rejected_filter_creation_does_not_strand_the_input(self):

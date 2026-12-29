@@ -3,7 +3,7 @@
 # GPU reset; reset_next_submit is deliberately left out and run by hand, because it can take the
 # display down with it.
 #
-#   ./run_all.sh /path/to/inst [python3]
+#   sh run_all.sh /path/to/inst [python3]
 #
 # Set VS_VULKAN_FORCE_STAGING=1 in the environment to run the whole thing on the staging transfer
 # paths, which is half of test L2: run it once each way on a device with unified memory and

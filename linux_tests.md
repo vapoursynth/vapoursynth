@@ -380,8 +380,8 @@ run is worth, so it is wired up as something that can be re-run rather than re-d
 meson setup build-lockorder --prefix="$PWD/inst-lockorder" --buildtype=debugoptimized \
     --force-fallback-for=zimg -Dcpp_args=-DVS_LOCK_ORDER_CHECK -Dc_args=-DVS_LOCK_ORDER_CHECK
 ninja -C build-lockorder install
-./build_probes.sh "$PWD/../inst-lockorder"
-./check_lock_order.sh "$PWD/../inst-lockorder"
+sh build_probes.sh "$PWD/../inst-lockorder"
+sh check_lock_order.sh "$PWD/../inst-lockorder"
 ```
 
 It drives both suites, with and without forced staging, and the probes and fuzzers that keep to the

@@ -92,11 +92,14 @@ static int getMaxLevel(VSNode *node, const VSAPI *vsapi) {
     return 0;
 }
 
-/* Every node node reads from, node included, each once, in the order the printers walk them. */
-static std::vector<VSNode *> listNodes(VSNode *node, const VSAPI *vsapi) {
+/* Every node that node and alphaNode, which may be null, read from, both included, each once. */
+static std::vector<VSNode *> listNodes(VSNode *node, VSNode *alphaNode, const VSAPI *vsapi) {
     std::vector<VSNode *> result;
     std::set<VSNode *> visited;
-    std::vector<VSNode *> stack = { node };
+    std::vector<VSNode *> stack;
+    if (alphaNode)
+        stack.push_back(alphaNode);
+    stack.push_back(node);
     while (!stack.empty()) {
         VSNode *n = stack.back();
         stack.pop_back();
@@ -234,9 +237,8 @@ struct NodeStyle {
     std::string attributes;
 };
 
-static std::map<VSNode *, NodeStyle> unitStyles(VSNode *node, const VSAPI *vsapi) {
+static std::map<VSNode *, NodeStyle> unitStyles(const std::vector<VSNode *> &nodes, const VSAPI *vsapi) {
     static const char *const colours[] = { "#8dd3c7", "#ffffb3", "#bebada", "#fb8072", "#80b1d3", "#fdb462", "#b3de69", "#fccde5", "#d9d9d9", "#bc80bd", "#ccebc5", "#ffed6f" };
-    const std::vector<VSNode *> nodes = listNodes(node, vsapi);
     const Units units = findUnits(nodes, vsapi);
     std::map<VSNode *, NodeStyle> styles;
     std::map<VSNode *, int64_t> mostFrames;
@@ -257,16 +259,8 @@ static std::map<VSNode *, NodeStyle> unitStyles(VSNode *node, const VSAPI *vsapi
     return styles;
 }
 
-static void printNodeGraphHelper(NodePrintMode mode, std::set<std::string> &lines, std::map<std::string, std::set<std::string>> &nodes, std::set<VSNode *> &visited, double processingTime, const std::map<VSNode *, NodeStyle> &styles, VSNode *node, const VSAPI *vsapi) {
-    std::vector<VSNode *> stack = { node };
-
-    while (!stack.empty()) {
-        VSNode *n = stack.back();
-        stack.pop_back();
-
-        if (!visited.insert(n).second)
-            continue;
-
+static void printNodeGraphHelper(NodePrintMode mode, std::set<std::string> &lines, std::map<std::string, std::set<std::string>> &nodes, double processingTime, const std::map<VSNode *, NodeStyle> &styles, const std::vector<VSNode *> &graphNodes, const VSAPI *vsapi) {
+    for (VSNode *n : graphNodes) {
         int maxLevel = getMaxLevel(n, vsapi);
         // how to detect groups of dependencies now? go through the graph and lump them all in by the same vsapi->getNodeCreationFunctionArguments(node, 0) pointer?
 
@@ -287,20 +281,17 @@ static void printNodeGraphHelper(NodePrintMode mode, std::set<std::string> &line
 
         int numDeps = vsapi->getNumNodeDependencies(n);
 
-        for (int i = 0; i < numDeps; i++) {
-            VSNode *source = vsapi->getNodeDependency(n, i)->source;
-            lines.insert(mangleNode(source, vsapi) + " -> " + thisNode);
-            stack.push_back(source);
-        }
+        for (int i = 0; i < numDeps; i++)
+            lines.insert(mangleNode(vsapi->getNodeDependency(n, i)->source, vsapi) + " -> " + thisNode);
     }
 }
 
-std::string printNodeGraph(NodePrintMode mode, VSNode *node, double processingTime, const VSAPI *vsapi) {
+std::string printNodeGraph(NodePrintMode mode, VSNode *node, VSNode *alphaNode, double processingTime, const VSAPI *vsapi) {
     std::map<std::string, std::set<std::string>> nodes;
     std::set<std::string> lines;
-    std::set<VSNode *> visited;
+    const std::vector<VSNode *> graphNodes = listNodes(node, alphaNode, vsapi);
     std::string s = "digraph {\n";
-    printNodeGraphHelper(mode, lines, nodes, visited, processingTime, mode == NodePrintMode::FullWithTimes ? unitStyles(node, vsapi) : std::map<VSNode *, NodeStyle>(), node, vsapi);
+    printNodeGraphHelper(mode, lines, nodes, processingTime, mode == NodePrintMode::FullWithTimes ? unitStyles(graphNodes, vsapi) : std::map<VSNode *, NodeStyle>(), graphNodes, vsapi);
     for (const auto &iter : nodes) {
         if (iter.second.size() > 1) {
             s += "  subgraph cluster_" + iter.first  + " {\n";
@@ -330,13 +321,13 @@ struct NodeTimeRecord {
     }
 };
 
-std::string printNodeTimes(VSNode *node, double processingTime, int64_t freedTime, const VSAPI *vsapi) {
+std::string printNodeTimes(VSNode *node, VSNode *alphaNode, double processingTime, int64_t freedTime, const VSAPI *vsapi) {
     std::list<NodeTimeRecord> lines;
     std::string s;
 
     /* A filter that only computed rows together with another is timed as part of that one, and
        listed with it below the table. */
-    const std::vector<VSNode *> nodes = listNodes(node, vsapi);
+    const std::vector<VSNode *> nodes = listNodes(node, alphaNode, vsapi);
     const Units units = findUnits(nodes, vsapi);
     std::set<VSNode *> members;
     for (const auto &unit : units)

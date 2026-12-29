@@ -1235,6 +1235,7 @@ Classes and Functions
       Either EnvironmentPolicy.is_alive must be overridden or this method be used to mark the environment as destroyed.
 
       Destruction first waits for the frame requests the environment still has outstanding, and refuses any started while it waits with an *Error*.
+      Calls in progress on other threads that use its core, such as one creating a filter, are waited for as well.
       Called from inside a frame callback of the environment itself, such as a done callback of a *get_frame_async* future, it cannot wait there: the teardown is handed to a helper thread and happens once that callback has returned, and the call returns at once with the environment still alive at that moment.
       Afterwards every node, frame, core, plugin and function object that belonged to the environment is invalidated: methods that reach the core raise *Error*, attribute lookups on nodes raise *AttributeError*, comparisons fall back to identity, and representations show the object as invalidated.
 

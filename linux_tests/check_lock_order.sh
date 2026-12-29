@@ -1,7 +1,7 @@
 #!/bin/sh
 # Gate for the lock graph in section 2 of ../src/core/vsvulkanexec_protocol.md.
 #
-#   ./check_lock_order.sh <install-prefix-built-with-VS_LOCK_ORDER_CHECK> [python]
+#   sh check_lock_order.sh <install-prefix-built-with-VS_LOCK_ORDER_CHECK> [python]
 #
 # Build the prefix with:
 #   meson setup build-lockorder --prefix="$PWD/inst-lockorder" --buildtype=debugoptimized \

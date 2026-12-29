@@ -165,6 +165,21 @@ static int VS_CC cropBeginFrame([[maybe_unused]] int n, const VSVideoInfo *const
     return 1;
 }
 
+/* Copies a number of rows of a plane, starting with row srcRow of src, from byte left on, to row
+   dstRow of dst. Whole planes without gaps between their rows are copied in one go when they are
+   large, as memcpy then writes past the cache: at 4K that ran up to 1.3x faster (9800X3D). It does so
+   from about 1.5 MB on, though, where planes still fit in the cache and it is slower, by up to 2.7x
+   at 1080p with 8 bit samples. */
+static void copyRows(const VSTileBuffer *dst, int dstRow, const VSTileBuffer *src, int srcRow, size_t left, size_t rowSize, int rows) {
+    constexpr size_t large = 3 * 1024 * 1024;
+    if (rows > 0 && rowSize * rows >= large && dst->mask == ~0u && src->mask == ~0u) {
+        bitblt(tileRow(dst, dstRow), dst->stride, tileRow(src, srcRow) + left, src->stride, rowSize, rows);
+        return;
+    }
+    for (int i = 0; i < rows; i++)
+        memcpy(tileRow(dst, dstRow + i), tileRow(src, srcRow + i) + left, rowSize);
+}
+
 /* Row y of a plane of the crop is row y + top of the input's, from column left on, both shifted by
    the plane's subsampling. */
 static void VS_CC cropProcess(const VSTileRegion *region, const VSTileBuffer *src, const VSTileBuffer *dst, [[maybe_unused]] void *frameState, void *instanceData) {
@@ -173,8 +188,7 @@ static void VS_CC cropProcess(const VSTileRegion *region, const VSTileBuffer *sr
     const int top = d->y >> (region->plane ? format->subSamplingH : 0);
     const size_t left = static_cast<size_t>(d->x >> (region->plane ? format->subSamplingW : 0)) * format->bytesPerSample;
     const size_t rowSize = static_cast<size_t>(region->width) * format->bytesPerSample;
-    for (int y = region->rowStart; y < region->rowEnd; y++)
-        memcpy(tileRow(dst, y), tileRow(src, y + top) + left, rowSize);
+    copyRows(dst, region->rowStart, src, region->rowStart + top, left, rowSize, region->rowEnd - region->rowStart);
 }
 
 /* A tiled filter whose planes each read the input's rows from the top of the crop on; one whose
@@ -1269,8 +1283,8 @@ static void VS_CC stackProcess(const VSTileRegion *region, const VSTileBuffer *s
         for (size_t i = 0; i < numInputs; i++) {
             const int start = d->starts[i][plane];
             const int end = i + 1 < numInputs ? d->starts[i + 1][plane] : region->height;
-            for (int y = std::max(region->rowStart, start); y < std::min(region->rowEnd, end); y++)
-                memcpy(tileRow(dst, y), tileRow(&src[i], y - start), rowSize);
+            const int first = std::max(region->rowStart, start);
+            copyRows(dst, first, &src[i], first - start, 0, rowSize, std::min(region->rowEnd, end) - first);
         }
     } else {
         for (int y = region->rowStart; y < region->rowEnd; y++) {

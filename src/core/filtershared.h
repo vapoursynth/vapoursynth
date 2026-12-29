@@ -247,6 +247,15 @@ static inline int unprocessedPlanes(const bool process[3], int numPlanes) {
     return planes;
 }
 
+/* Goes before a loop of table lookups. clang would vectorize it although there is no fast way to do
+   the lookups themselves: it takes every index out of a vector and puts every sample back into one,
+   which is up to 1.4x slower. */
+#ifdef __clang__
+#define VS_SCALAR_LOOKUPS _Pragma("clang loop vectorize(disable)")
+#else
+#define VS_SCALAR_LOOKUPS
+#endif
+
 #if VAPOURSYNTH_API_MINOR >= 4
 /* How the std filters create a tiled filter, from its inputs and their windows; see
    VSTiledFilterDesc. passthroughInput, when given, has an entry per plane. instanceData changes
