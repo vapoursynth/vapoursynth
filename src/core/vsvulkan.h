@@ -523,6 +523,12 @@ public:
        driver does. Probed at creation where there is such a type to lose. */
     bool exportNarrowsHostVisible() const { return exportNarrowsFlag; }
 
+    /* Whether this is a unified memory device whose frame planes actually land in a host
+       visible, coherent device local memory type (exportable when export is available, plain
+       when it is not, as on macOS). Probed at creation on a plane shaped buffer so scratch and
+       staging buffers can match the planes' type and exportability to share their blocks. */
+    bool unifiedHostVisiblePlanes() const { return unifiedHostVisiblePlanesFlag; }
+
     /* Whether the frames GPUUpload writes are allocated plain, wherever export narrows host
        visibility, so the upload writes them directly instead of staging. They lose nothing but
        getExportableFrameFilter's in place hand-over, which copies them instead; frames filters
@@ -536,11 +542,12 @@ public:
        or 0 when the platform extension is absent or export of our buffer shape is not
        possible. When nonzero, pooled buffers created exportable land in exportable blocks:
        every frame plane but the upload targets plainUploadTargets exempts, and the buffers
-       createGPUBuffer makes in device local memory, which nothing exports but which share the
-       planes' blocks that way -- all but one that prefers host visibility where export would
-       rule it out. A request that requires host visible memory never is, because external
-       memory info restricts a buffer's compatible memory types and drivers may not offer
-       exportable host visible ones at all. */
+       createGPUBuffer makes in device local memory (plus non-cached host visible buffers where
+       unifiedHostVisiblePlanes holds), which nothing exports but which share the planes' blocks
+       that way -- all but one that prefers host visibility where export would rule it out.
+       Elsewhere a request that requires host visible memory never is, because external memory
+       info restricts a buffer's compatible memory types and drivers may not offer exportable
+       host visible ones at all. */
     VkExternalMemoryHandleTypeFlagBits exportHandleType() const { return exportType; }
 
     /* Wins a new handle to the memory's underlying allocation. On Windows that may happen only
@@ -643,6 +650,13 @@ public:
        UINT32_MAX when nothing qualifies. */
     uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) const;
 
+    /* How createBufferPooled handles external memory export. Required (used by frame planes)
+       always makes the buffer exportable when exportHandleType() is nonzero and never silently
+       downgrades it to plain; Optional (used by createGPUBuffer solely to share frame-plane
+       blocks) checks that the buffer's usage supports non-dedicated export and falls back to
+       plain if it would require dedicated memory or fail to land in a plane-compatible type. */
+    enum class ExportMode { None, Optional, Required };
+
     /* Creation, backing allocation and binding in one step. Resources are shared concurrently
        between the compute and transfer families when those differ, trading a sliver of
        throughput for never having to record queue family ownership transfers.
@@ -650,14 +664,17 @@ public:
        The plain form gives the buffer its own vkAllocateMemory, right for the few big
        staging buffers, and accounts it by the memory type it landed in (see
        setAllocationCallback); the pooled form sub allocates from the block allocator and is
-       what every frame plane uses. Its exportable flag asks for external memory info on the
-       buffer and an exportable block under it, which may narrow the memory types it can bind
-       to (exportNarrowsHostVisible); ignored where the device cannot export and for a request
-       that requires host visible memory. destroyBuffer handles both. */
+       what every frame plane uses. Its exportMode asks for external memory info on the buffer
+       and an exportable block under it, which may narrow the memory types it can bind to
+       (exportNarrowsHostVisible); ignored where the device cannot export, and for a request
+       that requires host visible memory unless unifiedHostVisiblePlanes holds (in which case
+       Optional falls back to plain if the usage cannot share a plane-compatible type).
+       destroyBuffer handles both. */
     bool createBuffer(VSVulkanBuffer &buffer, VkDeviceSize size, VkBufferUsageFlags usage,
         VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags, std::string &errorMessage);
     bool createBufferPooled(VSVulkanBuffer &buffer, VkDeviceSize size, VkBufferUsageFlags usage,
-        VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags, bool exportable, std::string &errorMessage);
+        VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags, ExportMode exportMode,
+        std::string &errorMessage);
 
     /* What a frame plane's buffer is created for; the export probe at creation asks about
        buffers of the same shape. */
@@ -890,11 +907,16 @@ private:
     bool memoryBudgetFlag = false;
     bool resizableBarFlag = false;
     bool exportNarrowsFlag = false;
+    bool unifiedHostVisiblePlanesFlag = false;
     bool exportableUploads = false;
     VkDeviceSize largestDeviceLocalHeapSize = 0;
     /* A device local, host visible type whose heap is under half the largest device local one:
        the BAR window of a card without resizable BAR. See hasResizableBar. */
     bool smallBarWindow(uint32_t typeIndex) const;
+    /* Whether a buffer with the given usage supports non-dedicated export as exportType,
+       queried via vkGetPhysicalDeviceExternalBufferProperties so optional export never passes
+       an unsupported handle type to vkCreateBuffer. */
+    bool supportsPooledExport(VkBufferUsageFlags usage) const;
     VkExternalMemoryHandleTypeFlagBits exportType = static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
     VkExternalSemaphoreHandleTypeFlagBits semaphoreExportType = static_cast<VkExternalSemaphoreHandleTypeFlagBits>(0);
     /* PFN_vkGetMemoryWin32HandleKHR/PFN_vkGetMemoryFdKHR and the semaphore equivalents;
@@ -902,8 +924,10 @@ private:
        headers. */
     PFN_vkVoidFunction exportMemoryFn = nullptr;
     PFN_vkVoidFunction exportSemaphoreFn = nullptr;
-    /* vkQueueWaitIdle, resolved privately: the frozen function table plugins share cannot gain
-       an entry, and nothing outside the core needs this. */
+    /* vkGetPhysicalDeviceExternalBufferProperties and vkQueueWaitIdle, resolved privately: the
+       frozen function table plugins share cannot gain entries, and nothing outside the core
+       needs them. */
+    PFN_vkVoidFunction externalBufferPropsFn = nullptr;
     PFN_vkVoidFunction queueWaitIdleFn = nullptr;
     /* Windows, on a device that can export semaphores: the semaphores of every live
        VSVulkanTimeline, each with its one exported NT handle once exportGPUSemaphore has asked

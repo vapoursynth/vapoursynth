@@ -159,7 +159,8 @@ bool createGPUPlane(VSVulkanDevice &device, uint32_t width, uint32_t height, int
     plane.stride = stride;
     if (!device.createBufferPooled(plane.buffer, static_cast<VkDeviceSize>(stride) * height,
             VSVulkanDevice::planeBufferUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, exportable, errorMessage)) {
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            exportable ? VSVulkanDevice::ExportMode::Required : VSVulkanDevice::ExportMode::None, errorMessage)) {
         plane.reset();
         return false;
     }

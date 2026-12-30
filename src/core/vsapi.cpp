@@ -1359,14 +1359,38 @@ static VSGPUBuffer *VS_CC vkCreateGPUBuffer(VSCore *core, VkDeviceSize size, VkB
         copyVulkanError(err, errorMessage, errorMessageSize);
         return nullptr;
     }
-    /* Nothing exports a VSGPUBuffer, so export buys a device local one nothing but sharing
-       blocks with frame planes, which spares a block of its own where both land in the same
-       memory type. A buffer that prefers host visibility gives that up where export would rule
-       host visibility out (exportNarrowsHostVisible), as one that requires it always does. */
-    const bool exportable = (requiredFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+    /* Nothing exports a VSGPUBuffer, so export buys one nothing but sharing blocks with frame
+       planes, which spares a block of its own where both land in the same memory type. A buffer
+       that prefers host visibility gives that up where export would rule host visibility out
+       (exportNarrowsHostVisible), as one that requires it does everywhere except unified memory
+       where frame planes themselves land in host visible device local memory
+       (unifiedHostVisiblePlanes). On those unified devices, matching createGPUPlane's preferences
+       and exportability lets both plain device local scratch/constant buffers and non-cached host
+       visible staging/parameter buffers share the planes' blocks instead of spawning extra
+       128 MiB blocks, while HOST_CACHED requests stay untouched and non-exportable so cached
+       readback buffers keep sharing their own cached block. */
+    const bool requiresDeviceLocal = (requiredFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+    const bool requiresHostVisible = (requiredFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    const bool wantsHostCached =
+        ((requiredFlags | preferredFlags) & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+    const bool unifiedHostVisiblePlanes = dev->unifiedHostVisiblePlanes();
+    bool sharePlaneBlocks = requiresDeviceLocal && !requiresHostVisible &&
+        !(unifiedHostVisiblePlanes && wantsHostCached) &&
         !((preferredFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && dev->exportNarrowsHostVisible());
+    if (unifiedHostVisiblePlanes && !wantsHostCached) {
+        if (requiresHostVisible) {
+            sharePlaneBlocks = true;
+            preferredFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        } else if (requiresDeviceLocal && (preferredFlags & ~requiredFlags) == 0) {
+            preferredFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        }
+    }
+    const VSVulkanDevice::ExportMode exportMode = sharePlaneBlocks
+        ? VSVulkanDevice::ExportMode::Optional : VSVulkanDevice::ExportMode::None;
     auto handle = std::make_unique<VSGPUBuffer>();
-    if (!dev->createBufferPooled(handle->buffer, size, usage, requiredFlags, preferredFlags, exportable, err)) {
+    if (!dev->createBufferPooled(handle->buffer, size, usage, requiredFlags, preferredFlags, exportMode, err)) {
         copyVulkanError(err, errorMessage, errorMessageSize);
         return nullptr;
     }
