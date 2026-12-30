@@ -125,6 +125,7 @@
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\..\src\core\cpucache.cpp" />
     <ClCompile Include="..\..\src\core\cpufeatures.cpp" />
     <ClCompile Include="..\..\src\core\gpuresize.cpp" />
     <ClCompile Include="..\..\src\core\internalfilters.cpp" />
@@ -150,6 +151,7 @@
     <ClInclude Include="..\..\include\VSVulkan4.h" />
     <ClInclude Include="..\..\include\VapourSynth4.h" />
     <ClInclude Include="..\..\include\VSHelper4.h" />
+    <ClInclude Include="..\..\src\core\cpucache.h" />
     <ClInclude Include="..\..\src\core\cpufeatures.h" />
     <ClInclude Include="..\..\src\core\resizeshared.h" />
     <ClInclude Include="..\..\src\core\vsgpuglsl.h" />

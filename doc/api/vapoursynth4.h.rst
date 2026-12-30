@@ -3818,9 +3818,9 @@ struct VSAPI
            request may have.
 
          * ring_limit: the rows kept around for the halos of the filters
-           running together would take more than 5 MiB (or what
-           ``VS_TILED_RING_MEMORY`` sets, see `Tiled filters`_), and this
-           filter's rows took the most.
+           running together would take more of the CPU's L3 cache than one
+           request may (see `Tiled filters`_), and this filter's rows took the
+           most.
 
          * bad_map: a frame map names an input that doesn't exist for the
            frame, which fails its request.
@@ -4140,10 +4140,14 @@ made at the same time.
 
 Two limits keep the rows a tree holds small. An input read with a halo so large
 that a band would be the whole plane is always requested as a frame. And the
-rows kept around for the halos of the filters running together may take 5 MiB
-for every frame being made, as those of all threads share the CPU's L3 cache:
-beyond that, the filter whose rows take the most is computed as a frame of its
-own, until the rest fits.
+rows kept around for the halos of the filters running together may take two
+thirds of the L3 cache there is for each of the CPU's threads, as those of every
+frame being made have to fit it: beyond that, the filter whose rows take the most
+is computed as a frame of its own, until the rest fits. A filter whose readers
+work far apart can take more than half of that alone, such as one whose clip is
+stacked on top of a filtered version of itself. Its rows that only wait for the
+reader further back don't count then. Long chains of filters on large frames can
+run in fewer parts on one computer than on another because of this limit.
 
 The restrictions are what make all of this possible: constant formats and sizes,
 output frame *n* from input frames *n* only, rows declared by windows, and the
@@ -4195,7 +4199,11 @@ for measuring them on other CPUs. Each is a number of bytes:
   for fields that are woven back often are.
 
 * ``VS_TILED_RING_MEMORY`` is what the rows kept around for the halos of the
-  filters running together may take (5242880 unless set).
+  filters running together may take. Unless set it is two thirds of the L3 cache
+  there is for each thread of the CPU, at least 524288 and at most 4194304, or
+  1048576 when the size of the L3 cache isn't known. Where the cores don't all have
+  the same it is two thirds of the average, but not more than the threads with the
+  least have, and not more than 1048576 when some have none.
 
 A value that isn't only digits is ignored. Like ``VS_TILED_FUSION``, they are
 read once, the first time the core needs them.

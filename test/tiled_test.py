@@ -27,10 +27,14 @@ core = vs.core
 
 FUSION_DISABLED = os.environ.get('VS_TILED_FUSION') == '0'
 # The budgets, which are set to measure them, change which filters run together and in how many rows at
-# a time as well. The tests that look at that count on the default ones, while those that compare
-# frames hold for any.
+# a time as well. The tests that look at that count on certain ones, while those that compare frames
+# hold for any.
 BUDGETS_SET = 'VS_TILED_BAND_BUDGET' in os.environ or 'VS_TILED_RING_MEMORY' in os.environ
-checks_plans = unittest.skipIf(FUSION_DISABLED or BUDGETS_SET, 'needs fusion with the default budgets')
+checks_plans = unittest.skipIf(FUSION_DISABLED or BUDGETS_SET, 'needs fusion with the usual budgets')
+# How much the rings of a tree may take follows the computer's L3 cache, which would make the tests
+# of that expect something else on every computer. The core reads this when it plans its first tree.
+RING_LIMIT = 2**20
+os.environ.setdefault('VS_TILED_RING_MEMORY', str(RING_LIMIT))
 
 # Heights just above a power of two, so the rings wrap with a short last band, in every plane.
 SIZES = [(96, 262), (40, 130)]
@@ -39,6 +43,21 @@ FORMATS = [vs.GRAY8, vs.YUV420P8, vs.YUV420P10, vs.YUV444P16, vs.YUV444PS, vs.YU
 CONV3 = [1, 2, 1, 2, 4, 2, 1, 2, 1]
 # what a tree may compute again of the filters other trees read too (maxRecomputed in vstiled.cpp)
 RECOMPUTED = 16
+
+
+def has_ring_limit():
+    """Whether the core uses RING_LIMIT. A debug build on Windows doesn't, as its C runtime copied the
+    environment when it was loaded. The 8 rings behind 9 convolutions take 32 bytes for each of the width."""
+    def together(width):
+        clip = core.std.BlankClip(format=vs.GRAY8, width=width, height=64)
+        for _ in range(9):
+            clip = core.std.Convolution(clip, matrix=CONV3)
+        return len(clip.tiled_plan().nodes) == 9
+    return together(RING_LIMIT // 32) and not together(RING_LIMIT // 32 + 64)
+
+
+checks_ring_limit = unittest.skipIf(FUSION_DISABLED or BUDGETS_SET or not has_ring_limit(),
+                                    'needs fusion and a ring limit of 1 MiB')
 
 
 def noise(fmt, width, height, length=3, seed=1):
@@ -1391,7 +1410,7 @@ class TiledTest(unittest.TestCase):
         self.assertIsNone(base.tiled_plan())
         self.assertNeverComputed([base, a, b, c], c)
 
-    @checks_plans
+    @checks_ring_limit
     def test_plan_says_why_filters_do_not_run_together(self):
         # Every way std filters keep a tiled filter out of the tree, by the name tiled_plan gives it.
         base = core.std.BlankClip(format=vs.YUV420P8, width=64, height=66, length=4)
@@ -1446,15 +1465,15 @@ class TiledTest(unittest.TestCase):
         plan = chain[-1].tiled_plan()
         self.assertEqual(len(plan.nodes), 64)
         self.assertEqual(plan.reason(chain[-65]), 'node_limit')
-        # rings larger than one tree may hold: a 25-tap vertical convolution of 16384 float samples
-        # a row reads 2 MiB of rings, and a tree holds 5 MiB, so two of them
-        chain = [core.std.BlankClip(format=vs.GRAYS, width=16384, height=64)]
+        # rings larger than one tree may hold: a 25-tap vertical convolution of 3072 float samples
+        # a row reads 384 KiB of rings, and a tree holds 1 MiB, so two of them
+        chain = [core.std.BlankClip(format=vs.GRAYS, width=3072, height=64)]
         for _ in range(10):
             chain.append(core.std.Convolution(chain[-1], matrix=[1] * 25, mode='v'))
         plan = chain[-1].tiled_plan()
         self.assertEqual(len(plan.nodes), 3)
         self.assertEqual(plan.reason(chain[7]), 'ring_limit')
-        self.assertEqual(plan.planes, ((8, 4 * 2**20),))
+        self.assertEqual(plan.planes, ((8, 2 * 384 * 2**10),))
 
     @checks_plans
     def test_band_stays_within_its_cap(self):
@@ -1465,7 +1484,7 @@ class TiledTest(unittest.TestCase):
         v = core.std.Convolution(core.std.Convolution(src, matrix=[1] * 7, mode='v'), matrix=[1] * 7, mode='v')
         self.assertEqual([band for band, _ in v.tiled_plan().planes], [48])
 
-    @checks_plans
+    @checks_ring_limit
     def test_band_fills_the_rings_of_fields(self):
         # The rings of fields that are woven back hold 2 rows more, for rounding. Behind a 3x3
         # filter that makes 5 rows for a band of 2, which writes 1 row of each field, and a ring of
@@ -1480,8 +1499,8 @@ class TiledTest(unittest.TestCase):
         del picked
 
         # The rings of the filters after DoubleWeave double with the band, so it stays lower where
-        # many of them would take the tree past the 5 MiB it may have, which would cut it.
-        clip = core.std.SeparateFields(core.std.BlankClip(format=vs.GRAYS, width=3840, height=2160), tff=True)
+        # many of them would take the tree past the 1 MiB it may have, which would cut it.
+        clip = core.std.SeparateFields(core.std.BlankClip(format=vs.GRAYS, width=768, height=2160), tff=True)
         for _ in range(14):
             clip = core.std.Convolution(clip, matrix=CONV3)
         clip = core.std.DoubleWeave(clip, tff=True)[::2]
@@ -1829,7 +1848,7 @@ class TiledTest(unittest.TestCase):
             woven = core.std.DoubleWeave(core.std.SeparateFields(clip, tff=tff), tff=tff)
             self.assertEqual([woven.get_frame(n).props['_FieldBased'] for n in range(woven.num_frames)][-1], 2)
 
-    @checks_plans
+    @checks_ring_limit
     def test_ring_limit_cuts_where_the_rings_are_largest(self):
         # One wide vertical convolution among many 3x3 filters raises the band of the whole plane,
         # and every ring with it, past what a tree may hold although each would fit on its own. Its
@@ -1845,17 +1864,17 @@ class TiledTest(unittest.TestCase):
                 out = keep(core.std.Convolution(out, matrix=CONV3))
             return below, out
 
-        below, out = build(core.std.BlankClip(format=vs.GRAYS, width=3840, height=2160))
+        below, out = build(core.std.BlankClip(format=vs.GRAYS, width=1920, height=1080))
         plan = out.tiled_plan()
         self.assertEqual([(node.node_name, reason) for node, _, reason in plan.externals], [('Convolution', 'ring_limit')])
         self.assertEqual(plan.reason(below), 'ring_limit')
         self.assertEqual(len(plan.nodes), 32)
         self.assertEqual(plan.planes[0][0], 2)
-        self.assertLessEqual(plan.planes[0][1], 5 * 2**20)
+        self.assertLessEqual(plan.planes[0][1], 2**20)
         self.assertGreater(len(below.tiled_plan().nodes), 1)
 
-        # a quarter of the width takes a quarter of the rings, which fit
-        self.assertEqual([reason for _, _, reason in build(noise(vs.GRAYS, 960, 128, length=1))[1].tiled_plan().externals], ['not_tiled'])
+        # an eighth of the width takes an eighth of the rings, which fit
+        self.assertEqual([reason for _, _, reason in build(noise(vs.GRAYS, 240, 128, length=1))[1].tiled_plan().externals], ['not_tiled'])
         self.assertSameAsWholeFrames(lambda keep: build(noise(vs.GRAYS, 16384, 64, length=1), keep)[1], frames=1)
 
     def test_frames_stay_right_while_the_graph_changes(self):
@@ -1922,6 +1941,36 @@ class TiledTest(unittest.TestCase):
             'thread.join()'])
         result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=120)
         self.assertEqual((result.returncode, result.stdout.splitlines()[:1]), (0, ['29999']), result.stderr)
+
+    @checks_ring_limit
+    def test_waiting_rows_of_tall_rings_do_not_count(self):
+        # Stacked on top of a filtered version of itself, a clip is kept whole until the lower half
+        # is made. All but the few rows its two readers are working on only wait meanwhile, so that
+        # doesn't cut the tree, however large the frames are.
+        def build(keep, src):
+            x = keep(core.std.Invert(src))
+            return core.std.StackVertical([x, keep(core.std.Convolution(x, matrix=CONV3))])
+
+        plan = build(lambda clip: clip, core.std.BlankClip(format=vs.GRAYS, width=3840, height=2160)).tiled_plan()
+        self.assertEqual([reason for _, _, reason in plan.externals], ['not_tiled'])
+        # all of the clip and 4 rows of the convolution
+        self.assertEqual(plan.planes[0][1], (2160 + 4) * 3840 * 4)
+        src = noise(vs.GRAYS, 1920, 200, length=1)
+        self.assertSameAsWholeFrames(lambda keep: build(keep, src), frames=1)
+
+        # The rows waiting in smaller rings do count. Here every clip is read again a few rows later,
+        # and the rings of all of them would push each other out of the cache.
+        def steps(keep, x):
+            for _ in range(12):
+                y = x
+                for _ in range(4):
+                    y = keep(core.std.Convolution(y, matrix=CONV3))
+                x = keep(core.std.Merge(x, y))
+            return x
+
+        plan = steps(lambda clip: clip, core.std.BlankClip(format=vs.GRAYS, width=960, height=540)).tiled_plan()
+        self.assertIn('ring_limit', [reason for _, _, reason in plan.externals])
+        self.assertLessEqual(plan.planes[0][1], RING_LIMIT)
 
     def test_budgets_from_the_environment(self):
         # VS_TILED_BAND_BUDGET and VS_TILED_RING_MEMORY replace the two cache budgets. The core

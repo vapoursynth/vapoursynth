@@ -309,6 +309,7 @@ endif
 
 libvapoursynth = library('libvapoursynth',
     files(
+        'src/core/cpucache.cpp',
         'src/core/cpufeatures.cpp',
         'src/core/gpuresize.cpp',
         'src/core/internalfilters.cpp',

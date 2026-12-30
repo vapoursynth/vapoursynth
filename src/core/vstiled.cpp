@@ -133,6 +133,7 @@
 
 #include "vstiled.h"
 #include "vscore.h"
+#include "cpucache.h"
 #include "lockorder.h"
 #include "VSHelper4.h"
 #include <algorithm>
@@ -273,18 +274,32 @@ int bandFloor(int halo) {
     return std::clamp(halo, 1, maxBandFloor);
 }
 
-/* The bytes the rings of one tree may take as they are laid out. Beyond it the node with the
-   largest ring becomes a frame of its own, until the rest fits (planTree). Every thread runs a
-   tree of its own, so times the threads it is what the rings ask of the L3, which the frames read
-   and written pass through as well.
+/* The bytes the rings of one tree may take, of which rows that only wait in a very tall ring don't
+   count (layoutRings). Beyond it the node with the largest ring becomes a frame of its own, until
+   the rest fits (planTree). Every thread runs a tree of its own, and rows that fall out of the L3
+   are read from memory again for every filter in it. So the budget is two thirds of the L3 there
+   is for each thread (ringMemoryBudget), as the frames read and written pass through it as well.
 
-   Measured with 16 threads and 96 MB of L3 (9800X3D), so 6 MB per thread: chains mixing 3x3
-   filters with one 25-tap vertical convolution, whose halo raises the band of the whole plane
-   and with it every ring, ran 1.5-2x faster cut at 7.4 MiB of rings and 4-7x at 15-30 MiB, and
-   5-26% slower cut at 2-4 MiB; 62 3x3 convolutions at 8K float, cut where a tree's rings reached
-   the budget, ran as fast with 4 or 4.9 MiB in the tree and 35% slower with 6. Tuned on that one
-   machine. VS_TILED_RING_MEMORY replaces it (ringMemoryBudget). */
-constexpr size_t defaultRingMemoryBudget = 5 * 1024 * 1024;
+   Measured on eight CPUs with 1.1 to 6 MiB for each thread (test/tiling_thresholds.py), with
+   chains of 17 to 62 filters from 1080p to 8K. The best value lay between 0.5 and 4 MiB. Two
+   thirds of the L3 took 3% longer than that on average and half of it 2%, but 1 MiB 8% and 5 MiB
+   53%. In scripts several filters often read the same clip, though, and a cut then takes more
+   frames than it does in a chain. With 1.2 MiB for each thread, imitated by frames 5 times as
+   wide (9800X3D), two of vs-jetpack's masks at 4K float ran 1.3x and 1.4x faster with two thirds
+   than with half.
+
+   Where the cores don't all have the same L3 it is two thirds of the average, but not more than
+   the threads with the least have, whose rings would never fit then. That is 2 MiB on a 7950X3D,
+   with 96 MiB for one half of the cores and 32 for the other, and as good as the best value on
+   it and on a 9950X3D.
+
+   Where the size of the L3 isn't known it is 1 MiB, which suits CPUs without one as well, such as
+   Apple's, and is the most it gets where some of the cores have none, such as on Lunar Lake. Less
+   than 512 KiB made the chains slower on all eight, and more than 4 MiB none of them faster, while
+   a virtual machine often has the L3 of a computer it shares with others. */
+constexpr size_t defaultRingMemoryBudget = 1024 * 1024;
+constexpr size_t minRingMemoryBudget = 512 * 1024;
+constexpr size_t maxRingMemoryBudget = 4 * 1024 * 1024;
 
 /* VS_TILED_FUSION=0 makes every tiled node produce whole frames, to compare the two. Read once:
    it is a debugging switch, not something to change while a process runs. */
@@ -316,7 +331,11 @@ size_t bandBudget() {
 }
 
 size_t ringMemoryBudget() {
-    static const size_t bytes = bytesFromEnvironment("VS_TILED_RING_MEMORY", defaultRingMemoryBudget);
+    static const size_t bytes = [] {
+        const L3PerThread l3 = getL3PerThread();
+        const size_t fits = std::min({ l3.average / 3 * 2, l3.least, l3.everywhere ? maxRingMemoryBudget : defaultRingMemoryBudget });
+        return bytesFromEnvironment("VS_TILED_RING_MEMORY", fits ? std::clamp(fits, minRingMemoryBudget, maxRingMemoryBudget) : defaultRingMemoryBudget);
+    }();
     return bytes;
 }
 
@@ -1016,13 +1035,14 @@ struct Producer {
     VSTileBuffer dst = {};
     size_t offset = 0; /* of its ring in the frame's ring memory */
     int ringRows = 0;
+    size_t counted = 0; /* the bytes of its ring that count against the budget, see layoutRings */
     /* Where its readers work, which sizes its ring (see ringRows and measureReaders). lead and
        back are in its own rows and relative to the band the root works on.
          readers     How many producers of the run read it.
          lead        How far past the end of that band its readers have it produced.
          back        Where the rows its readers still need begin, from the start of that band, with
                      every reader as far back as it can be.
-         halo        How many rows its reader reads around its own. Only used with one reader.
+         halo        The most rows any one of its readers reads around its own.
          full        Whether some reader asks for it from the first band to its last row. One that
                      reads a part of it stops before that or starts later, and leaves it standing
                      still unless another reader moves it on.
@@ -1084,6 +1104,7 @@ struct PlaneRun {
     int width = 0;
     int height = 0;
     int band = 0;
+    size_t counted = 0; /* the bytes of all its rings that count against the budget, see layoutRings */
     int mixedRate = -1; /* a plan node with a producer that is mixed, see Producer::mixed */
 #ifdef VS_TILED_VERIFY
     std::string verifyError; /* see verifyWindows */
@@ -1103,6 +1124,7 @@ struct PlaneRun {
         width = 0;
         height = 0;
         band = 0;
+        counted = 0;
         mixedRate = -1;
 #ifdef VS_TILED_VERIFY
         verifyError.clear();
@@ -1282,7 +1304,7 @@ void measureReaders(PlaneRun &run, int top) {
             }
             input.lead = input.readers ? std::max(input.lead, lead) : lead;
             input.back = input.readers ? std::min(input.back, back) : back;
-            input.halo = window.haloTop + window.haloBottom;
+            input.halo = std::max(input.halo, window.haloTop + window.haloBottom);
             input.start = input.readers ? std::min(input.start, start) : start;
             if (!input.readers || alpha > input.alpha) {
                 input.alpha = alpha;
@@ -1313,16 +1335,22 @@ void measureReaders(PlaneRun &run, int top) {
 
    Readers stopping at whole rows and calls writing whole rows add some slack (see
    Producer::positionExcess): 2 rows for a fractional producer, a row of rounding at either end,
-   unless how far its readers drive it ahead, or what one call of theirs reads, takes more. */
-int ringRows(const Producer &producer, int band) {
+   unless how far its readers drive it ahead, or what one call of theirs reads, takes more.
+
+   inUse asks for the rows in use at a time instead. With one reader that is the whole ring. Several
+   can work far apart, such as on two clips stacked on top of each other, and the rows between them
+   only wait. */
+int ringRows(const Producer &producer, int band, bool inUse = false) {
     if (producer.mixed)
         return producer.height;
     const double slack = std::max({ producer.fractional ? 2.0 : 0.0, std::ceil(producer.positionExcess - 1e-9) + (producer.backFloor ? 1 : 0),
         static_cast<double>(producer.callExcess) });
     const double reach = producer.alpha * band + slack;
     double needed = reach + producer.halo;
-    if (producer.readers > 1)
-        needed = std::max(reach + producer.lead - producer.back, std::min<double>(producer.height, reach + producer.lead) - producer.start);
+    if (producer.readers > 1) {
+        const double all = std::max(reach + producer.lead - producer.back, std::min<double>(producer.height, reach + producer.lead) - producer.start);
+        needed = inUse ? std::min(all, needed * producer.readers) : all;
+    }
     int64_t rows = 1;
     while (rows < needed && rows < producer.height)
         rows *= 2;
@@ -1360,10 +1388,26 @@ void setChunks(PlaneRun &run, int top) {
 }
 
 /* Lays out the rings of every producer but top, which writes the frame, for a band of `band`
-   rows. Returns the bytes they take. */
+   rows. Returns the bytes they take, and leaves those that count against ringMemoryBudget() in
+   run.counted.
+
+   Rows that only wait (ringRows) don't count in a ring that takes more than half of the budget by
+   itself, such as the whole plane for a clip stacked on top of a filtered version of itself. Such
+   a ring hardly fits beside others, and passing through memory once costs its rows no more than a
+   frame in its place would. With rings of 2 to 500 MiB trees ran up to 2x faster whole than cut
+   there (9800X3D).
+
+   They do count in smaller rings. A ring is written round and round, so all of it has to stay in
+   the L3 for the rows to be found there, and many rings of a medium height push each other out.
+   With waiting rows left out of those as well, 20 steps merging a clip with a filtered version of
+   itself ran 3x slower at 4K float. Several rings of more than half the budget would do the same
+   and be better cut at some of them, but that takes something like merging a clip with itself
+   moved 32 rows ten times over, which ran 1.2-1.3x slower than at best. */
 size_t layoutRings(PlaneRun &run, int top, int band) {
     run.band = band;
+    run.counted = 0;
     setChunks(run, top);
+    const size_t tall = ringMemoryBudget() / 2;
     size_t total = 0;
     for (size_t i = 0; i < run.producers.size(); i++) {
         if (static_cast<int>(i) == top)
@@ -1372,7 +1416,11 @@ size_t layoutRings(PlaneRun &run, int top, int band) {
         producer.ringRows = ringRows(producer, band);
         producer.dst.mask = producer.ringRows == producer.height ? ~0u : static_cast<unsigned>(producer.ringRows - 1);
         producer.offset = total;
-        total += (static_cast<size_t>(producer.ringRows) * static_cast<size_t>(producer.dst.stride) + 63) & ~static_cast<size_t>(63);
+        const size_t stride = static_cast<size_t>(producer.dst.stride);
+        const size_t bytes = static_cast<size_t>(producer.ringRows) * stride;
+        total += (bytes + 63) & ~static_cast<size_t>(63);
+        producer.counted = bytes > tall ? static_cast<size_t>(ringRows(producer, band, true)) * stride : bytes;
+        run.counted += producer.counted;
     }
     return total;
 }
@@ -1419,10 +1467,10 @@ size_t layoutPlane(PlaneRun &run, int top) {
        eighth, and not past the budget of a tree, which would be cut for it (planTree). Measured at
        8K float (9800X3D, 16 threads), 6 convolutions on fields and 3 on the frames ran 1.2x slower
        with rings of 4.7 MiB for a band of 8 than with 3.4 to 3.75 MiB for one of 2 or 4. */
-    const size_t most = std::min(total + total / 8, ringMemoryBudget());
+    const size_t most = total + total / 8;
     while (fractional && band * 2 <= maxBandRows) {
         const size_t higher = layoutRings(run, top, band * 2);
-        if (higher > most)
+        if (higher > most || run.counted > ringMemoryBudget())
             return layoutRings(run, top, band);
         total = higher;
         band *= 2;
@@ -1430,12 +1478,13 @@ size_t layoutPlane(PlaneRun &run, int top) {
     return total;
 }
 
-/* The bytes the rings of the tree take as tiledGetFrame lays them out for a frame of the root's
-   own format and size. That is the most any one plane's rings take, as the planes are produced
-   one after the other in the same memory. largest is set to the plan node with the largest ring
-   of that plane, the deepest of those as large, or -1 when the tree has no rings. mixed is set to
-   a plan node whose rates rule out a ring (Producer::mixed), or -1 when there is none. A root
-   whose format varies makes whole frames and has no rings. */
+/* The bytes of the tree's rings that count against the budget (layoutRings) as tiledGetFrame lays
+   them out for a frame of the root's own format and size. That is the most of any one plane's
+   rings, as the planes are produced one after the other in the same memory. largest is set to the
+   plan node whose ring counts the most for that plane, the deepest of those that count as much, or
+   -1 when the tree has no rings. mixed is set to a plan node whose rates rule out a ring
+   (Producer::mixed), or -1 when there is none. A root whose format varies makes whole frames and
+   has no rings. */
 size_t ringMemory(const Plan &plan, int &largest, int &mixed) {
     const VSVideoInfo &vi = plan.nodes.back().node->getVideoInfo();
     size_t most = 0;
@@ -1449,18 +1498,17 @@ size_t ringMemory(const Plan &plan, int &largest, int &mixed) {
         if (source.from.isExternal())
             continue;
         const int top = source.from.index();
-        const size_t bytes = layoutPlane(run, top);
+        layoutPlane(run, top);
         if (mixed < 0)
             mixed = run.mixedRate;
-        if (bytes <= most)
+        if (run.counted <= most)
             continue;
-        most = bytes;
+        most = run.counted;
         size_t ring = 0;
         for (size_t i = 0; i < run.producers.size(); i++) {
             const Producer &producer = run.producers[i];
-            const size_t size = static_cast<size_t>(producer.ringRows) * static_cast<size_t>(producer.dst.stride);
-            if (static_cast<int>(i) != top && size > ring) {
-                ring = size;
+            if (static_cast<int>(i) != top && producer.counted > ring) {
+                ring = producer.counted;
                 largest = producer.planIndex;
             }
         }
@@ -1493,11 +1541,11 @@ size_t ringMemory(const Plan &plan, int &largest, int &mixed) {
 
    - A node read at different rates, whose readers drift apart over the plane, is an external,
      and so is one whose rate takes too many digits to tell (measureReaders).
-   - When the rings take more than ringMemoryBudget(), the node with the largest ring is an
-     external. Its own tree keeps to the budget in turn. Taking the deepest of rings as large
-     keeps as much of a uniform chain as fits. Where one reader's halo raised the band of the
-     plane, and with it every ring, that reader's input has the largest ring, and leaving it out
-     takes the halo from the band.
+   - When the rings take more than ringMemoryBudget(), the node whose ring counts the most is an
+     external (layoutRings). Its own tree keeps to the budget in turn. Taking the deepest of rings
+     as large keeps as much of a uniform chain as fits. Where one reader's halo raised the band of
+     the plane, and with it every ring, that reader's input has the largest ring, and leaving it
+     out takes the halo from the band.
 
    A new walk only follows from a new rule, so there are at most as many as the tree has nodes,
    and usually none. */
