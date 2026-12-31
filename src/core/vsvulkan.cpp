@@ -702,10 +702,10 @@ bool VSVulkanDevice::create(int physicalDeviceIndex, bool enableValidation, std:
         auto externalBufferProps = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
             loader.getInstanceProcAddr()(instanceHandle, "vkGetPhysicalDeviceExternalBufferProperties"));
         if (externalBufferProps) {
+            externalBufferPropsFn = reinterpret_cast<PFN_vkVoidFunction>(externalBufferProps);
             VkPhysicalDeviceExternalBufferInfo externalInfo = {};
             externalInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
-            externalInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            externalInfo.usage = planeBufferUsage;
             externalInfo.handleType = wantedExportType;
             VkExternalBufferProperties externalProps = {};
             externalProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
@@ -1031,8 +1031,9 @@ bool VSVulkanDevice::create(int physicalDeviceIndex, bool enableValidation, std:
 
     /* The memory types a plane may bind to, asked of a buffer made the way createBufferPooled
        makes one, plain and exportable: whether any of them is a host visible device local type
-       an upload could write across the bus. */
-    if (exportType && resizableBarFlag) {
+       an upload could write across the bus, and (on unified memory) whether frame planes
+       themselves land in one so scratch and staging buffers can share their blocks. */
+    if (resizableBarFlag && (exportType || unifiedMemoryFlag)) {
         const auto allowsHostVisible = [&](bool exportable) {
             uint32_t families[2] = { computeQ.family, transferQ.family };
             VkExternalMemoryBufferCreateInfo externalInfo = {};
@@ -1069,13 +1070,20 @@ bool VSVulkanDevice::create(int physicalDeviceIndex, bool enableValidation, std:
             }
             return false;
         };
-        /* A discrete card counts as narrowing whether or not its driver does: NVIDIA's Windows
-           driver lets an exportable buffer bind to its host visible device local type and then
-           backs it with memory the card reaches at bus speed. A 1080p float box blur pass took
-           1.0 to 1.6 ms there against 0.02 for the same type plain or device local memory
-           exportable, on an RTX 4060 Ti, and every frame plane landed in it. Unified memory
-           has no bus to lose, so there the driver alone decides. */
-        exportNarrowsFlag = allowsHostVisible(false) && (!unifiedMemoryFlag || !allowsHostVisible(true));
+        const bool plainHostVisible = allowsHostVisible(false);
+        const bool exportHostVisible = exportType && unifiedMemoryFlag && allowsHostVisible(true);
+        if (exportType) {
+            /* A discrete card counts as narrowing whether or not its driver does: NVIDIA's Windows
+               driver lets an exportable buffer bind to its host visible device local type and then
+               backs it with memory the card reaches at bus speed. A 1080p float box blur pass took
+               1.0 to 1.6 ms there against 0.02 for the same type plain or device local memory
+               exportable, on an RTX 4060 Ti, and every frame plane landed in it. Unified memory
+               has no bus to lose, so there the driver alone decides. */
+            exportNarrowsFlag = plainHostVisible && !exportHostVisible;
+        }
+        /* Unified memory where frame planes actually land in a host visible device local type:
+           exportable when export is available, plain when it is not (macOS). */
+        unifiedHostVisiblePlanesFlag = unifiedMemoryFlag && (exportType ? exportHostVisible : plainHostVisible);
     }
 
     state = State::Ready;
@@ -1721,6 +1729,27 @@ bool VSVulkanDevice::smallBarWindow(uint32_t typeIndex) const {
     if (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
         return false;
     return memProps.memoryHeaps[memProps.memoryTypes[typeIndex].heapIndex].size < largestDeviceLocalHeapSize / 2;
+}
+
+bool VSVulkanDevice::supportsPooledExport(VkBufferUsageFlags usage) const {
+    if (!exportType)
+        return false;
+    if (usage == planeBufferUsage)
+        return true;
+    if (!externalBufferPropsFn)
+        return false;
+    VkPhysicalDeviceExternalBufferInfo externalInfo = {};
+    externalInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+    externalInfo.usage = usage;
+    externalInfo.handleType = exportType;
+    VkExternalBufferProperties externalProps = {};
+    externalProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+    reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(externalBufferPropsFn)(
+        physicalDeviceHandle, &externalInfo, &externalProps);
+    const VkExternalMemoryFeatureFlags feats = externalProps.externalMemoryProperties.externalMemoryFeatures;
+    return (feats & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0 &&
+        (feats & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) == 0 &&
+        (externalProps.externalMemoryProperties.compatibleHandleTypes & exportType) != 0;
 }
 
 uint32_t VSVulkanDevice::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) const {

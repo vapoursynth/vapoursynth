@@ -366,48 +366,87 @@ bool VSVulkanDevice::exportPooledBlock(VSVulkanAllocator::Block *block, intptr_t
 }
 
 bool VSVulkanDevice::createBufferPooled(VSVulkanBuffer &buffer, VkDeviceSize size, VkBufferUsageFlags usage,
-    VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags, bool wantExportable, std::string &errorMessage) {
+    VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags, ExportMode exportMode,
+    std::string &errorMessage) {
     buffer = {};
 
     uint32_t families[2] = { computeQ.family, transferQ.family };
     /* The external info here and the export info on the block must appear together or binding
        is invalid, and it restricts the compatible memory types -- on some drivers to ones that
        are not host visible (exportNarrowsHostVisible) -- which is why a request that requires
-       host visibility never asks for it. Where the device narrows but the driver does not, an
+       host visibility only asks for it where unifiedHostVisiblePlanes holds. For Optional
+       export (createGPUBuffer sharing plane blocks), verify up front that this usage supports
+       non-dedicated export so vkCreateBuffer never sees an unsupported handle type, and fall
+       back to plain if the driver still demands a dedicated allocation or fails to land in a
+       plane-compatible memory type. Where the device narrows but the driver does not, an
        exportable buffer's host preferences are dropped here, so it lands where the driver's
        own narrowing would have put it. */
-    const bool exportable = wantExportable && exportType && !(requiredFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    const bool requireHostVisible = (requiredFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    bool exportable = exportMode != ExportMode::None && exportType &&
+        (!requireHostVisible || unifiedHostVisiblePlanesFlag);
+    if (exportable && exportMode == ExportMode::Optional && !supportsPooledExport(usage))
+        exportable = false;
     if (exportable && exportNarrowsFlag)
         preferredFlags &= ~(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
             VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-    VkExternalMemoryBufferCreateInfo externalInfo = {};
-    externalInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-    externalInfo.handleTypes = exportType;
-    VkBufferCreateInfo bufferInfo = {};
-    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.pNext = exportable ? &externalInfo : nullptr;
-    bufferInfo.size = size;
-    bufferInfo.usage = usage;
-    if (hasTransferFamily()) {
-        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-        bufferInfo.queueFamilyIndexCount = 2;
-        bufferInfo.pQueueFamilyIndices = families;
-    } else {
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    }
 
-    VkResult res = vk.vkCreateBuffer(deviceHandle, &bufferInfo, nullptr, &buffer.buffer);
-    if (res != VK_SUCCESS) {
-        errorMessage = "vkCreateBuffer failed (VkResult " + std::to_string(res) + ")";
-        return false;
-    }
+    auto createAndQuery = [&](bool isExportable, VkMemoryRequirements2 &req,
+            VkMemoryDedicatedRequirements &dedicatedReq) -> bool {
+        VkExternalMemoryBufferCreateInfo externalInfo = {};
+        externalInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        externalInfo.handleTypes = exportType;
+        VkBufferCreateInfo bufferInfo = {};
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferInfo.pNext = isExportable ? &externalInfo : nullptr;
+        bufferInfo.size = size;
+        bufferInfo.usage = usage;
+        if (hasTransferFamily()) {
+            bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bufferInfo.queueFamilyIndexCount = 2;
+            bufferInfo.pQueueFamilyIndices = families;
+        } else {
+            bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        }
 
-    VkBufferMemoryRequirementsInfo2 reqInfo = {};
-    reqInfo.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
-    reqInfo.buffer = buffer.buffer;
+        buffer.buffer = VK_NULL_HANDLE;
+        VkResult res = vk.vkCreateBuffer(deviceHandle, &bufferInfo, nullptr, &buffer.buffer);
+        if (res != VK_SUCCESS) {
+            errorMessage = "vkCreateBuffer failed (VkResult " + std::to_string(res) + ")";
+            return false;
+        }
+
+        VkBufferMemoryRequirementsInfo2 reqInfo = {};
+        reqInfo.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+        reqInfo.buffer = buffer.buffer;
+        dedicatedReq = {};
+        dedicatedReq.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+        req = {};
+        req.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        req.pNext = &dedicatedReq;
+        vk.vkGetBufferMemoryRequirements2(deviceHandle, &reqInfo, &req);
+        return true;
+    };
+
     VkMemoryRequirements2 req = {};
-    req.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
-    vk.vkGetBufferMemoryRequirements2(deviceHandle, &reqInfo, &req);
+    VkMemoryDedicatedRequirements dedicatedReq = {};
+    if (!createAndQuery(exportable, req, dedicatedReq))
+        return false;
+    if (exportable && exportMode == ExportMode::Optional) {
+        const uint32_t typeIndex = findMemoryType(req.memoryRequirements.memoryTypeBits, requiredFlags, preferredFlags);
+        const VkMemoryPropertyFlags planeFlags = unifiedHostVisiblePlanesFlag
+            ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+            : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        const bool sharesWithPlanes = typeIndex != UINT32_MAX &&
+            (memProps.memoryTypes[typeIndex].propertyFlags & planeFlags) == planeFlags;
+        if (dedicatedReq.requiresDedicatedAllocation || !sharesWithPlanes) {
+            vk.vkDestroyBuffer(deviceHandle, buffer.buffer, nullptr);
+            buffer.buffer = VK_NULL_HANDLE;
+            exportable = false;
+            if (!createAndQuery(false, req, dedicatedReq))
+                return false;
+        }
+    }
 
     VSVulkanPooledRegion region;
     if (!allocatePooled(req.memoryRequirements, requiredFlags, preferredFlags, exportable, region, errorMessage)) {
@@ -422,7 +461,7 @@ bool VSVulkanDevice::createBufferPooled(VSVulkanBuffer &buffer, VkDeviceSize siz
     bindInfo.buffer = buffer.buffer;
     bindInfo.memory = block->memory;
     bindInfo.memoryOffset = offset;
-    res = vk.vkBindBufferMemory2(deviceHandle, 1, &bindInfo);
+    VkResult res = vk.vkBindBufferMemory2(deviceHandle, 1, &bindInfo);
     if (res != VK_SUCCESS) {
         freePooled(region);
         errorMessage = "vkBindBufferMemory2 failed (VkResult " + std::to_string(res) + ")";
