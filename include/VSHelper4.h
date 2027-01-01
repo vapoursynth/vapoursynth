@@ -42,8 +42,10 @@ namespace vsh {
 /* A kinda portable definition of the C99 restrict keyword (or its unofficial C++ equivalent) */
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L /* Available in C99 */
 #define VS_RESTRICT restrict
-#elif defined(__cplusplus) || defined(_MSC_VER) /* Almost all relevant C++ compilers support it so just assume it works */
+#elif defined(_MSC_VER)
 #define VS_RESTRICT __restrict
+#elif defined(__cplusplus)
+#define VS_RESTRICT __restrict__
 #else /* Not supported */
 #define VS_RESTRICT
 #endif

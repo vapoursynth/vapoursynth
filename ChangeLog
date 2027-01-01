@@ -45,6 +45,7 @@ fixed vspipe -g simple showing the arguments of the wrong function for filters m
 fixed vspipe -g and --filter-time-graph crashing with a core of another api version, which they now refuse
 vspipe -g, --filter-time and --filter-time-graph now include the filters only the alpha clip uses
 fixed nodes from videonode.dependencies keeping a destroyed core and its caches alive, which with graph inspection on added up when a script was reloaded
+fixed VS_RESTRICT declaration so it's also meaningful on mac
 
 r83:
 fixed many gpu resize issues and it should now match cpu resize much better in accepted and rejected options/frame properties
