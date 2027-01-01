@@ -532,7 +532,13 @@ typedef void (VS_CC *VSTiledFilterEndFrame)(void *frameState, void *instanceData
    of one of the input's planes, as far as that plane has them, which may be none. A window that
    is all zero is the plane of the same number, row for row. */
 typedef struct VSTileWindow {
-    int plane; /* 0: the input's plane with the output plane's number, q + 1: its plane q, -1: none */
+    /* Which plane of the input to read while writing this output plane:
+        0: the one with the same number (Y for Y, U for U, V for V)
+        1: always the first (Y, R or gray)
+        2: always the second (U or G)
+        3: always the third (V or B)
+       -1: none, src[i].ptr is NULL */
+    int plane;
     int offset; /* in the input plane's rows, may be negative */
     int rateNum; /* input rows per output row, rateNum / rateDen with both positive; 0 and 0 mean 1 */
     int rateDen;

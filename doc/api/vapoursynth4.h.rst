@@ -1355,8 +1355,24 @@ struct VSTileWindow
 
    .. c:member:: int plane
 
-      0 for the input's plane with the output plane's number, *q* + 1 for its
-      plane *q*, -1 when writing the plane reads nothing of the input.
+      Which plane of the input to read while writing this output plane:
+
+      * 0: the one with the same number (Y for Y, U for U, V for V)
+
+      * 1: always the first (Y, R or gray)
+
+      * 2: always the second (U or G)
+
+      * 3: always the third (V or B)
+
+      * -1: none, the input's buffer passed to VSTiledFilterProcess_ has a NULL
+        *ptr*
+
+      The first plane is 1 rather than 0 so that a zero initialised window means
+      the plane of the same number. For example, a filter that makes a gray clip
+      from an RGB clip takes that clip as an input three times, with 1, 2 and 3
+      here. A filter that reads a gray clip only while writing Y uses 0 for Y
+      and -1 for U and V, since that clip has no such planes.
 
    .. c:member:: int offset
 
