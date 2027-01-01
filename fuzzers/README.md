@@ -9,6 +9,7 @@ it reaches are ones nobody designed a test for -- which is how `api_fuzz` found 
 |---|---|---|
 | `api_fuzz.c` | the plugin-facing GPU C API: contexts, retentions, frames, buffers and memory handed to contexts, timelines, exports, the shader cache, reservations, private pools; since the third round also real dispatches, frames shared across threads, waits on any thread's submitted value, the VRAM limit moved under load, the queue-lock bracket, buffer lifetimes and second cores | every retention released exactly once; no leaked descriptor; watchdog on progress |
 | `py_fuzz.py` | the Python binding around GPU frames: frames across threads, close/with misuse, abandoned generators and futures, GC from anywhere, cache and thread churn; since the third round also mixed-residency graphs, upload/download ping-pong, the residency mismatches that must be refused, GPU frame copies, the VRAM limit moved under load, 1080p float frames, ModifyFrame and FrameEval callbacks and the device list | process survives; no stall; no teardown leak warning; GPU allocation plateaus |
+| `py_inject.py` | the Python binding again, but systematically instead of at random: every public call is made once per point inside it, and there another thread destroys the environment or uses the same objects, a destructor or the garbage collector runs, or Ctrl+C comes; also with other environments being current; needs no GPU, `--gpu` runs the calls that do | process survives; no hang; only errors that make sense; everything works and can be destroyed afterwards; what is made goes with the environment it was made from; nothing is left behind |
 | `tiled_fuzz.cpp` | the filters that run together (API 4.4), made as a plugin makes them: random graphs through `createTiledVideoFilter`, `createFrameMapVideoFilter` and `createPlaneMapVideoFilter`, with parts of clips cut out, moved and pasted back as scripts do; needs no GPU | the same frames as a copy of the graph that makes whole frames; the callbacks get the frames, rows, buffers and frame states `VapourSynth4.h` promises them (what it says about properties and clips of varying format or size isn't checked); frame states and filters all given back; invalid descriptions refused; planning never takes a second |
 
 Build the C and C++ ones with the probes -- `linux_tests/build_probes.sh <prefix>` puts them in
@@ -25,6 +26,13 @@ them to `/tmp/vk_validation.log`, which should stay empty. The layer keeps one d
 instance open until exit; the fuzzer's descriptor count excludes those and names the rest.
 `linux_tests/run_all.sh` runs them all, and `check_lock_order.sh` runs the C and C++ ones under the
 lock-order instrumentation.
+
+`py_inject.py` is the one to run after any change to `src/cython/vapoursynth.pyx`, with a normal and a
+free-threaded Python. It works with any build, but only an instrumented one has the points inside the
+module's own code: `py_inject.py --instrument <copy of the tree>/src/cython` replaces the module in a
+copy, which is then installed with
+`pip install . --config-settings=setup-args=-Dpython.allow_limited_api=false`. All of it takes a minute
+or two.
 
 `tiled_fuzz` is the one to run after any change to `src/core/vstiled.cpp`. It works with the smallest
 bands of rows by default, as rings that are too small hardly ever show with larger ones.

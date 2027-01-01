@@ -421,7 +421,7 @@ VSFrame::VSFrame(const VSAudioFormat &f, int numSamples, const VSFrame * const *
 }
 
 VSFrame::VSFrame(const VSFrame &f) noexcept : refcount(1), properties(nullptr, true), core(f.core) {
-    frameRefDebug = core->enableFrameRefDebug;
+    frameRefDebug = f.frameRefDebug;
     contentType = f.contentType;
     gpuResident = f.gpuResident;
     data[0] = f.data[0];
@@ -2829,6 +2829,12 @@ VSCore::~VSCore() {
     if (VSVulkanDevice *dev = vulkanDev.load()) {
         dev->onCoreFreed();
         vulkanDev = nullptr;
+    }
+    /* The frames left are the ones that outlive the core, which must not look for it when they go. */
+    {
+        std::lock_guard<std::mutex> lock(frameRefMutex);
+        for (VSFrame *frame : frameRefs)
+            frame->frameRefDebug = false;
     }
     memory->on_core_freed();
 }

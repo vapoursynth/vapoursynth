@@ -365,9 +365,10 @@ Classes and Functions
       Returns a LogHandle object.
       *handler_func* is a callback function of the form *func(MessageType, message)*.
       The handler runs on whichever thread delivers the message, often one of
-      the core's worker threads, so it must not request frames or otherwise
-      wait for processing to finish. It may log and add or remove log
-      handlers, itself included.
+      the core's worker threads, so it must not request frames, destroy the
+      environment or otherwise wait for processing to finish. It may log and
+      add or remove log handlers, itself included. Exceptions it raises are
+      printed and otherwise ignored.
       Once the interpreter has begun shutting down, handlers are no longer
       called; warnings and errors logged after that point go to stderr.
 
@@ -520,12 +521,13 @@ Classes and Functions
 
    .. py:method:: frames([prefetch=None, backlog=None, close=False, collect_garbage=True])
 
-      Returns a generator iterator of all VideoFrames in the clip. It will render multiple frames concurrently.
+      Returns an iterator over all VideoFrames in the clip. It will render multiple frames concurrently.
+      It stops requesting frames when it's no longer used. Its *close()* method ends it as well, and returns once the frames that were being rendered are done.
 
       The *prefetch* argument defines how many frames are rendered concurrently. Is only there for debugging purposes and should never need to be changed.
       The *backlog* argument defines how many unconsumed frames (including those that did not finish rendering yet) vapoursynth buffers at most before it stops rendering additional frames. This argument is there to limit the memory this function uses storing frames.
       The *close* argument determines if the frame should be closed after each iteration step. It defaults to false to remain backward compatible.
-      The *collect_garbage* argument determines if gc.collect() is called when the generator finishes. It defaults to true to remain backward compatible.
+      The *collect_garbage* argument determines if gc.collect() is called when the iteration ends. It defaults to true to remain backward compatible.
 
    .. py:method:: clear_cache()
 
@@ -907,12 +909,13 @@ Classes and Functions
 
    .. py:method:: frames([prefetch=None, backlog=None, close=False, collect_garbage=True])
 
-      Returns a generator iterator of all AudioFrames in the clip. It will render multiple frames concurrently.
+      Returns an iterator over all AudioFrames in the clip. It will render multiple frames concurrently.
+      It stops requesting frames when it's no longer used. Its *close()* method ends it as well, and returns once the frames that were being rendered are done.
 
       The *prefetch* argument defines how many frames are rendered concurrently. Is only there for debugging purposes and should never need to be changed.
       The *backlog* argument defines how many unconsumed frames (including those that did not finish rendering yet) vapoursynth buffers at most before it stops rendering additional frames. This argument is there to limit the memory this function uses storing frames.
       The *close* argument determines if the frame should be closed after each iteration step. It defaults to false to remain backward compatible.
-      The *collect_garbage* argument determines if gc.collect() is called when the generator finishes. It defaults to true to remain backward compatible.
+      The *collect_garbage* argument determines if gc.collect() is called when the iteration ends. It defaults to true to remain backward compatible.
 
    .. py:method:: clear_cache()
 
@@ -1227,6 +1230,7 @@ Classes and Functions
       This function sets the logger for the given environment.
 
       This logger is a callback function that accepts two parameters: Level, which is an instance of vs.MessageType and a string containing the log message.
+      What it may do is the same as for the handlers of *Core.add_log_handler*.
 
    .. py:method:: destroy_environment(env)
 
@@ -1236,6 +1240,7 @@ Classes and Functions
 
       Destruction first waits for the frame requests the environment still has outstanding, and refuses any started while it waits with an *Error*.
       Calls in progress on other threads that use its core, such as one creating a filter, are waited for as well.
+      Ctrl+C or another signal doesn't end the wait, the exception it raises comes once the environment is destroyed.
       Called from inside a frame callback of the environment itself, such as a done callback of a *get_frame_async* future, it cannot wait there: the teardown is handed to a helper thread and happens once that callback has returned, and the call returns at once with the environment still alive at that moment.
       Afterwards every node, frame, core, plugin and function object that belonged to the environment is invalidated: methods that reach the core raise *Error*, attribute lookups on nodes raise *AttributeError*, comparisons fall back to identity, and representations show the object as invalidated.
 

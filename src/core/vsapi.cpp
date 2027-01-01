@@ -713,7 +713,7 @@ static int64_t VS_CC setMaxCacheSize(int64_t bytes, VSCore *core) VS_NOEXCEPT {
 
 static int VS_CC setThreadCount(int threads, VSCore *core) VS_NOEXCEPT {
     assert(core);
-    return static_cast<int>(core->threadPool->setThreadCount(threads));
+    return static_cast<int>(core->threadPool->setThreadCount(std::max(threads, 0)));
 }
 
 static const char *VS_CC getPluginPath(const VSPlugin *plugin) VS_NOEXCEPT {

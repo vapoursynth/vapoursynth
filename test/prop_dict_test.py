@@ -1,5 +1,6 @@
 import gc
 import unittest
+import warnings
 import weakref
 
 import vapoursynth as vs
@@ -76,6 +77,18 @@ class PropDictTest(unittest.TestCase):
             self.props_rw.pop("_DurationDen")
         self.assertEqual(self.props_rw.pop("_DurationDen", "Test"), "Test")
         self.assertEqual(self.props_rw.popitem(), ("_DurationNum", 1))
+
+    def test_clear(self):
+        self.props_rw["more"] = [1, 2]
+        self.props_rw.clear()
+        self.assertEqual(dict(self.props_rw), {})
+        with self.assertRaises(KeyError):
+            self.props_rw.popitem()
+        # not the frame it was copied from
+        self.assertEqual(self.props["_DurationDen"], 24)
+        for change in (self.props.clear, self.props.popitem):
+            with self.assertRaisesRegex(vs.Error, "Cannot delete properties of a read only object"):
+                change()
 
     def test_setdefault(self):
         self.assertEqual(self.props_rw.setdefault("_DurationDen"), 24)
@@ -170,6 +183,51 @@ class PropDictTest(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             frame.props["closes_on_convert"] = [1, ClosesOnConversion(2)]
+
+    def test_refused_values_leave_the_old_one(self):
+        self.props_rw["a"] = [2**63 - 1, -2**63]
+        for value, error in ((2**70, OverflowError), ([3, 2**70], OverflowError), ([3, "x"], vs.Error), ([3, object()], vs.Error), (len, vs.Error)):
+            with self.subTest(value):
+                with self.assertRaises(error):
+                    self.props_rw["a"] = value
+                self.assertEqual(self.props_rw["a"], [2**63 - 1, -2**63])
+        with self.assertRaisesRegex(vs.Error, "not a valid property name"):
+            self.props_rw["1a"] = 1
+        self.props_rw["a"] = []
+        self.assertNotIn("a", self.props_rw)
+
+    def test_assigning_all_properties(self):
+        self.frame_copy.props = {"a": 1, "b": [1.5, 2.5], "c": "text", "d": self.frame}
+        self.assertEqual({k: v for k, v in self.props_rw.items() if k != "d"}, {"a": 1, "b": [1.5, 2.5], "c": "text"})
+        for value, error in ((2**70, OverflowError), (object(), vs.Error)):
+            with self.assertRaises(error):
+                self.frame_copy.props = {"a": 2, "x": value}
+            self.assertEqual(sorted(self.props_rw), ["a", "b", "c", "d"])
+            self.assertEqual(self.props_rw["a"], 1)
+        self.frame_copy.props = self.frame_copy.props
+        self.assertEqual(sorted(self.props_rw), ["a", "b", "c", "d"])
+        self.frame_copy.props = {}
+        self.assertEqual(len(self.props_rw), 0)
+        with self.assertRaises(vs.Error):
+            self.frame.props = {"a": 1}
+
+    def test_update_leaves_its_argument_alone(self):
+        given = {"a": 1}
+        self.props_rw.update(given, b=2)
+        self.assertEqual((self.props_rw["a"], self.props_rw["b"], given), (1, 2, {"a": 1}))
+
+    def test_old_range_name_when_it_is_no_integer(self):
+        # used to end the process
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            for value in (1.5, "text", b"\xff", [1.5, 2.5]):
+                self.props_rw["_Range"] = value
+                self.assertEqual(self.props_rw["_ColorRange"], value)
+            for change in (lambda: self.props_rw.__setitem__("_ColorRange", vs.RANGE_FULL), lambda: self.props_rw.__delitem__("_ColorRange")):
+                self.props_rw["_Range"] = self.frame
+                self.assertIsInstance(self.props_rw["_ColorRange"], vs.VideoFrame)
+                change()
+                self.assertNotIsInstance(self.props_rw.get("_Range"), vs.VideoFrame)
 
 
 if __name__ == "__main__":

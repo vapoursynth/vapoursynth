@@ -75,6 +75,11 @@ run "gpu resize audit (declines and error paths)" \
 run "python fuzzer (expect: ALL PASS, no teardown leak warning)" \
     sh -c "cd '$SRCROOT/fuzzers' && '$PY' py_fuzz.py 30"
 
+# Every call of the binding with something happening inside it. An instrumented build has more places
+# for that, see ../fuzzers/README.md.
+run "python calls interrupted everywhere (expect: 0 wrong for each kind)" \
+    sh -c "cd '$SRCROOT/fuzzers' && '$PY' py_inject.py"
+
 for p in lo_coverage queueorder_probe timelinewait_probe gpu_stress freecore_probe api_fuzz tiled_fuzz; do
     if [ -x "$BIN/$p" ]; then
         run "probe: $p" "$BIN/$p"

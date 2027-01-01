@@ -27,6 +27,18 @@ fixed boxblur blurring a one plane clip whatever planes said, it now leaves the 
 fixed ccfenableframerefdebug listing frames that were still being allocated as empty lines
 fixed another case of all threads waiting for the gpu, when a cached gpu resident frame was returned and released before the gpu was done with it
 fixed crashes in python when another thread destroyed the environment during a call, most often output() but also clear_cache, dependencies, add_log_handler, frame properties and others, they now finish first or raise an error
+fixed copies of frames made with copy() in python changing when the original was written to again
+fixed crashes when several threads used the properties of the same frame in python, and with free-threaded python also when they got the same plane of a new copy or closed the frame
+setting a frame property in python to a value it can't hold no longer deletes the old value, and assigning to props no longer deletes all properties before looking at the new ones
+fixed negative thread counts, which python documents as automatic, starting any number of threads and making frames() and output() wait forever
+fixed memory corruption when frames outlived their core with ccfenableframerefdebug
+frames and filters made in python now belong to the environment of the core they are made with instead of the current one, which closed them too early or not at all when that was a different one, and python functions passed to filters run in it as well
+fixed crashes in python when ctrl+c was pressed while an environment was being destroyed, which for a script is when it ends, it now takes effect once the frames and calls still running are done
+fixed python hanging when the garbage collector ran a destructor that gets frames or creates filters at the wrong moment, and when an output was replaced or cleared whose function has a destructor that uses the outputs
+fixed crashes with python 3.15 when a log handler raised an exception on one of the core's threads or the error of a function passed to frameeval or modifyframe had characters in it that aren't valid unicode, as some file names on linux do
+fixed core.log_message in python raising an exception when the text had characters in it that aren't valid unicode, which also made scripts fail that only used the logging module
+fixed the clips passed to a filter in python never being freed when ctrl+c came before the filter was made
+dropping what frames() returns in python now ends it at once, before it went on requesting frames up to its backlog and kept them and the whole filter graph until garbage was collected
 fixed setframeprops never freeing a clip or function it refused
 fixed vspipe -g simple showing the arguments of the wrong function for filters made by a function that calls others, such as splitplanes
 fixed vspipe -g and --filter-time-graph crashing with a core of another api version, which they now refuse

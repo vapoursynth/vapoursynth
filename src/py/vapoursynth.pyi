@@ -215,6 +215,7 @@ __all__ = [
 # Typing
 
 T = TypeVar('T')
+T_co = TypeVar('T_co', covariant=True)
 S = TypeVar('S')
 
 SingleAndSequence = Union[T, Sequence[T]]
@@ -1050,6 +1051,14 @@ class AudioFrame(RawFrame):
 #include <plugins/implementations>
 
 
+class _FrameIterator(Iterator[T_co]):
+    def __iter__(self) -> _FrameIterator[T_co]: ...
+
+    def __next__(self) -> T_co: ...
+
+    def close(self) -> None: ...
+
+
 class RawNode:
     def __init__(self) -> None: ...
 
@@ -1067,7 +1076,7 @@ class RawNode:
         backlog: Union[int, None] = None,
         close: bool = False,
         collect_garbage: bool = True,
-    ) -> Iterator[RawFrame]: ...
+    ) -> _FrameIterator[RawFrame]: ...
 
     def clear_cache(self) -> None: ...
 
@@ -1169,7 +1178,7 @@ class VideoNode(RawNode):
         backlog: Union[int, None] = None,
         close: bool = False,
         collect_garbage: bool = True,
-    ) -> Iterator[VideoFrame]: ...
+    ) -> _FrameIterator[VideoFrame]: ...
 
 #include <plugins/bound/VideoNode>
 
@@ -1230,7 +1239,7 @@ class AudioNode(RawNode):
         backlog: Union[int, None] = None,
         close: bool = False,
         collect_garbage: bool = True,
-    ) -> Iterator[AudioFrame]: ...
+    ) -> _FrameIterator[AudioFrame]: ...
 
 #include <plugins/bound/AudioNode>
 

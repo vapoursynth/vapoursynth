@@ -30,6 +30,7 @@ from libc.stdlib cimport malloc, free, realloc
 from libcpp.atomic cimport atomic
 from libc.stdint cimport intptr_t, int16_t, uint16_t, int32_t, uint32_t, uint8_t, uint64_t, int64_t
 from cpython.buffer cimport PyBUF_READ, PyBUF_SIMPLE, PyBuffer_FillInfo, PyBuffer_Release
+from cpython.exc cimport PyErr_CheckSignals
 from cpython.memoryview cimport PyMemoryView_FromMemory, PyMemoryView_FromObject
 from cpython.number cimport PyIndex_Check
 from cpython.number cimport PyNumber_Index
@@ -54,7 +55,7 @@ import time
 from threading import local as ThreadLocal, Condition, Lock, Thread, get_ident
 from types import MappingProxyType
 from collections.abc import ItemsView, Iterable, KeysView, MutableMapping, ValuesView
-from concurrent.futures import Future, CancelledError as FutureCancelledError, wait as wait_futures
+from concurrent.futures import Future, CancelledError as FutureCancelledError
 from fractions import Fraction
 
 
@@ -241,92 +242,145 @@ except NameError:
     _SYNCHRONIZED_SENTINEL = object()
 
 
+# What several threads use is read and changed in critical sections, here and in the classes below.
+# Without a GIL those lock the object, and letting go of anything can run destructors that come back to
+# it: a critical section makes way for its own thread then, where a plain lock would hang. With a GIL
+# they do nothing, so there must be no Python code in them, which would let other threads in and with it
+# also garbage collection.
+#
+# What is taken out of this dict is let go of afterwards for the same reason.
 @cython.final
 @cython.internal
 cdef class SynchronizedDict:
     cdef dict data
-    cdef cython.pythread_type_lock lock
 
     def __cinit__(self):
         self.data = {}
 
     def __getitem__(self, object key):
-        with self.lock:
+        with cython.critical_section(self):
             return self.data[key]
 
     def __setitem__(self, object key, object value):
-        with self.lock:
+        with cython.critical_section(self):
+            replaced = self.data.get(key)
             self.data[key] = value
 
     def __delitem__(self, object key):
-        with self.lock:
-            del self.data[key]
+        with cython.critical_section(self):
+            removed = self.data.pop(key)
 
     def __contains__(self, object key):
-        with self.lock:
+        with cython.critical_section(self):
             return key in self.data
 
     def __len__(self):
-        with self.lock:
+        with cython.critical_section(self):
             return len(self.data)
 
     def __iter__(self):
-        with self.lock:
+        with cython.critical_section(self):
             return iter(list(self.data))
 
     def __repr__(self):
-        with self.lock:
-            return repr(self.data)
+        return repr(self.copy())
 
     def get(self, object key, object default=None):
-        with self.lock:
+        with cython.critical_section(self):
             return self.data.get(key, default)
 
     def pop(self, object key, object default=_SYNCHRONIZED_SENTINEL):
-        with self.lock:
+        with cython.critical_section(self):
             if default is _SYNCHRONIZED_SENTINEL:
                 return self.data.pop(key)
             return self.data.pop(key, default)
 
     def clear(self):
-        with self.lock:
+        with cython.critical_section(self):
+            removed = dict(self.data)
             self.data.clear()
 
     def keys(self):
-        with self.lock:
+        with cython.critical_section(self):
             return list(self.data.keys())
 
     def values(self):
-        with self.lock:
+        with cython.critical_section(self):
             return list(self.data.values())
 
     def items(self):
-        with self.lock:
+        with cython.critical_section(self):
             return list(self.data.items())
 
     def copy(self):
-        with self.lock:
+        with cython.critical_section(self):
             return dict(self.data)
+
+
+@cython.final
+@cython.internal
+cdef class _Gate:
+    """Counts the uses of something that is freed later on. Once it is closed no more can begin,
+    and those that were in progress have been waited for."""
+    cdef int inside
+    cdef bint closed
+    # a locked lock while it is being closed, which the last one to leave unlocks
+    cdef object last
+
+    @cython.critical_section
+    cdef bint enter(self) noexcept:
+        # False when it is closed
+        if not self.closed:
+            self.inside += 1
+        return not self.closed
+
+    cdef leave(self):
+        with cython.critical_section(self):
+            self.inside -= 1
+            last = self.last if self.inside == 0 else None
+        if last is not None:
+            last.release()
+
+    cdef close(self, pending):
+        """Returns the exception to raise once everything is freed, pending if there was one. What
+        Ctrl+C or another signal raises must not end the wait, as what is freed next is in use."""
+        cdef bint busy
+        last = Lock()
+        last.acquire()
+        with cython.critical_section(self):
+            self.closed = True
+            self.last = last
+            busy = self.inside > 0
+        while True:
+            try:
+                if busy:
+                    last.acquire()
+                    busy = False
+                # not every wait can be interrupted, then the signal is still to be handled
+                PyErr_CheckSignals()
+                return pending
+            except BaseException as e:
+                if pending is None:
+                    pending = e
 
 
 @cython.final
 cdef class EnvironmentData(object):
     cdef bint alive
     cdef bint destroying
+    # The core, outputs, exceptions and locals are None once the environment is destroyed.
     cdef Core core
-    cdef object on_destroy
+    cdef list on_destroy
     cdef SynchronizedDict outputs
     cdef SynchronizedDict active_exceptions
     cdef int next_exc_id
-    cdef cython.pythread_type_lock lock
 
     cdef int coreCreationFlags
     cdef VSLogHandle* log
 
     cdef object env_locals
-    cdef object known_nodes
-    cdef object known_frames
-    cdef object active_futures
+    # the frame requests in progress
+    cdef _Gate requests
     # thread ident -> frame callbacks of this environment running on that thread, so
     # destroy_environment can tell when it is called from one of the callbacks it would
     # otherwise wait for; destroy_deferred records that such a call handed the teardown off
@@ -350,22 +404,27 @@ cdef class EnvironmentData(object):
         _unset_logger(self)
 
     cdef int store_exception(self, object e):
-        cdef SynchronizedDict exc = self.active_exceptions
+        cdef SynchronizedDict exc
+        with cython.critical_section(self):
+            exc = self.active_exceptions
 
         if exc is None:
             return 0
 
-        with exc.lock:
+        cdef int exc_id
+        with cython.critical_section(exc):
             self.next_exc_id += 1
-            exc.data[self.next_exc_id] = e
+            exc_id = self.next_exc_id
+            exc.data[exc_id] = e
 
             if len(exc.data) > 1000:
-                exc.data.pop(next(iter(exc.data)), None)
-
-            return self.next_exc_id
+                oldest = exc.data.pop(next(iter(exc.data)), None)
+        return exc_id
 
     cdef object retrieve_exception(self, str msg_str):
-        cdef SynchronizedDict exc = self.active_exceptions
+        cdef SynchronizedDict exc
+        with cython.critical_section(self):
+            exc = self.active_exceptions
 
         if exc is not None and msg_str.startswith("[VS_PY_EXC_ID:"):
             try:
@@ -444,10 +503,9 @@ cdef class StandaloneEnvironmentPolicy:
 cdef object _policy = None
 cdef bint _policy_ready = False
 cdef object _policy_cond = Condition(Lock())
-# Leaf lock making the lockless fast reads of _policy and _policy_ready atomic
-# against the writers, so a reference is only ever acquired while the slot still
-# holds one. Always taken bare or inside _policy_cond, never around it.
-cdef cython.pythread_type_lock _policy_mutex
+# _policy and _policy_ready are read and written in critical sections of this object, so that a
+# reference is only ever acquired while the slot still holds one.
+cdef object _policy_slot = object()
 cdef object _registering_thread = None
 
 # Set by the last exit hook; the log callbacks then stay out of Python. Callbacks already inside
@@ -470,10 +528,10 @@ cdef void _leave_python_callback() noexcept nogil:
 
 
 cdef object _policy_snapshot():
-    # The one safe way to read the slot without holding _policy_cond: under the leaf
-    # mutex the reference is acquired while the slot still owns one.
-    with _policy_mutex:
-        return _policy
+    # The one safe way to read the slot without holding _policy_cond.
+    with cython.critical_section(_policy_slot):
+        policy = _policy
+    return policy
 
 cdef const VSAPI *_vsapi = getVapourSynthAPI(VAPOURSYNTH_API_VERSION)
 
@@ -506,18 +564,22 @@ cdef void _log_while_finalizing(int msgType, const char *msg) noexcept nogil:
     elif msgType == mtCritical:
         fprintf(stderr, "Critical: %s\n", msg)
 
+# The bodies of callbacks are functions like this one, which have the GIL and are noexcept. That
+# reports an exception right away. One that leaves a `with gil` block is lost when a thread of the core
+# gives up its Python state there, and reporting it afterwards crashes Python 3.15.
+cdef void _call_log_handler(object handler, int msgType, const char *msg) noexcept:
+    # backslashreplace, like every error text taken from the core: a plugin message in the local
+    # 8 bit code page must still arrive rather than raise here
+    handler(msgType, msg.decode("utf-8", "backslashreplace"))
+
+
 cdef void __stdcall _logCb(int msgType, const char *msg, void *userData) noexcept nogil:
     if not _enter_python_callback():
         _log_while_finalizing(msgType, msg)
         return
     with gil:
-        try:
-            # backslashreplace, like every error text taken from the core: a plugin message in
-            # the local 8 bit code page must still arrive rather than raise here
-            message = msg.decode("utf-8", "backslashreplace")
-            (<object>userData)(msgType, message)
-        finally:
-            _leave_python_callback()
+        _call_log_handler(<object>userData, msgType, msg)
+        _leave_python_callback()
 
 cdef void __stdcall _logFree(void* userData) noexcept nogil:
     if not _enter_python_callback():
@@ -535,8 +597,8 @@ cdef class EnvironmentPolicyAPI:
     # is stored within an EnvironmentPolicy-instance.
     cdef object _target_policy
 
-    cdef cython.pythread_type_lock _lock
-    cdef object _known_environments
+    # weak references to those that haven't been destroyed, by id
+    cdef dict _known_environments
 
     def __init__(self):
         raise RuntimeError("Cannot directly instantiate this class.")
@@ -563,20 +625,23 @@ cdef class EnvironmentPolicyAPI:
         env.coreCreationFlags = flags
         env.on_destroy = []
         env.env_locals = weakref.WeakKeyDictionary()
-        # by id, as with graph inspection on all wrappers of a filter compare equal, and a set
-        # would only hold the first
-        env.known_nodes = weakref.WeakValueDictionary()
-        env.known_frames = weakref.WeakSet()
-        env.active_futures = weakref.WeakSet()
+        env.requests = _Gate()
         env.callback_depth = {}
         env.destroy_deferred = False
         env.destroying = False
         env.alive = True
 
-        with self._lock:
-            self._known_environments.add(env)
+        ref = weakref.ref(env)
+        with cython.critical_section(self):
+            self._known_environments[id(env)] = ref
 
         return env
+
+    cdef list known_environments(self):
+        cdef list known
+        with cython.critical_section(self):
+            known = list(self._known_environments.values())
+        return [env for env in [ref() for ref in known] if env is not None]
 
     def set_logger(self, env, logger):
         # the core takes over this reference and returns it through _logFree, so it
@@ -601,142 +666,115 @@ cdef class EnvironmentPolicyAPI:
     def destroy_environment(self, EnvironmentData env):
         self.ensure_policy_matches()
 
-        with env.lock:
-            if not env.alive or env.destroying:
-                return
-            if env.callback_depth.get(get_ident(), 0):
-                # Inside one of this environment's own frame callbacks, typically a done
-                # callback of a get_frame_async future. Waiting here for the outstanding
-                # requests would wait for the callback we are in, and the core cannot be freed
-                # from one of its own worker threads either, so a helper thread does the
-                # teardown once this callback has returned. The environment is still alive when
-                # this returns.
-                if not env.destroy_deferred:
-                    env.destroy_deferred = True
-                    Thread(target=self.destroy_environment, args=(env,), name="VapourSynth environment teardown").start()
-                return
-            env.destroying = True
+        cdef bint claimed = False
+        cdef bint defer = False
+        callbacks = None
+        with cython.critical_section(env):
+            if env.alive and not env.destroying:
+                if env.callback_depth.get(get_ident(), 0) == 0:
+                    claimed = env.destroying = True
+                    callbacks = env.on_destroy
+                    env.on_destroy = None
+                elif not env.destroy_deferred:
+                    defer = env.destroy_deferred = True
 
-            futs = env.active_futures
-            env.active_futures = None
-
-            callbacks = env.on_destroy
-            env.on_destroy = None
+        if defer:
+            # Inside one of this environment's own frame callbacks, typically a done callback of a
+            # get_frame_async future. Waiting here for the outstanding requests would wait for the
+            # callback we are in, and the core cannot be freed from one of its own worker threads
+            # either, so a helper thread does the teardown once this callback has returned. The
+            # environment is still alive when this returns.
+            Thread(target=self.destroy_environment, args=(env,), name="VapourSynth environment teardown").start()
+        if not claimed:
+            return
 
         # Everything past this point has to run: env.destroying is already set, so a later call
         # returns immediately and no one else will finish the job. A callback raising SystemExit
         # or KeyboardInterrupt used to escape here and strand the environment with its nodes,
         # frames and core alive forever. Such an exception is carried past the teardown and
         # raised at the end instead, so the caller still sees it.
-        pending = None
+        pending = env.requests.close(None)
         try:
-            if futs is not None:
-                wait_futures(futs)
+            with use_environment(env).use():
+                for callback in callbacks:
+                    try:
+                        callback()
+                    except Exception as e:
+                        formatted = ''.join(traceback.format_exception(type(e), e, e.__traceback__))
+                        if env.core is not None:
+                            env.core.log_message(MessageType.MESSAGE_TYPE_CRITICAL, formatted)
+                        else:
+                            sys.stderr.write(formatted)
+                    except BaseException as e:
+                        if pending is None:
+                            pending = e
+        except BaseException as e:
+            if pending is None:
+                pending = e
 
-            if callbacks is not None:
-                with use_environment(env).use():
-                    for callback in callbacks:
-                        try:
-                            callback()
-                        except Exception as e:
-                            formatted = ''.join(traceback.format_exception(type(e), e, e.__traceback__))
-                            if env.core is not None:
-                                env.core.log_message(MessageType.MESSAGE_TYPE_CRITICAL, formatted)
-                            else:
-                                sys.stderr.write(formatted)
-                        except BaseException as e:
-                            if pending is None:
-                                pending = e
-
-            # after the callbacks, which may still use the core
-            if env.core is not None:
-                env.core.close()
-        finally:
-            self._finish_destroy(env)
+        # after the callbacks, which may still use the core
+        if env.core is not None:
+            pending = env.core.close(pending)
+        self._finish_destroy(env)
 
         if pending is not None:
             raise pending
 
     cdef _finish_destroy(self, EnvironmentData env):
-        # Invalidate all remaining nodes and frames from this environment
+        cdef Core c = env.core
+        cdef VSCore *doomed_core
+        cdef RawNode node
         cdef VSNode *doomed_node
         cdef const VSAPI *doomed_node_funcs
-        cdef const VSFrame *doomed
-        cdef const VSAPI *doomed_funcs
-        with env.lock:
-            nodes = list(env.known_nodes.values()) if env.known_nodes is not None else []
-            frames = list(env.known_frames or [])
 
-        for node in nodes:
-            if not isinstance(node, RawNode):
+        # Invalidate everything that was made with the core
+        for made in (c.take_made() if c is not None else ()):
+            if isinstance(made, RawFrame):
+                (<RawFrame>made).close()
                 continue
-            rn = <RawNode>node
-            if rn.node:
-                # Detached first, then freed without the GIL, for the reasons on
-                # RawNode.__dealloc__ below.
-                doomed_node = rn.node
-                doomed_node_funcs = rn.funcs
-                rn.node = NULL
-                rn.core = None
-                if doomed_node_funcs:
-                    with nogil:
-                        doomed_node_funcs.freeNode(doomed_node)
-
-        for frame in frames:
-            if not isinstance(frame, RawFrame):
-                continue
-            rf = <RawFrame>frame
-            if rf.constf:
-                # Detached before the GIL goes, or close() on another thread would see a
-                # handle this one has already freed. Released for the free itself because
-                # that runs GPU plane destruction, which takes the allocator's mutex: see
-                # RawFrame.close.
-                doomed = rf.constf
-                doomed_funcs = rf.funcs
-                rf.constf = NULL
-                if doomed_funcs:
-                    with nogil:
-                        doomed_funcs.freeFrame(doomed)
+            # Detached first, then freed without the GIL, for the reasons on RawNode.__dealloc__
+            # below. It keeps its core, which refuses calls that found the node valid before this.
+            node = <RawNode>made
+            with cython.critical_section(node):
+                doomed_node = node.node
+                node.node = NULL
+            if doomed_node:
+                doomed_node_funcs = node.funcs
+                with nogil:
+                    doomed_node_funcs.freeNode(doomed_node)
 
         _unset_logger(env)
 
         # Invalidate the core wrapper itself, detached before it is freed like the nodes and
         # frames: other threads run while the GIL is released, and must not find a core that is
         # being freed.
-        cdef Core c = env.core
-        cdef VSCore *doomed_core
-        if c is not None and c.core:
-            doomed_core = c.core
-            c.core = NULL
-            if c.funcs:
+        if c is not None:
+            with cython.critical_section(c):
+                doomed_core = c.core
+                c.core = NULL
+            if doomed_core:
                 with nogil:
                     c.funcs.freeCore(doomed_core)
 
-        with env.lock:
+        # What these hold runs user code when it goes, which may use the module. So that comes last,
+        # with everything marked as gone.
+        contents = [held for held in (env.outputs, env.env_locals, env.active_exceptions) if held is not None]
+        with cython.critical_section(env):
             env.alive = False
-            if env.outputs is not None:
-                env.outputs.clear()
-                env.outputs = None
             env.core = None
+            env.outputs = None
+            env.env_locals = None
+            env.active_exceptions = None
             env.log = NULL
-            if env.env_locals is not None:
-                env.env_locals.clear()
-                env.env_locals = None
-            if env.active_exceptions is not None:
-                env.active_exceptions.clear()
-                env.active_exceptions = None
-            if env.known_nodes is not None:
-                env.known_nodes.clear()
-                env.known_nodes = None
-            if env.known_frames is not None:
-                env.known_frames.clear()
-                env.known_frames = None
+        with cython.critical_section(self):
+            self._known_environments.pop(id(env), None)
+
+        for held in contents:
+            held.clear()
 
     def unregister_policy(self):
         self.ensure_policy_matches()
-        with self._lock:
-            environments = list(self._known_environments)
-        for environment in environments:
+        for environment in self.known_environments():
             self.destroy_environment(environment)
         clear_policy(delay=False)
 
@@ -761,7 +799,7 @@ cdef bint _register_policy(object policy, bint raise_if_registered=True):
                 raise RuntimeError("There is already a policy registered.")
             return False
 
-        with _policy_mutex:
+        with cython.critical_section(_policy_slot):
             _policy = policy
             _policy_ready = False
         _registering_thread = get_ident()
@@ -771,14 +809,14 @@ cdef bint _register_policy(object policy, bint raise_if_registered=True):
     try:
         api = EnvironmentPolicyAPI.__new__(EnvironmentPolicyAPI)
         api._target_policy = weakref.ref(policy)
-        api._known_environments = weakref.WeakSet()
+        api._known_environments = {}
         policy.on_policy_registered(api)
         with _policy_cond:
             # The callback may have unregistered this policy again, or a new one may
             # already have taken its place, so only publish state that still belongs
             # to this registration.
             if _policy is policy:
-                with _policy_mutex:
+                with cython.critical_section(_policy_slot):
                     _policy_ready = True
             if _registering_thread == get_ident():
                 _registering_thread = None
@@ -788,14 +826,12 @@ cdef bint _register_policy(object policy, bint raise_if_registered=True):
         # environments the policy created before failing would be orphaned once the
         # slot is cleared, since every api call then fails ensure_policy_matches
         if api is not None and api._known_environments is not None:
-            with api._lock:
-                environments = list(api._known_environments)
-            for environment in environments:
+            for environment in api.known_environments():
                 with contextlib.suppress(Exception):
                     api.destroy_environment(environment)
         with _policy_cond:
             if _policy is policy:
-                with _policy_mutex:
+                with cython.critical_section(_policy_slot):
                     _policy = None
                     _policy_ready = False
             if _registering_thread == get_ident():
@@ -822,10 +858,9 @@ cdef get_policy():
     cdef StandaloneEnvironmentPolicy standalone_policy
 
     while True:
-        # Snapshot both fields under the leaf mutex: the reference is then acquired
-        # while the slot still owns one, and a concurrent clear_policy() can only
-        # send us to the locked path below, never hand back None or a freed policy.
-        with _policy_mutex:
+        # Both fields together: a concurrent clear_policy() can only send us to the locked
+        # path below, never hand back None or a freed policy.
+        with cython.critical_section(_policy_slot):
             policy = _policy
             ready = _policy_ready
         if ready and policy is not None:
@@ -855,7 +890,7 @@ cdef object clear_policy(delay=False):
     with _policy_cond:
         old_policy = _policy
         if not delay:
-            with _policy_mutex:
+            with cython.critical_section(_policy_slot):
                 _policy = None
                 _policy_ready = False
             _policy_cond.notify_all()
@@ -868,7 +903,7 @@ cdef object clear_policy(delay=False):
             # only retract the policy that was just cleared, another one may have been
             # registered while on_policy_cleared ran
             if _policy is old_policy:
-                with _policy_mutex:
+                with cython.critical_section(_policy_slot):
                     _policy = None
                     _policy_ready = False
             _policy_cond.notify_all()
@@ -898,10 +933,12 @@ def register_on_destroy(callback):
     if env is None:
         raise RuntimeError("No environment is currently activated.")
 
-    with env.lock:
-        if env.on_destroy is None:
-            raise ValueError("The environment is already being destroyed.")
-        env.on_destroy.append(callback)
+    with cython.critical_section(env):
+        callbacks = env.on_destroy
+        if callbacks is not None:
+            callbacks.append(callback)
+    if callbacks is None:
+        raise ValueError("The environment is already being destroyed.")
 
 
 def unregister_on_destroy(callback):
@@ -909,11 +946,12 @@ def unregister_on_destroy(callback):
     if env is None:
         raise RuntimeError("No environment is currently activated.")
 
-    with env.lock:
-        if env.on_destroy is None:
-            raise ValueError("The environment is already being destroyed.")
-
-        env.on_destroy.remove(callback)
+    with cython.critical_section(env):
+        callbacks = env.on_destroy
+        if callbacks is not None:
+            callbacks.remove(callback)
+    if callbacks is None:
+        raise ValueError("The environment is already being destroyed.")
 
 
 @cython.final
@@ -1012,32 +1050,31 @@ cdef class Environment(object):
 cdef class Local:
     cdef object __weakref__
 
+    cdef dict _values(self):
+        cdef EnvironmentData env = get_policy().get_current_environment()
+        if env is None:
+            raise RuntimeError("No environment is currently activated.")
+        with cython.critical_section(env):
+            env_locals = env.env_locals
+        if env_locals is None:
+            raise AttributeError("The current environment has already been destroyed.")
+        return env_locals.setdefault(self, {})
+
     def __getattr__(self, key):
         # protocol probes (copy, pickle, hasattr on dunders) expect AttributeError and
         # never denote stored values
         if key.startswith('__') and key.endswith('__'):
             raise AttributeError(key)
-        cdef EnvironmentData env = get_policy().get_current_environment()
-        if env is None:
-            raise RuntimeError("No environment is currently activated.")
-        values = env.env_locals.setdefault(self, {})
+        values = self._values()
         if key not in values:
             raise AttributeError(key)
         return values[key]
 
     def __setattr__(self, key, value):
-        cdef EnvironmentData env = get_policy().get_current_environment()
-        if env is None:
-            raise RuntimeError("No environment is currently activated.")
-        values = env.env_locals.setdefault(self, {})
-        values[key] = value
+        self._values()[key] = value
 
     def __delattr__(self, key):
-        cdef EnvironmentData env = get_policy().get_current_environment()
-        if env is None:
-            raise RuntimeError("No environment is currently activated.")
-        values = env.env_locals.setdefault(self, {})
-        values.pop(key)
+        self._values().pop(key)
 
 
 cdef Environment use_environment(EnvironmentData env):
@@ -1211,7 +1248,9 @@ cdef SynchronizedDict _get_output_dict(funcname="this function"):
     cdef EnvironmentData env = _env_current()
     if env is None:
         raise Error(f'Internal environment id not set. {funcname} called from a filter callback?')
-    cdef SynchronizedDict outputs = env.outputs
+    cdef SynchronizedDict outputs
+    with cython.critical_section(env):
+        outputs = env.outputs
     if outputs is None:
         raise Error(f'{funcname} called on an environment that has already been destroyed.')
     return outputs
@@ -1257,6 +1296,8 @@ cdef FuncData createFuncData(object func, VSCore *core, EnvironmentData env):
 cdef class Func(object):
     cdef const VSAPI *funcs
     cdef VSFunction *ref
+    # the one it was got from, None when that isn't known
+    cdef Core core
 
     def __init__(self):
         raise Error('Class cannot be instantiated directly')
@@ -1277,11 +1318,12 @@ cdef class Func(object):
         cdef const char *error
         cdef const VSAPI *funcs = self.funcs
         cdef VSFunction *ref = self.ref
+        cdef EnvironmentData env = self.core.environment() if self.core is not None else _env_current()
         vsapi = getVSAPIInternal()
         outm = funcs.createMap()
         inm = funcs.createMap()
         try:
-            dictToMap(kwargs, inm, NULL, vsapi)
+            dictToMap(kwargs, inm, NULL, vsapi, env)
             # released so a long running C side function does not stall every python
             # thread; a python backed one reacquires the gil itself
             with nogil:
@@ -1289,19 +1331,20 @@ cdef class Func(object):
             error = funcs.mapGetError(outm)
             if error:
                 msg_str = error.decode('utf-8', 'backslashreplace')
-                env = _env_current()
                 py_exc = env.retrieve_exception(msg_str) if env is not None else None
                 raise py_exc or Error(msg_str)
-            return mapToDict(outm, True)
+            return mapToDict(outm, True, self.core)
         finally:
             vsapi.freeMap(outm)
             vsapi.freeMap(inm)
 
-cdef Func createFuncPython(object func, VSCore *core, const VSAPI *funcs):
+# env is the environment it runs in, the current one when it isn't given
+cdef Func createFuncPython(object func, VSCore *core, const VSAPI *funcs, EnvironmentData env = None):
     cdef Func instance = Func.__new__(Func)
     instance.funcs = funcs
 
-    cdef EnvironmentData env = _env_current()
+    if env is None:
+        env = _env_current()
     if env is None:
         raise Error('Internal environment id not set. Did the environment die?')
     fdata = createFuncData(func, core, env)
@@ -1310,48 +1353,40 @@ cdef Func createFuncPython(object func, VSCore *core, const VSAPI *funcs):
     instance.ref = instance.funcs.createFunction(publicFunction, <void *>fdata, freeFunc, core)
     return instance
 
-cdef Func createFuncRef(VSFunction *ref, const VSAPI *funcs):
+cdef Func createFuncRef(VSFunction *ref, const VSAPI *funcs, Core core):
     cdef Func instance = Func.__new__(Func)
     instance.funcs = funcs
     instance.ref = ref
+    instance.core = core
     return instance
 
 
-cdef EnvironmentData _node_env(RawNode node, EnvironmentData current):
-    # The environment a node's frames and tunnelled exceptions belong to: the one it was
-    # created in, whose teardown invalidates it, or the current one for nodes created
-    # outside any environment, which is all that is known about them.
-    cdef EnvironmentData env = None
-    if node.owner_env is not None:
-        env = node.owner_env()
-        if env is None:
-            # gone, and if it was destroyed first then so is the node
-            node.ensure_valid()
-    return env if env is not None else current
+cdef EnvironmentData _caller_env():
+    # The current environment as far as a frame request is concerned. One that has been destroyed
+    # doesn't count, nothing waits for the request there any longer.
+    cdef EnvironmentData env = _env_current()
+    return env if env is not None and env.alive else None
 
 
-cdef object _admit_frame_request(EnvironmentData env, EnvironmentData current):
-    # Registers a frame request for environment teardown to wait on, and refuses it once
-    # teardown has claimed an environment. Both the node's environment and, when it is a
-    # different one, the caller's current environment track it: the first is the one
-    # whose destruction invalidates the node, the second the one the callback runs in.
-    cdef EnvironmentData e
-    envs = [env]
-    if current is not None and current is not env:
-        envs.append(current)
+cdef _admit_frame_request(EnvironmentData env, EnvironmentData caller_env):
+    # Makes environment teardown wait for a frame request, and refuses it once teardown has claimed
+    # an environment. Both the node's environment and, when it is a different one, the caller's
+    # track it: the first is the one whose destruction invalidates the node, the second the one the
+    # callback runs in.
+    cdef bint admitted = env is None or env.requests.enter()
+    if admitted and caller_env is not None and caller_env is not env and not caller_env.requests.enter():
+        admitted = False
+        if env is not None:
+            env.requests.leave()
+    if not admitted:
+        raise Error('The environment is being destroyed, no new frame requests can be started.')
 
-    fut = Future()
-    fut.set_running_or_notify_cancel()
-    for e in envs:
-        if e is None:
-            continue
-        with e.lock:
-            if e.active_futures is None:
-                # the other environment may already track it and must not wait forever
-                fut.set_result(None)
-                raise Error('The environment is being destroyed, no new frame requests can be started.')
-            e.active_futures.add(fut)
-    return fut
+
+cdef _end_frame_request(EnvironmentData env, EnvironmentData caller_env):
+    if env is not None:
+        env.requests.leave()
+    if caller_env is not None and caller_env is not env:
+        caller_env.requests.leave()
 
 
 cdef void writeAll(object fileobj, object data) except *:
@@ -1379,30 +1414,25 @@ cdef class CallbackData(object):
 
     cdef RawNode node
 
-    # the node's environment, where the frame is registered and tunnelled exceptions
-    # are looked up
+    # the node's environment, where tunnelled exceptions are looked up
     cdef EnvironmentData env
     # the caller's environment at request time, where the callback runs; None when
     # the request was made outside any environment
     cdef EnvironmentData caller_env
 
-    cdef object fut
-
-    def __init__(self, object node, EnvironmentData env, EnvironmentData caller_env, object callback):
+    def __init__(self, RawNode node not None, object callback):
         # Keeps the node alive during the call.
         self.node = node
 
         self.callback = callback
-        self.env = env
-        self.caller_env = caller_env
-        # tracked so environment teardown can wait for every outstanding request and not
-        # just the future returning form
-        self.fut = _admit_frame_request(env, caller_env)
+        self.env = node.core.environment()
+        self.caller_env = _caller_env()
+        # ended by frameDoneImpl
+        _admit_frame_request(self.env, self.caller_env)
 
 
 cdef createCallbackData(const VSAPI* funcs, RawNode node, object cb):
-    cdef EnvironmentData current = _env_current()
-    cbd = CallbackData(node, _node_env(node, current), current, cb)
+    cbd = CallbackData(node, cb)
     cbd.funcs = funcs
     return cbd
 
@@ -1431,12 +1461,12 @@ cdef FramePtr createFramePtr(const VSFrame *f, const VSAPI *funcs):
 
 
 cdef void _enter_frame_callback(EnvironmentData env, object ident) except *:
-    with env.lock:
+    with cython.critical_section(env):
         env.callback_depth[ident] = env.callback_depth.get(ident, 0) + 1
 
 
 cdef void _leave_frame_callback(EnvironmentData env, object ident) except *:
-    with env.lock:
+    with cython.critical_section(env):
         depth = env.callback_depth.get(ident, 1) - 1
         if depth > 0:
             env.callback_depth[ident] = depth
@@ -1444,19 +1474,17 @@ cdef void _leave_frame_callback(EnvironmentData env, object ident) except *:
             env.callback_depth.pop(ident, None)
 
 
-# The body is a separate gil-holding function purely so `with nogil` is usable inside it:
-# Cython refuses that within the `with gil` of a nogil function, and the alternative --
-# deferring the free to the nogil tail of the callback -- is skipped whenever anything in
-# here raises, since the callback is noexcept and jumps straight to its exit.
-cdef void frameDoneImpl(void *data, const VSFrame *f, int n, VSNode *node, const char *errormsg):
+# The body is a separate gil-holding function for the reason given at _call_log_handler, and so that
+# `with nogil` is usable inside it, which Cython refuses within the `with gil` of a nogil function.
+cdef void frameDoneImpl(void *data, const VSFrame *f, int n, VSNode *node, const char *errormsg) noexcept:
     result = error = None
     d = <CallbackData>data
     env = d.env
     caller_env = d.caller_env
-    # Both environments that admitted the request hold d.fut in their active_futures and
-    # would wait on it: the node's, and the caller's the callback runs in when that is a
-    # different one. Each has to know it is inside this callback for destroy_environment
-    # to defer instead of waiting for the very callback it was called from.
+    # Both environments that admitted the request would wait for its end: the node's, and the
+    # caller's the callback runs in when that is a different one. Each has to know it is inside
+    # this callback for destroy_environment to defer instead of waiting for the very callback it
+    # was called from.
     ident = get_ident()
     if env is not None:
         _enter_frame_callback(env, ident)
@@ -1465,7 +1493,7 @@ cdef void frameDoneImpl(void *data, const VSFrame *f, int n, VSNode *node, const
 
     try:
         try:
-            if d.node.node == NULL or d.node.core is None:
+            if d.node.node == NULL:
                 if f != NULL:
                     # Released for the reason RawFrame.close gives. Inline rather than deferred
                     # to the end of the call, where anything raising in the finally would skip it.
@@ -1479,7 +1507,7 @@ cdef void frameDoneImpl(void *data, const VSFrame *f, int n, VSNode *node, const
                 py_exc = d.env.retrieve_exception(error_str) if d.env is not None else None
                 error = py_exc or Error(error_str)
             else:
-                result = createConstFrame(f, d.funcs, d.node.core.core, d.env)
+                result = createConstFrame(f, d.funcs, d.node.core)
         except BaseException as e:
             # Whatever went wrong building the answer is the answer. The callback is the only
             # thing that settles get_frame_async's future and wakes frames(), so an exception
@@ -1497,7 +1525,7 @@ cdef void frameDoneImpl(void *data, const VSFrame *f, int n, VSNode *node, const
         except:
             traceback.print_exc()
     finally:
-        d.fut.set_result(None)
+        _end_frame_request(env, caller_env)
         if env is not None:
             _leave_frame_callback(env, ident)
         if caller_env is not None and caller_env is not env:
@@ -1526,8 +1554,8 @@ cdef int64_t rangeToIntFilter(object value, str key):
             value = Range.RANGE_FULL
     return int(value)
 
-# core and env are those the nodes and frames in the map belong to, the current ones when not given
-cdef object mapToDict(const VSMap *map, bint flatten, Core core = None, EnvironmentData env = None):
+# core is the one the nodes and frames in the map belong to, the current one when it isn't given
+cdef object mapToDict(const VSMap *map, bint flatten, Core core = None):
     cdef const VSAPI *funcs = getVSAPIInternal()
     cdef int numKeys = funcs.mapNumKeys(map)
     retdict = {}
@@ -1563,13 +1591,13 @@ cdef object mapToDict(const VSMap *map, bint flatten, Core core = None, Environm
                 # would never be released
                 if core is None:
                     core = _get_core()
-                newval = createNode(funcs.mapGetNode(map, retkey, y, NULL), funcs, core, env)
+                newval = createNode(funcs.mapGetNode(map, retkey, y, NULL), funcs, core)
             elif proptype == ptVideoFrame or proptype == ptAudioFrame:
                 if core is None:
                     core = _get_core()
-                newval = createConstFrame(funcs.mapGetFrame(map, retkey, y, NULL), funcs, core.core, env)
+                newval = createConstFrame(funcs.mapGetFrame(map, retkey, y, NULL), funcs, core)
             elif proptype == ptFunction:
-                newval = createFuncRef(funcs.mapGetFunction(map, retkey, y, NULL), funcs)
+                newval = createFuncRef(funcs.mapGetFunction(map, retkey, y, NULL), funcs, core)
 
             if y == 0:
                 vval = newval
@@ -1589,7 +1617,8 @@ cdef object mapToDict(const VSMap *map, bint flatten, Core core = None, Environm
     else:
         return retdict
 
-cdef void dictToMap(dict ndict, VSMap *inm, VSCore *core, const VSAPI *funcs) except *:
+# env is the environment that Python functions among the values run in, see createFuncPython
+cdef void dictToMap(dict ndict, VSMap *inm, VSCore *core, const VSAPI *funcs, EnvironmentData env = None) except *:
     for key in ndict:
         ckey = key.encode('utf-8')
         val = ndict[key]
@@ -1617,18 +1646,18 @@ cdef void dictToMap(dict ndict, VSMap *inm, VSCore *core, const VSAPI *funcs) ex
                 if funcs.mapSetData(inm, ckey, v, <int>len(v), dtBinary, 1) != 0:
                     raise Error('not all values are of the same type in ' + key)
             elif isinstance(v, RawNode):
-                (<RawNode>v).ensure_valid()
-                if funcs.mapSetNode(inm, ckey, (<RawNode>v).node, 1) != 0:
-                    raise Error('not all values are of the same type in ' + key)
+                with cython.critical_section(v):
+                    (<RawNode>v).ensure_valid()
+                    if funcs.mapSetNode(inm, ckey, (<RawNode>v).node, 1) != 0:
+                        raise Error('not all values are of the same type in ' + key)
             elif isinstance(v, RawFrame):
-                (<RawFrame>v)._ensure_open()
-                if funcs.mapSetFrame(inm, ckey, (<RawFrame>v).constf, 1) != 0:
+                if funcs.mapSetFrame(inm, ckey, (<RawFrame>v)._hold().f, 1) != 0:
                     raise Error('not all values are of the same type in ' + key)
             elif isinstance(v, Func):
                 if funcs.mapSetFunction(inm, ckey, (<Func>v).ref, 1) != 0:
                     raise Error('not all values are of the same type in ' + key)
             elif callable(v):
-                tf = createFuncPython(v, core, funcs)
+                tf = createFuncPython(v, core, funcs, env)
 
                 if funcs.mapSetFunction(inm, ckey, (<Func>tf).ref, 1) != 0:
                     raise Error('not all values are of the same type in ' + key)
@@ -1637,7 +1666,7 @@ cdef void dictToMap(dict ndict, VSMap *inm, VSCore *core, const VSAPI *funcs) ex
                 raise Error('argument ' + key + ' was passed an unsupported type (' + type(v).__name__ + ')')
 
 
-cdef void typedDictToMap(dict ndict, dict atypes, VSMap *inm, VSCore *core, const VSAPI *funcs, bint filterAllInts) except *:
+cdef void typedDictToMap(dict ndict, dict atypes, VSMap *inm, VSCore *core, const VSAPI *funcs, bint filterAllInts, EnvironmentData env) except *:
     for key in ndict:
         ckey = key.encode('utf-8')
         val = ndict[key]
@@ -1657,18 +1686,18 @@ cdef void typedDictToMap(dict ndict, dict atypes, VSMap *inm, VSCore *core, cons
 
         for v in val:
             if (atypes[key][:5] == 'vnode' and isinstance(v, VideoNode)) or (atypes[key][:5] == 'anode' and isinstance(v, AudioNode)):
-                (<RawNode>v).ensure_valid()
-                if funcs.mapSetNode(inm, ckey, (<RawNode>v).node, 1) != 0:
-                    raise Error('not all values are of the same type in ' + key)
+                with cython.critical_section(v):
+                    (<RawNode>v).ensure_valid()
+                    if funcs.mapSetNode(inm, ckey, (<RawNode>v).node, 1) != 0:
+                        raise Error('not all values are of the same type in ' + key)
             elif ((atypes[key][:6] == 'vframe') and isinstance(v, VideoFrame)) or (atypes[key][:6] == 'aframe' and isinstance(v, AudioFrame)):
-                (<RawFrame>v)._ensure_open()
-                if funcs.mapSetFrame(inm, ckey, (<RawFrame>v).constf, 1) != 0:
+                if funcs.mapSetFrame(inm, ckey, (<RawFrame>v)._hold().f, 1) != 0:
                     raise Error('not all values are of the same type in ' + key)
             elif atypes[key][:4] == 'func' and isinstance(v, Func):
                 if funcs.mapSetFunction(inm, ckey, (<Func>v).ref, 1) != 0:
                     raise Error('not all values are of the same type in ' + key)
             elif atypes[key][:4] == 'func' and callable(v):
-                tf = createFuncPython(v, core, funcs)
+                tf = createFuncPython(v, core, funcs, env)
                 if funcs.mapSetFunction(inm, ckey, tf.ref, 1) != 0:
                     raise Error('not all values are of the same type in ' + key)
             elif atypes[key][:3] == 'int':
@@ -1803,9 +1832,80 @@ cdef VideoFormat createVideoFormat(const VSVideoFormat *f, const VSAPI *funcs, V
     instance.id = funcs.queryVideoFormatID(instance.color_family, instance.sample_type, instance.bits_per_sample, instance.subsampling_w, instance.subsampling_h, core)
     return instance
 
+cdef bytes _stored_name(bytes name):
+    # Asked for the old name _ColorRange, mapNumElements and mapGetType look at _Range. Of the
+    # functions that get values only those for integers do.
+    return b'_Range' if name == b'_ColorRange' else name
+
+
+cdef list _frames_in_property(const VSMap *m, bytes name, const VSAPI *funcs):
+    # References to the frames a property holds. Whoever removes the property keeps them until after
+    # that, so that the frames are freed without the GIL, see RawFrame.close.
+    cdef bytes key = _stored_name(name)
+    cdef int t = funcs.mapGetType(m, key)
+    if t != ptVideoFrame and t != ptAudioFrame:
+        return []
+    return [createFramePtr(funcs.mapGetFrame(m, key, i, NULL), funcs) for i in range(funcs.mapNumElements(m, key))]
+
+
+cdef _convert_property(VSMap *new, str name, value, const VSAPI *funcs):
+    # Sets a property in a map of its own. Everything the caller controls runs in here: iterating
+    # what they passed, an int subclass' __int__, a str's encoding. Any of it can close the frame the
+    # property is for, and any value can be refused. So the frame's own map is only fetched and
+    # changed once this has succeeded and nothing user written is left to run.
+    cdef bytes b = name.encode('utf-8')
+    cdef int ret
+    val = value
+    if (name == '_ColorRange'):
+        warnings.warn('The _ColorRange frame property has been deprecated, use _Range instead', DeprecationWarning)
+        if isinstance(val, Range):
+            if val == Range.RANGE_FULL:
+                val = 0
+            elif val == Range.RANGE_LIMITED:
+                val = 1
+    if isinstance(val, (str, bytes, bytearray, RawNode, RawFrame, enum.Flag)):
+        val = [val]
+    else:
+        try:
+            iter(val)
+        except:
+            val = [val]
+        else:
+            # a generator is drained here rather than while the native map is held
+            val = list(val)
+
+    # the last one counts when the same property is set twice
+    funcs.mapDeleteKey(new, b)
+    for i, v in enumerate(val):
+        if isinstance(v, RawNode):
+            raise Error('Nodes cannot be stored in frame properties')
+        elif isinstance(v, RawFrame):
+            ret = funcs.mapSetFrame(new, b, (<RawFrame>v)._hold().f, 1)
+        elif isinstance(v, Func) or callable(v):
+            raise Error('Functions cannot be stored in frame properties')
+        elif isinstance(v, (int, enum.Flag)):
+            ret = funcs.mapSetInt(new, b, int(v), 1)
+        elif isinstance(v, float):
+            ret = funcs.mapSetFloat(new, b, float(v), 1)
+        elif isinstance(v, str):
+            data = v.encode('utf-8')
+            ret = funcs.mapSetData(new, b, data, <int>len(data), dtUtf8, 1)
+        elif isinstance(v, (bytes, bytearray)):
+            data = bytes(v)
+            ret = funcs.mapSetData(new, b, data, <int>len(data), dtBinary, 1)
+        else:
+            raise Error('Setter was passed an unsupported type (' + type(v).__name__ + ')')
+        if ret != 0:
+            # nothing is set at first, so only the name can make the first value fail
+            if i == 0:
+                raise Error(repr(name) + ' is not a valid property name, it must be a letter or underscore followed by letters, digits and underscores')
+            raise Error('Not all values are of the same type')
+
+
+# Other threads may use the properties of the same frame. Each access to them is therefore a critical
+# section of the frame without any Python code in it, which would let others run with a GIL as well.
 cdef class FrameProps(object):
     cdef RawFrame frame
-    cdef VSCore *core
     cdef const VSAPI *funcs
     cdef bint readonly
 
@@ -1813,66 +1913,65 @@ cdef class FrameProps(object):
         raise Error('Class cannot be instantiated directly')
 
     def __contains__(self, str name):
-        self.frame._ensure_open()
-        cdef const VSMap *m = self.funcs.getFramePropertiesRO(self.frame.constf)
+        cdef FramePtr held = self.frame._hold()
         cdef bytes b = name.encode('utf-8')
-        cdef int numelem = self.funcs.mapNumElements(m, b)
-        return numelem > 0
+        with cython.critical_section(self.frame):
+            return self.funcs.mapNumElements(self.funcs.getFramePropertiesRO(held.f), b) > 0
 
     def __getitem__(self, str name):
         if (name == '_ColorRange'):
             warnings.warn('The _ColorRange frame property has been deprecated, use _Range instead', DeprecationWarning)
-        self.frame._ensure_open()
-        cdef const VSMap *m = self.funcs.getFramePropertiesRO(self.frame.constf)
+        cdef FramePtr held = self.frame._hold()
+        cdef const VSMap *m
         cdef bytes b = name.encode('utf-8')
         cdef list ol = []
-        cdef int numelem = self.funcs.mapNumElements(m, b)
+        cdef int numelem
+        cdef int t
         cdef const int64_t *intArray
         cdef const double *floatArray
         cdef const char *data
-        if numelem < 0:
-            raise KeyError('No key named ' + name + ' exists')
-        cdef int t = self.funcs.mapGetType(m, b)
-        if t == ptInt:
-            if numelem > 0:
+        cdef int size
+        cdef bytes stored = _stored_name(b)
+        with cython.critical_section(self.frame):
+            m = self.funcs.getFramePropertiesRO(held.f)
+            numelem = self.funcs.mapNumElements(m, b)
+            t = self.funcs.mapGetType(m, b)
+            if t == ptInt and numelem > 0:
                 if name == '_ColorRange':
                     # mapGetIntArray's _ColorRange compatibility path can only serve the
                     # flipped value from static 0/1 storage, which clamps out-of-range
                     # values that are defined to pass through unchanged; the scalar getter
                     # flips by value and preserves them.
                     for i in range(numelem):
-                        ol.append(intToRangeFilter(self.funcs.mapGetInt(m, b, i, NULL), name))
+                        ol.append(self.funcs.mapGetInt(m, b, i, NULL))
                 else:
                     intArray = self.funcs.mapGetIntArray(m, b, NULL)
                     for i in range(numelem):
-                        ol.append(intToRangeFilter(intArray[i], name))
-        elif t == ptFloat:
-            if numelem > 0:
-                floatArray = self.funcs.mapGetFloatArray(m, b, NULL)
+                        ol.append(intArray[i])
+            elif t == ptFloat and numelem > 0:
+                floatArray = self.funcs.mapGetFloatArray(m, stored, NULL)
                 for i in range(numelem):
                     ol.append(floatArray[i])
-        elif t == ptData:
-            for i in range(numelem):
-                data = self.funcs.mapGetData(m, b, i, NULL)
-                aval = data[:self.funcs.mapGetDataSize(m, b, i, NULL)]
-                if self.funcs.mapGetDataTypeHint(m, b, i, NULL) == dtUtf8:
-                    try:
-                        aval = aval.decode('utf-8')
-                    except UnicodeDecodeError:
-                        pass  # not valid utf-8 despite the tag: bytes, as in mapToDict
-                ol.append(aval)
-        elif t == ptVideoNode or t == ptAudioNode:
-            core = _get_core()
-            for i in range(numelem):
-                ol.append(createNode(self.funcs.mapGetNode(m, b, i, NULL), self.funcs, core))
+            elif t == ptData:
+                for i in range(numelem):
+                    data = self.funcs.mapGetData(m, stored, i, NULL)
+                    size = self.funcs.mapGetDataSize(m, stored, i, NULL)
+                    aval = data[:size]
+                    if self.funcs.mapGetDataTypeHint(m, stored, i, NULL) == dtUtf8:
+                        try:
+                            aval = data[:size].decode('utf-8')
+                        except UnicodeDecodeError:
+                            pass  # not valid utf-8 despite the tag: bytes, as in mapToDict
+                    ol.append(aval)
+            else:
+                ol = _frames_in_property(m, b, self.funcs)
+
+        if numelem < 0:
+            raise KeyError('No key named ' + name + ' exists')
+        if t == ptInt and name in ('_Range', '_ColorRange'):
+            ol = [intToRangeFilter(value, name) for value in ol]
         elif t == ptVideoFrame or t == ptAudioFrame:
-            # other threads run while the values are wrapped
-            held = self.frame._hold()
-            for i in range(numelem):
-                ol.append(createConstFrame(self.funcs.mapGetFrame(m, b, i, NULL), self.funcs, self.core))
-        elif t == ptFunction:
-            for i in range(numelem):
-                ol.append(createFuncRef(self.funcs.mapGetFunction(m, b, i, NULL), self.funcs))
+            ol = [createConstFrame(self.funcs.addFrameRef((<FramePtr>frame).f), self.funcs, self.frame.core) for frame in ol]
 
         if len(ol) == 1:
             return ol[0]
@@ -1883,102 +1982,70 @@ cdef class FrameProps(object):
         self.frame._ensure_open()
         if self.readonly:
             raise Error('Cannot set properties of a read only object')
-        cdef VSMap *m = NULL
+        cdef VSMap *m
+        cdef FramePtr held
         cdef bytes b = name.encode('utf-8')
         cdef const VSAPI *funcs = self.funcs
-        cdef int ret
-        val = value
-        if (name == '_ColorRange'):
-            warnings.warn('The _ColorRange frame property has been deprecated, use _Range instead', DeprecationWarning)
-            if isinstance(val, Range):
-                if val == Range.RANGE_FULL:
-                    val = 0
-                elif val == Range.RANGE_LIMITED:
-                    val = 1
-        if isinstance(val, (str, bytes, bytearray, RawNode, RawFrame, enum.Flag)):
-            val = [val]
-        else:
-            try:
-                iter(val)
-            except:
-                val = [val]
-            else:
-                # a generator is drained here rather than while the native map is held
-                val = list(val)
-
-        # Everything the caller controls runs in this loop: iterating what they passed, an int
-        # subclass' __int__, a str's encoding. Any of it can close this frame, and the map
-        # pointer belongs to the frame, so it is fetched only once nothing user written is left
-        # to run. Converting first is what makes that possible. Frames are held for the same reason.
-        converted = []
-        for v in val:
-            if isinstance(v, RawNode):
-                raise Error('Nodes cannot be stored in frame properties')
-            elif isinstance(v, RawFrame):
-                converted.append(('frame', (<RawFrame>v)._hold()))
-            elif isinstance(v, Func) or callable(v):
-                raise Error('Functions cannot be stored in frame properties')
-            elif isinstance(v, (int, enum.Flag)):
-                converted.append(('int', int(v)))
-            elif isinstance(v, float):
-                converted.append(('float', float(v)))
-            elif isinstance(v, str):
-                converted.append(('utf8', v.encode('utf-8')))
-            elif isinstance(v, (bytes, bytearray)):
-                converted.append(('binary', bytes(v)))
-            else:
-                raise Error('Setter was passed an unsupported type (' + type(v).__name__ + ')')
-
-        self.__delitem__(name)
-        # checked again, since other threads ran while the old value was freed
-        self.frame._ensure_open()
-        m = self.funcs.getFramePropertiesRW(self.frame.f)
+        cdef VSMap *new = funcs.createMap()
         try:
-            for i, (kind, v) in enumerate(converted):
-                if kind == 'frame':
-                    ret = funcs.mapSetFrame(m, b, (<FramePtr>v).f, 1)
-                elif kind == 'int':
-                    ret = funcs.mapSetInt(m, b, v, 1)
-                elif kind == 'float':
-                    ret = funcs.mapSetFloat(m, b, v, 1)
-                elif kind == 'utf8':
-                    ret = funcs.mapSetData(m, b, v, <int>len(v), dtUtf8, 1)
-                else:
-                    ret = funcs.mapSetData(m, b, v, <int>len(v), dtBinary, 1)
-                if ret != 0:
-                    # the key was deleted above, so only the name can make the first value fail
-                    if i == 0:
-                        raise Error(repr(name) + ' is not a valid property name, it must be a letter or underscore followed by letters, digits and underscores')
-                    raise Error('Not all values are of the same type')
-        except Error:
-            self.__delitem__(name)
-            raise
+            _convert_property(new, name, value, funcs)
+            held = self.frame._hold()
+            with cython.critical_section(self.frame):
+                m = funcs.getFramePropertiesRW(<VSFrame *>held.f)
+                replaced = _frames_in_property(m, b, funcs)
+                funcs.mapDeleteKey(m, b)
+                funcs.copyMap(new, m)
+        finally:
+            funcs.freeMap(new)
+
+    cdef _replace_all(self, new_props):
+        # as __setitem__ does with one
+        if self.readonly:
+            raise Error('Cannot set properties of a read only object')
+        cdef VSMap *m
+        cdef FramePtr held
+        cdef const VSAPI *funcs = self.funcs
+        cdef VSMap *new = funcs.createMap()
+        cdef VSMap *replaced = funcs.createMap()
+        try:
+            for name, value in {**new_props}.items():
+                _convert_property(new, name, value, funcs)
+            held = self.frame._hold()
+            with cython.critical_section(self.frame):
+                m = funcs.getFramePropertiesRW(<VSFrame *>held.f)
+                funcs.copyMap(m, replaced)
+                funcs.clearMap(m)
+                funcs.copyMap(new, m)
+        finally:
+            with nogil:
+                funcs.freeMap(replaced)
+                funcs.freeMap(new)
 
     def __delitem__(self, str name):
-        self.frame._ensure_open()
+        cdef FramePtr held = self.frame._hold()
         if self.readonly:
             raise Error('Cannot delete properties of a read only object')
-        cdef VSMap *m = self.funcs.getFramePropertiesRW(self.frame.f)
+        cdef VSMap *m
         cdef bytes b = name.encode('utf-8')
-        cdef const char *key = b
-        # another thread may close the frame meanwhile
-        cdef const VSFrame *held = self.funcs.addFrameRef(self.frame.constf)
-        with nogil:
-            self.funcs.mapDeleteKey(m, key)
-            self.funcs.freeFrame(held)
+        with cython.critical_section(self.frame):
+            m = self.funcs.getFramePropertiesRW(<VSFrame *>held.f)
+            removed = _frames_in_property(m, b, self.funcs)
+            self.funcs.mapDeleteKey(m, b)
 
     def __iter__(self):
         # the keys are snapshotted: a caller may close the frame while iterating, and
         # the property map dies with it
-        self.frame._ensure_open()
-        cdef const VSMap *m = self.funcs.getFramePropertiesRO(self.frame.constf)
-        cdef int numkeys = self.funcs.mapNumKeys(m)
-        return iter([self.funcs.mapGetKey(m, i).decode('utf-8') for i in range(numkeys)])
+        cdef FramePtr held = self.frame._hold()
+        cdef const VSMap *m
+        with cython.critical_section(self.frame):
+            m = self.funcs.getFramePropertiesRO(held.f)
+            names = [self.funcs.mapGetKey(m, i).decode('utf-8') for i in range(self.funcs.mapNumKeys(m))]
+        return iter(names)
 
     def __len__(self):
-        self.frame._ensure_open()
-        cdef const VSMap *m = self.funcs.getFramePropertiesRO(self.frame.constf)
-        return self.funcs.mapNumKeys(m)
+        cdef FramePtr held = self.frame._hold()
+        with cython.critical_section(self.frame):
+            return self.funcs.mapNumKeys(self.funcs.getFramePropertiesRO(held.f))
 
     def __setattr__(self, str name, value):
         self[name] = value
@@ -2003,14 +2070,21 @@ cdef class FrameProps(object):
 
     def get(self, key, /, default=None):
         if key in self:
-            return self[key]
+            try:
+                return self[key]
+            except KeyError:
+                # another thread has just removed it, which takes a build without a GIL
+                pass
         return default
 
     def pop(self, key, /, default=_EMPTY):
         if key in self:
-            value = self[key]
-            del self[key]
-            return value
+            try:
+                value = self[key]
+                del self[key]
+                return value
+            except KeyError:
+                pass
 
         # The is-operator is required to ensure that
         # we have actually passed the _EMPTY list instead any other list with length zero.
@@ -2020,22 +2094,25 @@ cdef class FrameProps(object):
         return default
 
     def popitem(self):
-        if len(self) <= 0:
-            raise KeyError
-        key = next(iter(self.keys()))
-        return (key, self.pop(key))
+        for key in self:
+            try:
+                return (key, self.pop(key))
+            except KeyError:
+                # another thread has taken this one
+                pass
+        raise KeyError
 
     def clear(self):
-        for _ in range(len(self)):
-            self.popitem()
+        self.frame._ensure_open()
+        if self.readonly:
+            raise Error('Cannot delete properties of a read only object')
+        self._replace_all({})
 
     def update(self, *args, **kwargs):
-        # This code converts the positional argument into a dict which we then can update
-        # with the kwargs.
+        # This code converts the positional argument into a dict of our own which we then can
+        # update with the kwargs.
         if 0 < len(args) < 2:
-            args = args[0]
-            if not isinstance(args, dict):
-                args = dict(args)
+            args = dict(args[0])
         elif len(args) > 1:
             raise TypeError("update takes 1 positional argument but %d was given" % len(args))
         else:
@@ -2049,7 +2126,7 @@ cdef class FrameProps(object):
     def setdefault(self, key, default=0, /):
         if key not in self:
             self[key] = default
-        return self[key]
+        return self.get(key, default)
 
     def copy(self):
         # We can't copy VideoFrames directly, so we're just gonna return a real dictionary.
@@ -2072,7 +2149,6 @@ cdef FrameProps createFrameProps(RawFrame f):
     cdef FrameProps instance = FrameProps.__new__(FrameProps)
     instance.frame = f
     instance.funcs = f.funcs
-    instance.core = f.core
     instance.readonly = f.readonly
     return instance
 
@@ -2104,10 +2180,15 @@ class ChannelLayout(int):
             f'\tLayout: {layout}\n'
         )
 
+@cython.no_gc_clear
 cdef class RawFrame(object):
-    cdef const VSFrame *constf
+    # The reference to the frame, None once closed. Other threads may close the frame at any time,
+    # also by destroying the environment, so everything that uses it gets this from _hold and keeps
+    # it meanwhile. The frame is freed when nothing has it any longer.
+    cdef FramePtr ptr
     cdef VSFrame *f
-    cdef VSCore *core
+    # the one it was made with, whose environment closes it
+    cdef Core core
     cdef const VSAPI *funcs
     cdef unsigned flags
 
@@ -2116,52 +2197,49 @@ cdef class RawFrame(object):
     def __init__(self):
         raise Error('Class cannot be instantiated directly')
 
-    def __dealloc__(self):
-        cdef const VSFrame *f = self.constf
-        cdef const VSAPI *funcs = self.funcs
-        if funcs:
-            # See close(); nothing else can reach the object at dealloc.
-            with nogil:
-                funcs.freeFrame(f)
-
     def copy(self):
         raise NotImplementedError
 
+    @cython.critical_section
+    cdef VSFrame *_copy(self) except NULL:
+        # needs the core as well, which teardown frees after it has closed every frame
+        self._ensure_open()
+        cdef VSFrame *f = self.funcs.copyFrame(self.ptr.f, self.core.core)
+        cdef int plane
+        # The two share their planes until one is written to. Those handed out for writing get no
+        # further copy-on-write, see _frame.getdata, so the copy needs its own of them right away.
+        if self.flags & 1:
+            for plane in range(3):
+                if not self.flags & (2 << plane):
+                    self.funcs.getWritePtr(f, plane)
+        return f
+
     @property
     def closed(self):
-        return self.constf == NULL
+        return self.ptr is None
 
     cdef _ensure_open(self):
-        if self.constf == NULL:
+        if self.ptr is None:
             raise RuntimeError("The Frame has already been released.")
 
+    @cython.critical_section
     cdef FramePtr _hold(self):
-        # A reference of its own, for using what the frame holds while other threads can run: they
-        # may close it, or destroy the environment, which closes all of its frames.
         self._ensure_open()
-        return createFramePtr(self.funcs.addFrameRef(self.constf), self.funcs)
+        return self.ptr
 
     def close(self):
-        # The handle is detached before anything else, so a second close -- or the environment
-        # teardown walking the same frame -- finds it already gone rather than freeing it
-        # twice. That mattered less while the GIL covered the whole method; it does not now.
-        cdef const VSFrame *f
-        cdef const VSAPI *funcs
-        if self.closed:
-            return
-
-        f = self.constf
-        funcs = self.funcs
-        self.constf = NULL
-        if funcs:
-            # Freeing a GPU resident frame destroys its planes, which returns their regions
-            # through the allocator's mutex, and GPU work holds that mutex across driver calls,
-            # so the free can wait. Every freeFrame in this file releases the GIL rather than
-            # stall the other Python threads meanwhile. It no longer guards against a deadlock:
-            # that needed a log call under the mutex, and the Vulkan validation messages that
-            # were one go to stderr now.
-            with nogil:
-                funcs.freeFrame(f)
+        # The frame is let go on return, once it is marked as closed, since other threads run while
+        # it is freed.
+        # Freeing a GPU resident frame destroys its planes, which returns their regions
+        # through the allocator's mutex, and GPU work holds that mutex across driver calls,
+        # so the free can wait. Every freeFrame in this file releases the GIL rather than
+        # stall the other Python threads meanwhile. It no longer guards against a deadlock:
+        # that needed a log call under the mutex, and the Vulkan validation messages that
+        # were one go to stderr now.
+        cdef FramePtr held
+        with cython.critical_section(self):
+            held = self.ptr
+            self.ptr = None
 
     def __getitem__(self, index):
         raise NotImplementedError
@@ -2182,42 +2260,46 @@ cdef class RawFrame(object):
 
     @props.setter
     def props(self, new_props):
-        p = self.props
-        p.clear()
-        p.update(**new_props)
+        self._ensure_open()
+        createFrameProps(self)._replace_all(new_props)
 
     @property
     def gpu_resident(self):
-        self._ensure_open()
-        return bool(self.funcs.getFrameResidency(self.constf) == nrGPU)
+        return bool(self.funcs.getFrameResidency(self._hold().f) == nrGPU)
 
-    cdef _ensure_cpu(self):
+    cdef FramePtr _hold_cpu(self):
         # The core's CPU accessors return NULL for a GPU frame; from python that has to
         # be an exception instead.
-        if self.funcs.getFrameResidency(self.constf) == nrGPU:
+        cdef FramePtr held = self._hold()
+        if self.funcs.getFrameResidency(held.f) == nrGPU:
             raise Error('The frame is GPU resident and its pixel data cannot be accessed directly, pass the clip through std.GPUDownload first')
+        return held
 
     def get_write_ptr(self, int plane):
-        self._ensure_open()
-        self._ensure_cpu()
+        cdef FramePtr held = self._hold_cpu()
         if self.f == NULL:
             raise Error('Can only obtain write pointer for writable frames')
-        cdef const uint8_t *d = self.funcs.getWritePtr(self.f, plane)
+        cdef const uint8_t *d
+        with cython.critical_section(self):
+            d = self.funcs.getWritePtr(<VSFrame *>held.f, plane)
+            if d != NULL:
+                # notes that the plane has been handed out for writing, which _copy has to know
+                _frame.getdata(<VSFrame *>held.f, plane, &self.flags, self.funcs)
         if d == NULL:
             raise IndexError('Specified plane index out of range')
         return ctypes.c_void_p(<uintptr_t>d)
 
     def get_read_ptr(self, int plane):
-        self._ensure_open()
-        self._ensure_cpu()
-        cdef const uint8_t *d = self.funcs.getReadPtr(self.constf, plane)
+        cdef FramePtr held = self._hold_cpu()
+        cdef const uint8_t *d
+        with cython.critical_section(self):
+            d = self.funcs.getReadPtr(held.f, plane)
         if d == NULL:
             raise IndexError('Specified plane index out of range')
         return ctypes.c_void_p(<uintptr_t>d)
 
     def get_stride(self, int plane):
-        self._ensure_open()
-        cdef ptrdiff_t stride = self.funcs.getStride(self.constf, plane)
+        cdef ptrdiff_t stride = self.funcs.getStride(self._hold().f, plane)
         if stride == 0:
             raise IndexError('Specified plane index out of range')
         return stride
@@ -2225,6 +2307,10 @@ cdef class RawFrame(object):
     @property
     def readonly(self):
         return not self.flags & 1
+
+    def __dealloc__(self):
+        if self.core is not None:
+            self.core.unregister(<uintptr_t><void *>self)
 
 
 cdef class VideoFrame(RawFrame):
@@ -2236,30 +2322,30 @@ cdef class VideoFrame(RawFrame):
         raise Error('Class cannot be instantiated directly')
 
     def copy(self):
-        self._ensure_open()
-        return createVideoFrame(self.funcs.copyFrame(self.constf, self.core), self.funcs, self.core)
+        return createVideoFrame(self._copy(), self.funcs, self.core)
 
     def readchunks(self):
-        self._ensure_open()
-        self._ensure_cpu()
+        cdef FramePtr held = self._hold_cpu()
 
         lib = self.funcs
-        frame = <VSFrame*> self.constf
+        frame = <VSFrame*> held.f
         format = lib.getVideoFrameFormat(frame)
 
-        # reuse the same _2dview for each plane; the views need to hold their own frame
+        # reuse the same _2dview for each plane; the views need to hold the frame
         # reference so the data stays valid even after close()
         view = _video.allocinfo(format)
-        view.base.obj = createFramePtr(lib.addFrameRef(self.constf), lib)
+        view.base.obj = held
         view.base.readonly = not self.flags & 1
 
         for plane in range(format.numPlanes):
             if lib.getStride(frame, plane) == lib.getFrameWidth(frame, plane) * format.bytesPerSample:
-                _video.fillinfo(&view.base, frame, plane, &self.flags, lib)
+                with cython.critical_section(self):
+                    _video.fillinfo(&view.base, frame, plane, &self.flags, lib)
                 yield PyMemoryView_FromObject(view)
             else:
                 for row in range(lib.getFrameHeight(frame, plane)):
-                    _video.filllineinfo(&view.base, frame, plane, row, &self.flags, lib)
+                    with cython.critical_section(self):
+                        _video.filllineinfo(&view.base, frame, plane, row, &self.flags, lib)
                     yield PyMemoryView_FromObject(view)
 
     def __getitem__(self, index):
@@ -2270,10 +2356,9 @@ cdef class VideoFrame(RawFrame):
                             % (type(index).__name__,))
 
         # only now, since an __index__ written in python may have closed the frame
-        self._ensure_open()
-        self._ensure_cpu()
+        cdef FramePtr held = self._hold_cpu()
         lib = self.funcs
-        frame = <VSFrame*> self.constf
+        frame = <VSFrame*> held.f
         format = lib.getVideoFrameFormat(frame)
 
         if index < 0:
@@ -2282,17 +2367,17 @@ cdef class VideoFrame(RawFrame):
             raise IndexError("index out of range")
 
         data = _video.allocinfo(format)
-        data.base.obj = createFramePtr(self.funcs.addFrameRef(self.constf), self.funcs)
+        data.base.obj = held
         data.base.readonly = not self.flags & 1
 
-        _video.fillinfo(&data.base, frame, index, &self.flags, lib)
+        with cython.critical_section(self):
+            _video.fillinfo(&data.base, frame, index, &self.flags, lib)
 
         return PyMemoryView_FromObject(data)
 
     def __len__(self):
-        self._ensure_open()
-        lib = self.funcs
-        return lib.getVideoFrameFormat(self.constf).numPlanes
+        cdef FramePtr held = self._hold()
+        return self.funcs.getVideoFrameFormat(held.f).numPlanes
 
     def __repr__(self):
         d = 'dynamic'
@@ -2316,41 +2401,31 @@ cdef class VideoFrame(RawFrame):
         )
 
 
-cdef VideoFrame createConstVideoFrame(const VSFrame *constf, const VSAPI *funcs, VSCore *core, EnvironmentData env = None):
+cdef VideoFrame createConstVideoFrame(const VSFrame *constf, const VSAPI *funcs, Core core):
     cdef VideoFrame instance = VideoFrame.__new__(VideoFrame)
-    if env is None:
-        env = _env_current()
-    instance.constf = constf
+    instance.ptr = createFramePtr(constf, funcs)
     instance.f = NULL
     instance.funcs = funcs
     instance.core = core
     instance.flags = 0
-    instance.format = createVideoFormat(funcs.getVideoFrameFormat(constf), funcs, core)
+    instance.format = createVideoFormat(funcs.getVideoFrameFormat(constf), funcs, core.core)
     instance.width = funcs.getFrameWidth(constf, 0)
     instance.height = funcs.getFrameHeight(constf, 0)
-    if env is not None:
-        with env.lock:
-            if env.known_frames is not None:
-                env.known_frames.add(instance)
+    core.register(instance)
     return instance
 
 
-cdef VideoFrame createVideoFrame(VSFrame *f, const VSAPI *funcs, VSCore *core):
-    cdef:
-        VideoFrame instance = VideoFrame.__new__(VideoFrame)
-        EnvironmentData env = _env_current()
-    instance.constf = f
+cdef VideoFrame createVideoFrame(VSFrame *f, const VSAPI *funcs, Core core):
+    cdef VideoFrame instance = VideoFrame.__new__(VideoFrame)
+    instance.ptr = createFramePtr(f, funcs)
     instance.f = f
     instance.funcs = funcs
     instance.core = core
     instance.flags = -1
-    instance.format = createVideoFormat(funcs.getVideoFrameFormat(f), funcs, core)
+    instance.format = createVideoFormat(funcs.getVideoFrameFormat(f), funcs, core.core)
     instance.width = funcs.getFrameWidth(f, 0)
     instance.height = funcs.getFrameHeight(f, 0)
-    if env is not None:
-        with env.lock:
-            if env.known_frames is not None:
-                env.known_frames.add(instance)
+    core.register(instance)
     return instance
 
 
@@ -2358,6 +2433,7 @@ cdef VideoFrame createVideoFrame(VSFrame *f, const VSAPI *funcs, VSCore *core):
 @cython.internal
 cdef class _frame:
 
+    # called in a critical section of the frame that the flags belong to
     @staticmethod
     cdef void* getdata(VSFrame* frame, int index, unsigned* flags, const VSAPI* lib) noexcept nogil:
         cdef:
@@ -2465,21 +2541,21 @@ cdef class AudioFrame(RawFrame):
         raise Error('Class cannot be instantiated directly')
 
     def copy(self):
-        self._ensure_open()
-        return createAudioFrame(self.funcs.copyFrame(self.constf, self.core), self.funcs, self.core)
+        return createAudioFrame(self._copy(), self.funcs, self.core)
 
     @property
     def channels(self):
         return ChannelLayout(self.channel_layout)
 
     def __getitem__(self, index):
+        cdef FramePtr held
         if PyIndex_Check(index):
             index = PyNumber_Index(index)
 
             # after the index for the reason VideoFrame gives
-            self._ensure_open()
+            held = self._hold()
             lib = self.funcs
-            frame = <VSFrame*> self.constf
+            frame = <VSFrame*> held.f
             format = lib.getAudioFrameFormat(frame)
 
             if index < 0:
@@ -2488,10 +2564,11 @@ cdef class AudioFrame(RawFrame):
                 raise IndexError("index out of range")
 
             data = _audio.allocinfo(format)
-            data.base.obj = createFramePtr(self.funcs.addFrameRef(self.constf), self.funcs)
+            data.base.obj = held
             data.base.readonly = not self.flags & 1
 
-            _audio.fillinfo(&data.base, frame, index, &self.flags, lib)
+            with cython.critical_section(self):
+                _audio.fillinfo(&data.base, frame, index, &self.flags, lib)
 
             return PyMemoryView_FromObject(data)
         else:
@@ -2499,9 +2576,8 @@ cdef class AudioFrame(RawFrame):
                             % (type(index).__name__,))
 
     def __len__(self):
-        self._ensure_open()
-        lib = self.funcs
-        return lib.getAudioFrameFormat(self.constf).numChannels
+        cdef FramePtr held = self._hold()
+        return self.funcs.getAudioFrameFormat(held.f).numChannels
 
     def __repr__(self):
         return _construct_repr(
@@ -2526,13 +2602,11 @@ cdef class AudioFrame(RawFrame):
         )
 
 
-cdef AudioFrame createConstAudioFrame(const VSFrame *constf, const VSAPI *funcs, VSCore *core, EnvironmentData env = None):
+cdef AudioFrame createConstAudioFrame(const VSFrame *constf, const VSAPI *funcs, Core core):
     cdef:
         AudioFrame instance = AudioFrame.__new__(AudioFrame)
         const VSAudioFormat *format = funcs.getAudioFrameFormat(constf)
-    if env is None:
-        env = _env_current()
-    instance.constf = constf
+    instance.ptr = createFramePtr(constf, funcs)
     instance.f = NULL
     instance.funcs = funcs
     instance.core = core
@@ -2542,19 +2616,15 @@ cdef AudioFrame createConstAudioFrame(const VSFrame *constf, const VSAPI *funcs,
     instance.bytes_per_sample = format.bytesPerSample
     instance.channel_layout = format.channelLayout
     instance.num_channels = format.numChannels
-    if env is not None:
-        with env.lock:
-            if env.known_frames is not None:
-                env.known_frames.add(instance)
+    core.register(instance)
     return instance
 
 
-cdef AudioFrame createAudioFrame(VSFrame *f, const VSAPI *funcs, VSCore *core):
+cdef AudioFrame createAudioFrame(VSFrame *f, const VSAPI *funcs, Core core):
     cdef:
         AudioFrame instance = AudioFrame.__new__(AudioFrame)
         const VSAudioFormat *format = funcs.getAudioFrameFormat(f)
-        EnvironmentData env = _env_current()
-    instance.constf = f
+    instance.ptr = createFramePtr(f, funcs)
     instance.f = f
     instance.funcs = funcs
     instance.core = core
@@ -2564,10 +2634,7 @@ cdef AudioFrame createAudioFrame(VSFrame *f, const VSAPI *funcs, VSCore *core):
     instance.bytes_per_sample = format.bytesPerSample
     instance.channel_layout = format.channelLayout
     instance.num_channels = format.numChannels
-    if env is not None:
-        with env.lock:
-            if env.known_frames is not None:
-                env.known_frames.add(instance)
+    core.register(instance)
     return instance
 
 
@@ -2653,13 +2720,210 @@ cdef class HandleFuture:
             self.fut.set_result(result)
 
 
+@cython.final
+@cython.internal
+cdef class _FrameRequest:
+    # passed to get_frame_async for a frame of an iteration
+    cdef _FrameRequests requests
+    cdef int n
+
+    def __call__(self, frame, error):
+        self.requests.finished(self.n, frame, error)
+
+
+@cython.final
+@cython.internal
+@cython.no_gc_clear
+cdef class _FrameRequests:
+    """The frames that an iteration has requested and not handed out yet. The requests that are
+    running keep it alive, and as it doesn't know the iterator that can go at any time."""
+    cdef RawNode node
+    # how many requests may run at a time, and how many frames there may be along with those
+    cdef int prefetch
+    cdef int backlog
+    # the frames that are handed out and requested next, and the one the iteration ends before
+    cdef int next_frame
+    cdef int next_request
+    cdef int end
+    cdef int running
+    cdef bint requesting
+    # by frame number, (frame, None) or (None, error)
+    cdef dict done
+    # locked locks, which are unlocked when something changes
+    cdef list waiting
+
+    cdef object _waiter(self):
+        # got before looking at what to wait for, so that no change is missed
+        waiter = Lock()
+        waiter.acquire()
+        with cython.critical_section(self):
+            self.waiting.append(waiter)
+        return waiter
+
+    cdef refill(self):
+        # Requests as many frames as there may be. Only one thread at a time does, so that they are
+        # requested in order. It looks again after each, and so sees what others change meanwhile.
+        cdef int n
+        with cython.critical_section(self):
+            if self.requesting:
+                return
+            self.requesting = True
+        while True:
+            with cython.critical_section(self):
+                if self.next_request >= self.end or self.running >= self.prefetch or self.running + len(self.done) >= self.backlog:
+                    self.requesting = False
+                    return
+                n = self.next_request
+                self.next_request += 1
+                self.running += 1
+            request = _FrameRequest.__new__(_FrameRequest)
+            (<_FrameRequest>request).requests = self
+            (<_FrameRequest>request).n = n
+            try:
+                self.node.get_frame_async(n, request)
+            except BaseException as e:
+                # comes up after the frames before it, where an error of the frame itself would
+                self.finished(n, None, e)
+
+    cdef finished(self, int n, frame, error):
+        with cython.critical_section(self):
+            self.running -= 1
+            if n < self.end:
+                self.done[n] = (frame, error)
+                if error is not None:
+                    self.end = n + 1
+            waiting = self.waiting
+            self.waiting = []
+        for waiter in waiting:
+            waiter.release()
+        self.refill()
+
+    cdef tuple take(self):
+        # waits for the next one, None when there are no more
+        cdef tuple result
+        while True:
+            waiter = self._waiter()
+            with cython.critical_section(self):
+                if self.next_frame >= self.end:
+                    return None
+                result = self.done.pop(self.next_frame, None)
+                if result is not None:
+                    self.next_frame += 1
+            self.refill()
+            if result is not None:
+                return result
+            waiter.acquire()
+
+    cdef stop(self):
+        # no more are requested, and nobody takes those that are done or still come
+        with cython.critical_section(self):
+            self.end = 0
+            done = self.done
+            self.done = {}
+            waiting = self.waiting
+            self.waiting = []
+        for waiter in waiting:
+            waiter.release()
+
+    cdef wait(self):
+        # until no request is running
+        while True:
+            waiter = self._waiter()
+            if self.running == 0:
+                return
+            waiter.acquire()
+
+
+# What frames() returns. A generator would not do, as its cleanup is the same whether it is closed,
+# which waits for the requests that are running, or garbage collected. That may happen anywhere, also
+# in a frame callback, which holds up the delivery of all other frames, and so must not wait.
+@cython.final
+@cython.internal
+@cython.no_gc_clear
+@cython.auto_pickle(False)  # a copy would share the requests, and end them
+cdef class _FrameIterator:
+    # None at the end of the iteration
+    cdef _FrameRequests requests
+    # the frame to close at the next step
+    cdef RawFrame previous
+    cdef bint close_frames
+    cdef bint collect_garbage
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        cdef _FrameRequests requests
+        with cython.critical_section(self):
+            requests = self.requests
+        if requests is None:
+            raise StopIteration
+        self._close_previous()
+        try:
+            result = requests.take()
+            if result is None:
+                raise StopIteration
+            frame, error = result
+            if error is not None:
+                raise error
+        except BaseException:
+            # that was the end, whatever it is
+            self.close()
+            raise
+        if self.close_frames:
+            with cython.critical_section(self):
+                self.previous = frame
+        return frame
+
+    def close(self):
+        """Ends the iteration. No more frames are requested, and none is being made any longer when
+        it returns."""
+        cdef _FrameRequests requests
+        with cython.critical_section(self):
+            requests = self.requests
+            self.requests = None
+        if requests is None:
+            return
+        self._close_previous()
+        requests.stop()
+        requests.wait()
+        if self.collect_garbage:
+            gc.collect()
+
+    cdef _close_previous(self):
+        cdef RawFrame previous
+        with cython.critical_section(self):
+            previous = self.previous
+            self.previous = None
+        if previous is not None:
+            previous.close()
+
+    def __dealloc__(self):
+        if self.requests is not None:
+            self.requests.stop()
+
+
+cdef _FrameIterator createFrameIterator(RawNode node, int prefetch, int backlog, bint close, bint collect_garbage):
+    cdef _FrameRequests requests = _FrameRequests.__new__(_FrameRequests)
+    requests.node = node
+    requests.prefetch = prefetch
+    requests.backlog = backlog
+    requests.end = node.num_frames
+    requests.done = {}
+    requests.waiting = []
+    cdef _FrameIterator instance = _FrameIterator.__new__(_FrameIterator)
+    instance.requests = requests
+    instance.close_frames = close
+    instance.collect_garbage = collect_garbage
+    return instance
+
+
+@cython.no_gc_clear
 cdef class RawNode(object):
     cdef VSNode *node
     cdef const VSAPI *funcs
+    # the one it was made with, whose environment invalidates it
     cdef Core core
-    # weak reference to the environment the node was created in, the one whose teardown
-    # invalidates it; None for nodes created outside any environment
-    cdef object owner_env
 
     cdef object __weakref__
 
@@ -2674,10 +2938,10 @@ cdef class RawNode(object):
         cdef char *ep = errorMsg
         cdef const VSFrame *f
         self.ensure_valid_frame_number(n)
-        cdef EnvironmentData current = _env_current()
-        cdef EnvironmentData env = _node_env(self, current)
+        cdef EnvironmentData env = self.core.environment()
+        cdef EnvironmentData caller_env = _caller_env()
 
-        fut = _admit_frame_request(env, current)
+        _admit_frame_request(env, caller_env)
         try:
             with nogil:
                 f = self.funcs.getFrame(n, self.node, errorMsg, 4096)
@@ -2690,16 +2954,19 @@ cdef class RawNode(object):
                 else:
                     raise Error('Internal error - no error given')
             else:
-                return createConstFrame(f, self.funcs, self.core.core, env)
+                return createConstFrame(f, self.funcs, self.core)
         finally:
-            # resolved only once the wrapper exists: teardown waits on this future before
-            # it invalidates the node and frees the core the wrapper is built from
-            fut.set_result(None)
+            # only once the wrapper exists: teardown waits for this before it invalidates the
+            # node and frees the core the wrapper is built from
+            _end_frame_request(env, caller_env)
 
     def set_output(self, int index = 0):
         raise NotImplementedError
 
     cdef ensure_valid(self):
+        # Only true until other threads can run, which they always can without a GIL. What goes on
+        # to use the node has to be a critical section for those builds, as taking the node away is.
+        # When others can run with a GIL as well it needs a _CoreCall.
         if self.node == NULL:
             raise Error(f"Use of invalidated {self.__class__.__name__} (the environment has been destroyed).")
 
@@ -2727,137 +2994,10 @@ cdef class RawNode(object):
             prefetch = self.core.num_threads
         if backlog is None or backlog < 0:
             backlog = prefetch * 3
-        backlog = max(backlog, prefetch)
-
-        cdef int next_frame_idx = 0
-        cdef int total_frames = self.num_frames
-        get_frame_async = self.get_frame_async
-
-        finished = False
-        running = 0
-        refilling = False
-        error = None
-        cond = Condition()
-        reorder = {}
-
-        def _request_next():
-            nonlocal finished, running, error, next_frame_idx
-
-            # Must be called with lock held.
-            if finished:
-                return
-            if next_frame_idx >= total_frames:
-                finished = True
-                return
-
-            cdef int idx = next_frame_idx
-            next_frame_idx += 1
-
-            handle = HandleFuture()
-            try:
-                get_frame_async(idx, handle)
-            except BaseException as e:
-                # surfaced by the consumer, after the frames requested before it; raised
-                # here it would only be logged when this runs from a done callback
-                error = e
-                finished = True
-                cond.notify_all()
-                return
-
-            fut = handle.fut
-            reorder[idx] = fut
-            running += 1
-
-            fut.add_done_callback(_finished)
-
-        def _finished(f):
-            nonlocal finished, running
-
-            with cond:
-                running -= 1
-
-                if finished:
-                    cond.notify_all()
-                    return
-
-                if f.cancelled() or f.exception() is not None:
-                    finished = True
-                    cond.notify_all()
-                    return
-
-                if not refilling:
-                    _refill()
-                cond.notify_all()
-
-        def _refill():
-            # Must be called with lock held.
-            nonlocal refilling
-            if finished or refilling:
-                return
-
-            refilling = True
-            try:
-                # Two rules: 1. Don't exceed the concurrency barrier.
-                #            2. Don't exceed unused-frames-backlog
-                while (not finished) and (running < prefetch) and len(reorder) < backlog:
-                    _request_next()
-            finally:
-                refilling = False
-
-        with cond:
-            _refill()
-
-        def has_next_or_done():
-            return sidx in reorder or (finished and not reorder)
-
-        sidx = 0
-
-        try:
-            while True:
-                with cond:
-                    cond.wait_for(has_next_or_done)
-
-                    if finished and not reorder:
-                        if error is not None:
-                            raise error
-                        break
-
-                    # Get next requested frame
-                    fut = reorder.get(sidx, None)
-
-                if fut is None:
-                    continue
-
-                result = fut.result()
-
-                with cond:
-                    reorder.pop(sidx, None)
-                    _refill()
-                    cond.notify_all()
-
-                sidx += 1
-
-                try:
-                    yield result
-                finally:
-                    if close:
-                        result.close()
-        finally:
-            with cond:
-                finished = True
-                remaining = list(reorder.values())
-                reorder.clear()
-                cond.notify_all()
-
-            for fut in remaining:
-                if fut.cancelled() or fut.exception() is not None:
-                    continue
-
-                with contextlib.suppress(BaseException):
-                    fut.result().close()
-
-            if collect_garbage:
-                gc.collect()
+        # more than all frames is the same as all of them
+        prefetch = max(int(min(prefetch, self.num_frames)), 1)
+        backlog = max(int(min(backlog, self.num_frames)), prefetch)
+        return createFrameIterator(self, prefetch, backlog, close, collect_garbage)
 
     def clear_cache(self):
         self.ensure_valid()
@@ -2870,12 +3010,12 @@ cdef class RawNode(object):
 
     # Inspect API
     cdef bint _inspectable(self):
-        # an invalidated node has no core to ask and falls back to identity semantics
-        if self.node == NULL or self.core is None:
+        # an invalidated node can't be asked and falls back to identity semantics
+        if self.node == NULL:
             return False
         if self.funcs.getAPIVersion() != VAPOURSYNTH_API_VERSION:
             return False
-        return bool(self.core.flags & ccfEnableGraphInspection)
+        return bool(self.core.creationFlags & ccfEnableGraphInspection)
 
     def is_inspectable(self, version=None):
         if version != 0:
@@ -2883,16 +3023,19 @@ cdef class RawNode(object):
         return self._inspectable()
 
     @property
+    @cython.critical_section
     def node_name(self):
         self.ensure_valid()
         return self.funcs.getNodeName(self.node).decode("utf-8")
 
     @property
+    @cython.critical_section
     def timings(self):
         self.ensure_valid()
         return self.funcs.getNodeProcessingTime(self.node, False)
 
     @timings.setter
+    @cython.critical_section
     def timings(self, bint value):
         self.ensure_valid()
         if value != 0:
@@ -2900,23 +3043,25 @@ cdef class RawNode(object):
         self.funcs.getNodeProcessingTime(self.node, True)
 
     @property
+    @cython.critical_section
     def mode(self):
         self.ensure_valid()
-        return FilterMode(self.funcs.getNodeFilterMode(self.node))
+        # before FilterMode is looked up, which may let other threads in
+        cdef int mode = self.funcs.getNodeFilterMode(self.node)
+        return FilterMode(mode)
 
     @property
     def dependencies(self):
         self.ensure_valid()
-        cdef EnvironmentData env
         # other threads get to run while the wrappers are made
         with _CoreCall(self.core):
-            env = _node_env(self, _env_current())
             return tuple([
-                createNode(self.funcs.addNodeRef(self.funcs.getNodeDependency(self.node, idx).source), self.funcs, self.core, env)
+                createNode(self.funcs.addNodeRef(self.funcs.getNodeDependency(self.node, idx).source), self.funcs, self.core)
                 for idx in range(self.funcs.getNumNodeDependencies(self.node))
             ])
 
     @property
+    @cython.critical_section
     def _name(self):
         if not self._inspectable():
             raise Error("This node is not inspectable.")
@@ -2924,6 +3069,7 @@ cdef class RawNode(object):
         return self.funcs.getNodeCreationFunctionName(self.node, 0).decode("utf-8")
 
     @property
+    @cython.critical_section
     def _plugin_id(self):
         if not self._inspectable():
             raise Error("This node is not inspectable.")
@@ -2931,6 +3077,7 @@ cdef class RawNode(object):
         return self.funcs.getNodeCreationPluginID(self.node, 0).decode("utf-8")
 
     @property
+    @cython.critical_section
     def _plugin_ns(self):
         if not self._inspectable():
             raise Error("This node is not inspectable.")
@@ -2944,7 +3091,7 @@ cdef class RawNode(object):
 
         # as for dependencies
         with _CoreCall(self.core):
-            return mapToDict(self.funcs.getNodeCreationFunctionArguments(self.node, 0), False, self.core, _node_env(self, _env_current()))
+            return mapToDict(self.funcs.getNodeCreationFunctionArguments(self.node, 0), False, self.core)
 
     def __add__(self, other):
         raise NotImplementedError
@@ -2987,6 +3134,8 @@ cdef class RawNode(object):
         # pool). None of that belongs under the GIL.
         cdef VSNode *n = self.node
         cdef const VSAPI *funcs = self.funcs
+        if self.core is not None:
+            self.core.unregister(<uintptr_t><void *>self)
         self.node = NULL
         if funcs != NULL and n != NULL:
             with nogil:
@@ -3039,7 +3188,7 @@ cdef class TiledPlan(object):
                 lines.append(f'\tplane {plane}: shared with a requested frame')
         return '\n'.join(lines) + '\n'
 
-cdef TiledPlan createTiledPlan(VSMap *m, VideoNode root, int n, EnvironmentData env):
+cdef TiledPlan createTiledPlan(VSMap *m, VideoNode root, int n):
     cdef const VSAPI *funcs = root.funcs
     cdef TiledPlan plan = TiledPlan.__new__(TiledPlan)
     cdef int i
@@ -3053,11 +3202,11 @@ cdef TiledPlan createTiledPlan(VSMap *m, VideoNode root, int n, EnvironmentData 
         for i in range(funcs.mapNumElements(m, b'nodes')):
             ptr = funcs.mapGetNode(m, b'nodes', i, NULL)
             fused.append(<uintptr_t>ptr)
-            nodes.append((createNode(ptr, funcs, root.core, env), funcs.mapGetInt(m, b'frames', i, NULL), bool(funcs.mapGetInt(m, b'props_only', i, NULL))))
+            nodes.append((createNode(ptr, funcs, root.core), funcs.mapGetInt(m, b'frames', i, NULL), bool(funcs.mapGetInt(m, b'props_only', i, NULL))))
         for i in range(funcs.mapNumElements(m, b'externals')):
             ptr = funcs.mapGetNode(m, b'externals', i, NULL)
             external_ptrs.append(<uintptr_t>ptr)
-            externals.append((createNode(ptr, funcs, root.core, env), funcs.mapGetInt(m, b'external_frames', i, NULL), funcs.mapGetData(m, b'reasons', i, NULL).decode('utf-8')))
+            externals.append((createNode(ptr, funcs, root.core), funcs.mapGetInt(m, b'external_frames', i, NULL), funcs.mapGetData(m, b'reasons', i, NULL).decode('utf-8')))
         for i in range(funcs.mapNumElements(m, b'bands')):
             planes.append((funcs.mapGetInt(m, b'bands', i, NULL), funcs.mapGetInt(m, b'ring_bytes', i, NULL)))
     finally:
@@ -3106,6 +3255,7 @@ cdef class VideoNode(RawNode):
             raise ValueError('Requesting frame number is beyond the last frame')
 
     @property
+    @cython.critical_section
     def gpu_resident(self):
         """Whether this node's frames live on the GPU, i.e. whether its filter was created with ffGPUOutput."""
         self.ensure_valid()
@@ -3119,19 +3269,19 @@ cdef class VideoNode(RawNode):
         if self.funcs.getAPIVersion() != VAPOURSYNTH_API_VERSION:
             raise Error('tiled_plan needs the core the module was built for')
         cdef VSMap *m
-        cdef EnvironmentData current = _env_current()
-        cdef EnvironmentData env = _node_env(self, current)
+        cdef EnvironmentData env = self.core.environment()
+        cdef EnvironmentData caller_env = _caller_env()
         # makes environment teardown wait for this call or refuse it, as for a frame request,
         # since it would free the node while the GIL is released
-        fut = _admit_frame_request(env, current)
+        _admit_frame_request(env, caller_env)
         try:
             with nogil:
                 m = self.funcs.getTiledPlan(self.node, n)
             if m == NULL:
                 return None
-            return createTiledPlan(m, self, n, env)
+            return createTiledPlan(m, self, n)
         finally:
-            fut.set_result(None)
+            _end_frame_request(env, caller_env)
 
     @property
     def unit_members(self):
@@ -3144,21 +3294,21 @@ cdef class VideoNode(RawNode):
             raise Error('unit_members needs the core the module was built for')
         cdef VSMap *m
         cdef int i
-        cdef EnvironmentData current = _env_current()
-        cdef EnvironmentData env = _node_env(self, current)
+        cdef EnvironmentData env = self.core.environment()
+        cdef EnvironmentData caller_env = _caller_env()
         members = []
         # admitted for the reason tiled_plan gives
-        fut = _admit_frame_request(env, current)
+        _admit_frame_request(env, caller_env)
         try:
             with nogil:
                 m = self.funcs.getNodeUnitMembers(self.node)
             try:
                 for i in range(self.funcs.mapNumElements(m, b'nodes')):
-                    members.append((createNode(self.funcs.mapGetNode(m, b'nodes', i, NULL), self.funcs, self.core, env), self.funcs.mapGetInt(m, b'frames', i, NULL)))
+                    members.append((createNode(self.funcs.mapGetNode(m, b'nodes', i, NULL), self.funcs, self.core), self.funcs.mapGetInt(m, b'frames', i, NULL)))
             finally:
                 self.funcs.freeMap(m)
         finally:
-            fut.set_result(None)
+            _end_frame_request(env, caller_env)
         return tuple(members)
 
     def set_output(self, int index = 0, VideoNode alpha = None, int alt_output = 0):
@@ -3166,14 +3316,14 @@ cdef class VideoNode(RawNode):
         if alpha is not None and self.gpu_resident != alpha.gpu_resident:
             raise Error('Alpha clip must have the same residency as the main video; insert GPUUpload or GPUDownload to make them match')
         if alpha is not None:
-            if (self.vi.width != alpha.vi.width) or (self.vi.height != alpha.vi.height):
+            if (self.width != alpha.width) or (self.height != alpha.height):
                 raise Error('Alpha clip dimensions must match the main video')
             if (self.num_frames != alpha.num_frames):
                 raise Error('Alpha clip length must match the main video')
-            if (self.vi.format.colorFamily != cfUndefined) and (alpha.vi.format.colorFamily != cfUndefined):
-                if (alpha.vi.format.colorFamily != cfGray) or (alpha.vi.format.sampleType != self.vi.format.sampleType) or (alpha.vi.format.bitsPerSample != self.vi.format.bitsPerSample):
+            if (self.format.color_family != cfUndefined) and (alpha.format.color_family != cfUndefined):
+                if (alpha.format.color_family != cfGray) or (alpha.format.sample_type != self.format.sample_type) or (alpha.format.bits_per_sample != self.format.bits_per_sample):
                     raise Error('Alpha clip format must match the main video')
-            elif (self.vi.format.colorFamily != cfUndefined) or (alpha.vi.format.colorFamily != cfUndefined):
+            elif (self.format.color_family != cfUndefined) or (alpha.format.color_family != cfUndefined):
                 raise Error('Format must be either known or unknown for both alpha and main clip')
 
         _get_output_dict("set_output")[index] = VideoOutputTuple(self, alpha, alt_output)
@@ -3181,7 +3331,7 @@ cdef class VideoNode(RawNode):
     def output(self, object fileobj not None, bint y4m = False, object progress_update = None, int prefetch = 0, int backlog = -1):
         self.ensure_valid()
         if self.gpu_resident:
-            self.funcs.logMessage(mtInformation, "GPUDownload automatically inserted for output", self.core.core)
+            self.core.log_message(mtInformation, "GPUDownload automatically inserted for output")
             self.core.std.GPUDownload(clip=self).output(fileobj, y4m, progress_update, prefetch, backlog)
             return
         if (fileobj is sys.stdout or fileobj is sys.stderr):
@@ -3235,6 +3385,8 @@ cdef class VideoNode(RawNode):
 
         write = functools.partial(writeAll, fileobj)
         total = self.num_frames
+        # before the buffer, as the environment may be gone by now; it requests nothing yet
+        frame_gen = self.frames(prefetch, backlog, close=True)
 
         cdef:
             const VSAPI *lib = self.funcs
@@ -3255,10 +3407,8 @@ cdef class VideoNode(RawNode):
         if not buffer:
             raise Error("Failed to allocate memory for output buffer")
 
-        # closed explicitly: an exception from the writer or the progress callback must
-        # release the prefetched frames right away, not whenever the suspended generator
-        # happens to be finalized
-        frame_gen = self.frames(prefetch, backlog, close=True)
+        # closed explicitly: when an exception from the writer or the progress callback gets out
+        # of here, no frame is being made any longer
         try:
             for idx, frame in enumerate(frame_gen):
                 if y4m:
@@ -3413,10 +3563,8 @@ cdef class VideoNode(RawNode):
             f'\tFPS: {self.fps or d}\n'
         )
 
-cdef VideoNode createVideoNode(VSNode *node, const VSAPI *funcs, Core core, EnvironmentData env = None):
+cdef VideoNode createVideoNode(VSNode *node, const VSAPI *funcs, Core core):
     cdef VideoNode instance = VideoNode.__new__(VideoNode)
-    if env is None:
-        env = _env_current()
     instance.core = core
     instance.node = node
     instance.funcs = funcs
@@ -3433,12 +3581,7 @@ cdef VideoNode createVideoNode(VSNode *node, const VSAPI *funcs, Core core, Envi
     else:
         instance.fps = Fraction(0, 1)
 
-    if env is not None:
-        instance.owner_env = weakref.ref(env)
-        with env.lock:
-            if env.known_nodes is not None:
-                env.known_nodes[id(instance)] = instance
-
+    core.register(instance)
     return instance
 
 cdef class AudioNode(RawNode):
@@ -3517,6 +3660,10 @@ cdef class AudioNode(RawNode):
         else:
             raise Error(f"Unsupported bit depth for output: {self.bits_per_sample}")
 
+        write = functools.partial(writeAll, fileobj)
+        # before the buffers, as in VideoNode.output
+        frame_gen = self.frames(prefetch, backlog, close=True)
+
         interleave_buffer = <uint8_t *>malloc(buffer_size)
         if not interleave_buffer:
             raise Error("Failed to allocate interleave buffer")
@@ -3526,10 +3673,7 @@ cdef class AudioNode(RawNode):
             free(interleave_buffer)
             raise Error("Failed to allocate source pointers array")
 
-        write = functools.partial(writeAll, fileobj)
-
         # closed explicitly for the same reason as in VideoNode.output
-        frame_gen = self.frames(prefetch, backlog, close=True)
         try:
             if progress_update is not None:
                 progress_update(0, self.num_frames)
@@ -3701,11 +3845,8 @@ cdef class AudioNode(RawNode):
             f'\tNum Samples: {self.num_samples:d}\n'
         )
 
-cdef AudioNode createAudioNode(VSNode *node, const VSAPI *funcs, Core core, EnvironmentData env = None):
+cdef AudioNode createAudioNode(VSNode *node, const VSAPI *funcs, Core core):
     cdef AudioNode instance = AudioNode.__new__(AudioNode)
-    if env is None:
-        env = _env_current()
-
     instance.core = core
     instance.node = node
     instance.funcs = funcs
@@ -3719,12 +3860,7 @@ cdef AudioNode createAudioNode(VSNode *node, const VSAPI *funcs, Core core, Envi
     instance.channel_layout = instance.ai.format.channelLayout
     instance.num_channels = instance.ai.format.numChannels
 
-    if env is not None:
-        instance.owner_env = weakref.ref(env)
-        with env.lock:
-            if env.known_nodes is not None:
-                env.known_nodes[id(instance)] = instance
-
+    core.register(instance)
     return instance
 
 cdef class LogHandle(object):
@@ -3745,10 +3881,8 @@ cdef void __stdcall log_handler_wrapper(int msgType, const char *msg, void *user
         _log_while_finalizing(msgType, msg)
         return
     with gil:
-        try:
-            (<LogHandle>userData).handler_func(msgType, msg.decode('utf-8', 'backslashreplace'))
-        finally:
-            _leave_python_callback()
+        _call_log_handler((<LogHandle>userData).handler_func, msgType, msg)
+        _leave_python_callback()
 
 cdef void __stdcall log_handler_free(void *userData) noexcept nogil:
     if not _enter_python_callback():
@@ -3773,25 +3907,29 @@ cdef class CoreTimings(object):
 
     @property
     def enabled(self):
-        self.core.ensure_valid()
-        return bool(self.core.funcs.getCoreNodeTiming(self.core.core))
+        with cython.critical_section(self.core):
+            self.core.ensure_valid()
+            return bool(self.core.funcs.getCoreNodeTiming(self.core.core))
 
     @enabled.setter
     def enabled(self, bint enabled):
-        self.core.ensure_valid()
-        self.core.funcs.setCoreNodeTiming(self.core.core, enabled)
+        with cython.critical_section(self.core):
+            self.core.ensure_valid()
+            self.core.funcs.setCoreNodeTiming(self.core.core, enabled)
 
     @property
     def freed_nodes(self):
-        self.core.ensure_valid()
-        return self.core.funcs.getFreedNodeProcessingTime(self.core.core, False)
+        with cython.critical_section(self.core):
+            self.core.ensure_valid()
+            return self.core.funcs.getFreedNodeProcessingTime(self.core.core, False)
 
     @freed_nodes.setter
     def freed_nodes(self, bint value):
-        self.core.ensure_valid()
-        if value != 0:
-            raise ValueError("You can only set freed_nodes to 0, to reset its counter!")
-        self.core.funcs.getFreedNodeProcessingTime(self.core.core, True)
+        with cython.critical_section(self.core):
+            self.core.ensure_valid()
+            if value != 0:
+                raise ValueError("You can only set freed_nodes to 0, to reset its counter!")
+            self.core.funcs.getFreedNodeProcessingTime(self.core.core, True)
 
     def __repr__(self):
         return _construct_repr(
@@ -3823,48 +3961,82 @@ cdef class _CoreCall(object):
         self.core = core
 
     def __enter__(self):
-        with self.core.calls_lock:
-            if self.core.closed:
-                raise Error("Use of invalidated Core (the environment is being destroyed).")
-            self.core.ensure_valid()
-            if self.core.calls == 0:
-                self.core.idle.acquire()
-            self.core.calls += 1
+        if not self.core.calls.enter():
+            raise Error("Use of invalidated Core (the environment is being destroyed).")
 
     def __exit__(self, *exc_info):
-        with self.core.calls_lock:
-            self.core.calls -= 1
-            if self.core.calls == 0:
-                self.core.idle.release()
+        self.core.calls.leave()
 
 
 cdef class Core(object):
     cdef int creationFlags
     cdef VSCore *core
     cdef const VSAPI *funcs
+    # weak reference to the environment it is the core of
+    cdef object owner_env
 
-    # How many calls are in progress (_CoreCall) and whether close was called, both guarded by
-    # calls_lock. idle is held while there are any, by all of them together.
-    cdef cython.pythread_type_lock calls_lock
-    cdef int calls
-    cdef bint closed
-    cdef object idle
+    # the calls in progress, see _CoreCall
+    cdef _Gate calls
+    # the thread that called close, 0 before that
+    cdef uint64_t closing_thread
+
+    # Weak references to the nodes and frames made with it, which its environment's teardown
+    # invalidates. By id, as with graph inspection on all wrappers of a filter compare equal. None
+    # once the teardown has got them.
+    cdef dict made
 
     cdef readonly object timings
 
     cdef object __weakref__
 
     def __cinit__(self):
-        self.idle = Lock()
+        self.calls = _Gate()
+        self.made = {}
 
     def __init__(self):
         raise Error('Class cannot be instantiated directly')
 
-    cdef close(self):
-        with self.calls_lock:
-            self.closed = True
-        with self.idle:
-            pass
+    cdef close(self, pending):
+        # see _Gate.close
+        self.closing_thread = get_ident()
+        return self.calls.close(pending)
+
+    cdef EnvironmentData environment(self):
+        # None when it was collected without being destroyed, after which nothing invalidates the core
+        cdef EnvironmentData env = self.owner_env()
+        if env is None:
+            self.ensure_valid()
+        return env
+
+    cdef register(self, made):
+        # Everything new has to go through here, what the teardown doesn't get to know would be left
+        # with a core that is gone.
+        cdef dict known
+        ref = weakref.ref(made)
+        with cython.critical_section(self):
+            known = self.made
+            if known is not None:
+                known[<uintptr_t><void *>made] = ref
+        if known is None:
+            raise Error(f"No new {'nodes' if isinstance(made, RawNode) else 'frames'} can be created, the environment is being or has been destroyed.")
+
+    @cython.critical_section
+    cdef void unregister(self, uintptr_t made_id) noexcept:
+        cdef dict known = self.made
+        if known is not None:
+            known.pop(made_id, None)
+
+    cdef list take_made(self):
+        cdef dict known
+        with cython.critical_section(self):
+            known = self.made
+            self.made = None
+        result = []
+        for ref in list(known.values()) if known is not None else ():
+            wrapper = ref()
+            if wrapper is not None:
+                result.append(wrapper)
+        return result
 
     def __dealloc__(self):
         if self.funcs and self.core != NULL:
@@ -3872,10 +4044,12 @@ cdef class Core(object):
                 self.funcs.freeCore(self.core)
 
     cdef ensure_valid(self):
+        # see RawNode.ensure_valid
         if self.core == NULL:
             raise Error("Use of invalidated Core (the environment has been destroyed).")
 
     @property
+    @cython.critical_section
     def num_threads(self):
         self.ensure_valid()
         cdef VSCoreInfo2 v
@@ -3883,11 +4057,13 @@ cdef class Core(object):
         return v.numThreads
 
     @num_threads.setter
+    @cython.critical_section
     def num_threads(self, int value):
         self.ensure_valid()
         self.funcs.setThreadCount(value, self.core)
 
     @property
+    @cython.critical_section
     def max_cache_size(self):
         self.ensure_valid()
         cdef VSCoreInfo2 v
@@ -3897,6 +4073,7 @@ cdef class Core(object):
         return current_size
 
     @max_cache_size.setter
+    @cython.critical_section
     def max_cache_size(self, int mb):
         self.ensure_valid()
         if mb <= 0:
@@ -3906,6 +4083,7 @@ cdef class Core(object):
         self.funcs.setMaxCacheSize(new_size, self.core)
 
     @property
+    @cython.critical_section
     def used_cache_size(self):
         self.ensure_valid()
         cdef VSCoreInfo2 v
@@ -3926,6 +4104,7 @@ cdef class Core(object):
             raise Error(err.decode('utf-8', 'backslashreplace'))
 
     @property
+    @cython.critical_section
     def max_vram_cache_size(self):
         """The VRAM limit GPU frame caching works against, in megabytes, mirroring
         max_cache_size. Zero until the Vulkan device is created, since that is when the
@@ -3936,6 +4115,7 @@ cdef class Core(object):
         return current_size
 
     @max_vram_cache_size.setter
+    @cython.critical_section
     def max_vram_cache_size(self, int mb):
         self.ensure_valid()
         if mb <= 0:
@@ -4011,10 +4191,10 @@ cdef class Core(object):
                     vk.getVulkanHandles(self.core, &handles, err, 512)
                     vk.getVulkanFunctions(self.core, err, 512).vkGetPhysicalDeviceProperties2(handles.physicalDevice, &properties)
                     extensions = vk.getVulkanExtensions(self.core, &num_extensions, err, 512)
-            if failed:
-                raise Error(err.decode('utf-8', 'backslashreplace'))
             # these strings are the core's
-            extension_names = tuple([extensions[i].decode('ascii') for i in range(num_extensions)])
+            extension_names = tuple([extensions[i].decode('ascii') for i in range(num_extensions if not failed else 0)])
+        if failed:
+            raise Error(err.decode('utf-8', 'backslashreplace'))
         return { 'name': (<bytes>(<char *>info.deviceName)).decode('utf-8'),
                  'vendor_id': properties.properties.vendorID,
                  'device_memory': info.deviceMemory, 'budget': info.budget,
@@ -4035,17 +4215,17 @@ cdef class Core(object):
         # an invalidated core as well
         if name.startswith('__') and name.endswith('__'):
             raise AttributeError(name)
-        self.ensure_valid()
         cdef VSPlugin *plugin
         tname = name.encode('utf-8')
         cdef const char *cname = tname
-        plugin = self.funcs.getPluginByNamespace(cname, self.core)
+        with cython.critical_section(self):
+            self.ensure_valid()
+            plugin = self.funcs.getPluginByNamespace(cname, self.core)
+            if plugin:
+                return createPlugin(plugin, self.funcs, self)
+        raise AttributeError('No attribute with the name ' + name + ' exists. Did you mistype a plugin namespace or forget to install a plugin?')
 
-        if plugin:
-            return createPlugin(plugin, self.funcs, self)
-        else:
-            raise AttributeError('No attribute with the name ' + name + ' exists. Did you mistype a plugin namespace or forget to install a plugin?')
-
+    @cython.critical_section
     def plugins(self):
         # snapshotted: a generator walking the core's list would keep reading it after a
         # teardown during iteration
@@ -4057,6 +4237,7 @@ cdef class Core(object):
             plugin = self.funcs.getNextPlugin(plugin, self.core)
         return iter(result)
 
+    @cython.critical_section
     def query_video_format(self, int color_family, int sample_type, int bits_per_sample, int subsampling_w = 0, int subsampling_h = 0):
         self.ensure_valid()
         cdef VSVideoFormat fmt
@@ -4064,6 +4245,7 @@ cdef class Core(object):
             raise Error('Invalid format specified')
         return createVideoFormat(&fmt, self.funcs, self.core)
 
+    @cython.critical_section
     def get_video_format(self, uint32_t id):
         self.ensure_valid()
         cdef VSVideoFormat fmt
@@ -4072,6 +4254,7 @@ cdef class Core(object):
         else:
             return createVideoFormat(&fmt, self.funcs, self.core)
 
+    @cython.critical_section
     def create_video_frame(self, int format, int width, int height):
         self.ensure_valid()
         cdef VSVideoFormat fmt
@@ -4086,12 +4269,19 @@ cdef class Core(object):
             raise ValueError('Frame dimensions must be a multiple of the subsampling factor')
 
         cdef VSFrame* ref = self.funcs.newVideoFrame(&fmt, width, height, NULL, self.core)
-        return createVideoFrame(ref, self.funcs, self.core)
+        return createVideoFrame(ref, self.funcs, self)
 
     def log_message(self, int message_type, str message):
         self.ensure_valid()
-        cdef bytes message_bytes = message.encode('utf-8')
-        self.funcs.logMessage(message_type, message_bytes, self.core)
+        # backslashreplace for the reason publicFunctionImpl gives
+        cdef bytes message_bytes = message.encode('utf-8', 'backslashreplace')
+        if self.closing_thread == get_ident():
+            # From something the teardown lets go of. The core goes after that, on this thread.
+            self.funcs.logMessage(message_type, message_bytes, self.core)
+            return
+        # no critical section, which would keep others from using the core while the handlers run
+        with _CoreCall(self):
+            self.funcs.logMessage(message_type, message_bytes, self.core)
 
     def add_log_handler(self, handler_func):
         self.ensure_valid()
@@ -4125,6 +4315,7 @@ cdef class Core(object):
                 self.funcs.clearCoreCaches(self.core)
 
     @property
+    @cython.critical_section
     def core_version(self):
         self.ensure_valid()
         cdef VSCoreInfo2 v
@@ -4133,6 +4324,7 @@ cdef class Core(object):
         return VapourSynthVersion(v.coreVersion, 0)
 
     @property
+    @cython.critical_section
     def api_version(self):
         self.ensure_valid()
         cdef VSCoreInfo2 v
@@ -4169,10 +4361,11 @@ cdef class Core(object):
         )
 
     def __str__(self):
-        if self.core == NULL:
-            return 'Core (invalidated)\n'
         cdef VSCoreInfo2 v
-        self.funcs.getCoreInfo2(self.core, &v)
+        with cython.critical_section(self):
+            if self.core == NULL:
+                return 'Core (invalidated)\n'
+            self.funcs.getCoreInfo2(self.core, &v)
 
         versionString = (<const char *>v.versionString).decode('utf-8')
 
@@ -4187,43 +4380,33 @@ cdef class Core(object):
             f'\tMax Cache Size: {self.max_cache_size:d}\n'
         )
 
-# env is the environment the node goes with, the current one when it isn't given
-cdef object createNode(VSNode *node, const VSAPI *funcs, Core core, EnvironmentData env = None):
+cdef object createNode(VSNode *node, const VSAPI *funcs, Core core):
     if funcs.getNodeType(node) == mtVideo:
-        return createVideoNode(node, funcs, core, env)
+        return createVideoNode(node, funcs, core)
     else:
-        return createAudioNode(node, funcs, core, env)
+        return createAudioNode(node, funcs, core)
 
-cdef object createConstFrame(const VSFrame *f, const VSAPI *funcs, VSCore *core, EnvironmentData env = None):
+cdef object createConstFrame(const VSFrame *f, const VSAPI *funcs, Core core):
     if funcs.getFrameType(f) == mtVideo:
-        return createConstVideoFrame(f, funcs, core, env)
+        return createConstVideoFrame(f, funcs, core)
     else:
-        return createConstAudioFrame(f, funcs, core, env)
+        return createConstAudioFrame(f, funcs, core)
 
-cdef Core createCore(EnvironmentData env):
-    cdef Core instance = Core.__new__(Core)
-    instance.funcs = getVapourSynthAPI(VAPOURSYNTH_API_VERSION)
-    if instance.funcs == NULL:
-        raise Error('Failed to obtain VapourSynth API pointer. Is the Python module and loaded core library mismatched?')
-    instance.core = instance.funcs.createCore(env.coreCreationFlags)
-    instance.timings = createCoreTimings(instance)
-    instance.creationFlags = env.coreCreationFlags
-    if instance.core_version.release_major != VS_CURRENT_RELEASE:
-        instance.log_message(mtWarning, f'Version mismatch: The VapourSynth Python module version is R{__version__.release_major:d} but the VapourSynth core library is R{instance.core_version.release_major:d}. This usually indicates a broken install.')
-    return instance
-
-cdef Core createCore2(VSCore *core):
+# The core of an environment, for the given VSCore or a new one when that is NULL. No Python code in
+# here, it is called in a critical section of the environment.
+cdef Core createCore(EnvironmentData env, VSCore *core):
     cdef Core instance = Core.__new__(Core)
     cdef VSCoreInfo2 v
+    instance.owner_env = weakref.ref(env)
     instance.funcs = getVapourSynthAPI(VAPOURSYNTH_API_VERSION)
     if instance.funcs == NULL:
         raise Error('Failed to obtain VapourSynth API pointer. Is the Python module and loaded core library mismatched?')
-    instance.core = core
+    instance.core = core if core != NULL else instance.funcs.createCore(env.coreCreationFlags)
     instance.funcs.getCoreInfo2(instance.core, &v)
     instance.creationFlags = v.creationFlags
     instance.timings = createCoreTimings(instance)
-    if instance.core_version.release_major != VS_CURRENT_RELEASE:
-        instance.log_message(mtWarning, f'Version mismatch: The VapourSynth Python module version is R{__version__.release_major:d} but the VapourSynth core library is R{instance.core_version.release_major:d}. This usually indicates a broken install.')
+    if v.coreVersion != VS_CURRENT_RELEASE:
+        instance.log_message(mtWarning, f'Version mismatch: The VapourSynth Python module version is R{VS_CURRENT_RELEASE:d} but the VapourSynth core library is R{v.coreVersion:d}. This usually indicates a broken install.')
     return instance
 
 cdef Core _get_core():
@@ -4234,14 +4417,13 @@ cdef Core _get_core():
     return vsscript_get_core_internal(env)
 
 cdef Core vsscript_get_core_internal(EnvironmentData env):
-    cdef Core core = env.core
+    cdef Core core
+    with cython.critical_section(env):
+        core = env.core
+        if core is None and env.alive and not env.destroying:
+            core = env.core = createCore(env, NULL)
     if core is None:
-        with env.lock:
-            if not env.alive or env.destroying:
-                raise Error('Cannot access or create core on a destroyed environment.')
-            if env.core is None:
-                env.core = createCore(env)
-            core = env.core
+        raise Error('Cannot access or create core on a destroyed environment.')
     return core
 
 cdef class _CoreProxy(object):
@@ -4301,8 +4483,8 @@ cdef class _CoreProxy(object):
         if _env_current() is None:
             return (
                 'Uninitialized Environment:\n'
-                f'\tCore {__version__:s}\n'
-                f'\tAPI {__api_version__:s}\n'
+                f'\tCore {__version__!s}\n'
+                f'\tAPI {__api_version__!s}\n'
                 '\tOptions: Unknown\n'
                 '\tNumber of Threads: Unknown\n'
                 '\tMax Cache Size: Unknown\n'
@@ -4331,30 +4513,33 @@ cdef class Plugin(object):
     def __getattr__(self, name):
         if name.startswith('__') and name.endswith('__'):
             raise AttributeError(name)
-        self.core.ensure_valid()
         tname = name.encode('utf-8')
         cdef const char *cname = tname
-        cdef VSPluginFunction *func = self.funcs.getPluginFunctionByName(cname, self.plugin)
-
-        if func:
-            return createFunction(func, self, self.funcs)
-        else:
-            raise AttributeError('There is no function named ' + name)
+        cdef VSPluginFunction *func
+        with cython.critical_section(self.core):
+            self.core.ensure_valid()
+            func = self.funcs.getPluginFunctionByName(cname, self.plugin)
+            if func:
+                return createFunction(func, self, self.funcs)
+        raise AttributeError('There is no function named ' + name)
 
     def functions(self):
         # snapshotted for the same reason as Core.plugins
-        self.core.ensure_valid()
-        cdef VSPluginFunction *func = self.funcs.getNextPluginFunction(NULL, self.plugin)
+        cdef VSPluginFunction *func
         result = []
-        while func:
-            result.append(createFunction(func, self, self.funcs))
-            func = self.funcs.getNextPluginFunction(func, self.plugin)
+        with cython.critical_section(self.core):
+            self.core.ensure_valid()
+            func = self.funcs.getNextPluginFunction(NULL, self.plugin)
+            while func:
+                result.append(createFunction(func, self, self.funcs))
+                func = self.funcs.getNextPluginFunction(func, self.plugin)
         return iter(result)
 
     @property
     def version(self):
-        self.core.ensure_valid()
-        ver = self.funcs.getPluginVersion(self.plugin)
+        with cython.critical_section(self.core):
+            self.core.ensure_valid()
+            ver = self.funcs.getPluginVersion(self.plugin)
 
         ver_major = (ver >> 16)
         ver_minor = (ver_major > -1) and (ver - (ver_major << 16)) or 0
@@ -4363,12 +4548,11 @@ cdef class Plugin(object):
 
     @property
     def plugin_path(self):
-        self.core.ensure_valid()
-        cdef const char *ppath = self.funcs.getPluginPath(self.plugin)
-        if ppath:
-            return ppath.decode('utf-8')
-        else:
-            return None
+        cdef const char *ppath
+        with cython.critical_section(self.core):
+            self.core.ensure_valid()
+            ppath = self.funcs.getPluginPath(self.plugin)
+            return ppath.decode('utf-8') if ppath else None
 
     def __dir__(self):
         if self.core.core == NULL:
@@ -4449,9 +4633,10 @@ cdef class Function(object):
         cdef VSMap *inm
         cdef VSMap *outm
         cdef char *cname
+        cdef EnvironmentData env = self.plugin.core.environment()
         self.plugin.core.ensure_valid()
-        # the result wrappers are tracked by the current environment, so there has to
-        # be one; checked before anything is created that could be left behind
+        # filters are only made inside an environment, as with vs.core; checked before anything is
+        # created that could be left behind
         if _env_current() is None:
             raise Error('No environment is currently activated. Please activate an environment. (Hint: get_current_environment().use() allows you to temporary select an environment of your choice.)')
         arglist = list(args)
@@ -4509,14 +4694,14 @@ cdef class Function(object):
         dtomsuccess = True
         dtomexceptmsg = ''
         try:
-            typedDictToMap(processed, atypes, inm, self.plugin.core.core, self.funcs, filterAllInts)
+            typedDictToMap(processed, atypes, inm, self.plugin.core.core, self.funcs, filterAllInts, env)
             if any:
-                dictToMap(ndict, inm, self.plugin.core.core, self.funcs)
+                dictToMap(ndict, inm, self.plugin.core.core, self.funcs, env)
         except Error as e:
             self.funcs.freeMap(inm)
             dtomsuccess = False
             dtomexceptmsg = str(e)
-        except Exception:
+        except BaseException:
             self.funcs.freeMap(inm)
             raise
 
@@ -4538,7 +4723,6 @@ cdef class Function(object):
             emsg = err
             self.funcs.freeMap(outm)
             msg_str = emsg.decode('utf-8', 'backslashreplace')
-            env = _env_current()
             py_exc = env.retrieve_exception(msg_str) if env is not None else None
             raise py_exc or Error(msg_str)
 
@@ -4634,7 +4818,11 @@ class PythonVSScriptLoggingBridge(logging.Handler):
             mt = MessageType.MESSAGE_TYPE_CRITICAL
             message = "Fatal: " + message
 
-        core.log_message(mt, message)
+        try:
+            core.log_message(mt, message)
+        except Error:
+            # its environment is being destroyed
+            self._parent.handle(record)
 
 cdef void __stdcall freeFunc(void *pobj) noexcept nogil:
     with gil:
@@ -4643,27 +4831,31 @@ cdef void __stdcall freeFunc(void *pobj) noexcept nogil:
         fobj = None
 
 
+# see _call_log_handler
+cdef void publicFunctionImpl(const VSMap *inm, VSMap *outm, void *userData, VSCore *core, const VSAPI *vsapi) noexcept:
+    d = <FuncData>userData
+    try:
+        with use_environment(d.env).use():
+            m = mapToDict(inm, False)
+            ret = d(**m)
+            if not isinstance(ret, dict):
+                if ret is None:
+                    ret = 0
+                ret = {'val':ret}
+            dictToMap(ret, outm, core, vsapi)
+    except BaseException as e:
+        emsg = '\n' + ''.join(traceback.format_exception(type(e), e, e.__traceback__))
+        if (isinstance(e, BaseException) and not isinstance(e, Exception)) or isinstance(e, FutureCancelledError):
+            exc_id = d.env.store_exception(e) if d.env is not None else 0
+            emsg = f"[VS_PY_EXC_ID:{exc_id}]" + emsg
+        # backslashreplace, since file names that aren't valid text have characters utf-8 can't encode
+        encoded = emsg.encode('utf-8', 'backslashreplace')
+        vsapi.mapSetError(outm, encoded)
+
+
 cdef void __stdcall publicFunction(const VSMap *inm, VSMap *outm, void *userData, VSCore *core, const VSAPI *vsapi) noexcept nogil:
     with gil:
-        d = <FuncData>userData
-        try:
-            with use_environment(d.env).use():
-                m = mapToDict(inm, False)
-                ret = d(**m)
-                if not isinstance(ret, dict):
-                    if ret is None:
-                        ret = 0
-                    ret = {'val':ret}
-                dictToMap(ret, outm, core, vsapi)
-        except BaseException as e:
-            if (isinstance(e, BaseException) and not isinstance(e, Exception)) or isinstance(e, FutureCancelledError):
-                exc_id = d.env.store_exception(e) if d.env is not None else 0
-                tb_str = ''.join(traceback.format_exception(type(e), e, e.__traceback__))
-                emsg = f"[VS_PY_EXC_ID:{exc_id}]\n{tb_str}".encode('utf-8')
-                vsapi.mapSetError(outm, emsg)
-            else:
-                emsg = b'\n' + ''.join(traceback.format_exception(type(e), e, e.__traceback__)).encode('utf-8')
-                vsapi.mapSetError(outm, emsg)
+        publicFunctionImpl(inm, outm, userData, core, vsapi)
 
 
 @cython.final
@@ -4742,7 +4934,7 @@ cdef class VSScriptEnvironmentPolicy:
         cdef EnvironmentData env = self._api.create_environment()
 
         if se and se.core:
-            env.core = createCore2(se.core)
+            env.core = createCore(env, se.core)
             se.core = NULL # unset the core to indicate it's been used
 
         if self._env_map is not None:
@@ -4824,7 +5016,8 @@ cdef void _vpy_clear_error(VSScript *se) noexcept:
 cdef void _vpy_set_error(VSScript *se, str message):
     # the same handle can fail again, so a message still held from before is released first
     _vpy_clear_error(se)
-    errstr = message.encode('utf-8')
+    # backslashreplace for the reason publicFunctionImpl gives
+    errstr = message.encode('utf-8', 'backslashreplace')
     Py_INCREF(errstr)
     se.errstr = <void *>errstr
 
