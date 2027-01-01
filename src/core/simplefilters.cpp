@@ -1717,8 +1717,6 @@ typedef struct {
     VSVideoInfo vi;
     VSFunction *func;
     std::vector<VSNode *> propsrc;
-    VSMap *in;
-    VSMap *out;
     bool gpuOutput;
 } FrameEvalData;
 
@@ -1730,22 +1728,25 @@ static const VSFrame *VS_CC frameEvalGetFrameWithProps(int n, int activationReas
             vsapi->requestFrameFilter(n, iter, frameCtx);
     } else if (activationReason == arAllFramesReady && !frameData[0]) {
         int err;
-        vsapi->mapSetInt(d->in, "n", n, maAppend);
+        // made for every call, since several run at once when parallel is set
+        VSMap *in = vsapi->createMap();
+        VSMap *out = vsapi->createMap();
+        vsapi->mapSetInt(in, "n", n, maAppend);
         for (auto iter : d->propsrc) {
             const VSFrame *f = vsapi->getFrameFilter(n, iter, frameCtx);
-            vsapi->mapSetFrame(d->in, "f", f, maAppend);
+            vsapi->mapSetFrame(in, "f", f, maAppend);
             vsapi->freeFrame(f);
         }
-        vsapi->callFunction(d->func, d->in, d->out);
-        vsapi->clearMap(d->in);
-        if (vsapi->mapGetError(d->out)) {
-            vsapi->setFilterError(vsapi->mapGetError(d->out), frameCtx);
-            vsapi->clearMap(d->out);
+        vsapi->callFunction(d->func, in, out);
+        vsapi->freeMap(in);
+        if (vsapi->mapGetError(out)) {
+            vsapi->setFilterError(vsapi->mapGetError(out), frameCtx);
+            vsapi->freeMap(out);
             return nullptr;
         }
 
-        VSNode *node = vsapi->mapGetNode(d->out, "val", 0, &err);
-        vsapi->clearMap(d->out);
+        VSNode *node = vsapi->mapGetNode(out, "val", 0, &err);
+        vsapi->freeMap(out);
 
         if (err) {
             vsapi->setFilterError("FrameEval: Function didn't return a clip", frameCtx);
@@ -1802,17 +1803,19 @@ static const VSFrame *VS_CC frameEvalGetFrameNoProps(int n, int activationReason
     if (activationReason == arInitial) {
 
         int err;
-        vsapi->mapSetInt(d->in, "n", n, maAppend);
-        vsapi->callFunction(d->func, d->in, d->out);
-        vsapi->clearMap(d->in);
-        if (vsapi->mapGetError(d->out)) {
-            vsapi->setFilterError(vsapi->mapGetError(d->out), frameCtx);
-            vsapi->clearMap(d->out);
+        VSMap *in = vsapi->createMap();
+        VSMap *out = vsapi->createMap();
+        vsapi->mapSetInt(in, "n", n, maAppend);
+        vsapi->callFunction(d->func, in, out);
+        vsapi->freeMap(in);
+        if (vsapi->mapGetError(out)) {
+            vsapi->setFilterError(vsapi->mapGetError(out), frameCtx);
+            vsapi->freeMap(out);
             return nullptr;
         }
 
-        VSNode *node = vsapi->mapGetNode(d->out, "val", 0, &err);
-        vsapi->clearMap(d->out);
+        VSNode *node = vsapi->mapGetNode(out, "val", 0, &err);
+        vsapi->freeMap(out);
 
         if (err) {
             vsapi->setFilterError("FrameEval: Function didn't return a clip", frameCtx);
@@ -1867,8 +1870,6 @@ static void VS_CC frameEvalFree(void *instanceData, VSCore *core, const VSAPI *v
     for (auto iter : d->propsrc)
         vsapi->freeNode(iter);
     vsapi->freeFunction(d->func);
-    vsapi->freeMap(d->in);
-    vsapi->freeMap(d->out);
     delete d;
 }
 
@@ -1880,6 +1881,9 @@ static void VS_CC frameEvalCreate(const VSMap *in, VSMap *out, void *userData, V
     int flags = d->gpuOutput ? ffGPUOutput : 0;
     vsapi->freeNode(node);
     d->func = vsapi->mapGetFunction(in, "eval", 0, 0);
+
+    int err;
+    bool parallel = !!vsapi->mapGetInt(in, "parallel", 0, &err);
 
     int numpropsrc = vsapi->mapNumElements(in, "prop_src");
     if (numpropsrc > 0) {
@@ -1896,15 +1900,12 @@ static void VS_CC frameEvalCreate(const VSMap *in, VSMap *out, void *userData, V
             clipsrc[i] = vsapi->mapGetNode(in, "clip_src", i, 0);
     }
 
-    d->in = vsapi->createMap();
-    d->out = vsapi->createMap();
-
     std::vector<VSFilterDependency> deps;
     for (int i = 0; i < numpropsrc; i++)
         deps.push_back({d->propsrc[i], (d->vi.numFrames <= vsapi->getVideoInfo(d->propsrc[i])->numFrames) ? rpStrictSpatial : rpFrameReuseLastOnly });
     for (int i = 0; i < numclipsrc; i++)
         deps.push_back({clipsrc[i], rpGeneral});
-    vsapi->createVideoFilterEx(out, "FrameEval", &d->vi, (d->propsrc.size() > 0) ? frameEvalGetFrameWithProps : frameEvalGetFrameNoProps, frameEvalFree, (d->propsrc.size() > 0) ? fmParallelRequests : fmUnordered, flags, deps.data(), static_cast<int>(deps.size()), d.get(), core);
+    vsapi->createVideoFilterEx(out, "FrameEval", &d->vi, (d->propsrc.size() > 0) ? frameEvalGetFrameWithProps : frameEvalGetFrameNoProps, frameEvalFree, parallel ? fmParallel : ((d->propsrc.size() > 0) ? fmParallelRequests : fmUnordered), flags, deps.data(), static_cast<int>(deps.size()), d.get(), core);
     d.release();
 
     for (auto &iter : clipsrc)
@@ -1918,8 +1919,6 @@ typedef struct {
     std::vector<VSNode *> node;
     VSVideoInfo vi;
     VSFunction *func;
-    VSMap *in;
-    VSMap *out;
     bool gpuOutput;
 } ModifyFrameData;
 
@@ -1932,25 +1931,27 @@ static const VSFrame *VS_CC modifyFrameGetFrame(int n, int activationReason, voi
     } else if (activationReason == arAllFramesReady) {
         int err;
 
-        vsapi->mapSetInt(d->in, "n", n, maAppend);
+        VSMap *in = vsapi->createMap();
+        VSMap *out = vsapi->createMap();
+        vsapi->mapSetInt(in, "n", n, maAppend);
 
         for (auto iter : d->node) {
             const VSFrame *f = vsapi->getFrameFilter(n, iter, frameCtx);
-            vsapi->mapSetFrame(d->in, "f", f, maAppend);
+            vsapi->mapSetFrame(in, "f", f, maAppend);
             vsapi->freeFrame(f);
         }
 
-        vsapi->callFunction(d->func, d->in, d->out);
-        vsapi->clearMap(d->in);
+        vsapi->callFunction(d->func, in, out);
+        vsapi->freeMap(in);
 
-        if (vsapi->mapGetError(d->out)) {
-            vsapi->setFilterError(vsapi->mapGetError(d->out), frameCtx);
-            vsapi->clearMap(d->out);
+        if (vsapi->mapGetError(out)) {
+            vsapi->setFilterError(vsapi->mapGetError(out), frameCtx);
+            vsapi->freeMap(out);
             return nullptr;
         }
 
-        const VSFrame *f = vsapi->mapGetFrame(d->out, "val", 0, &err);
-        vsapi->clearMap(d->out);
+        const VSFrame *f = vsapi->mapGetFrame(out, "val", 0, &err);
+        vsapi->freeMap(out);
         if (err) {
             vsapi->freeFrame(f);
             vsapi->setFilterError("ModifyFrame: Returned value not a frame", frameCtx);
@@ -1992,8 +1993,6 @@ static void VS_CC modifyFrameFree(void *instanceData, VSCore *core, const VSAPI 
     for (auto iter : d->node)
         vsapi->freeNode(iter);
     vsapi->freeFunction(d->func);
-    vsapi->freeMap(d->in);
-    vsapi->freeMap(d->out);
     delete d;
 }
 
@@ -2011,13 +2010,14 @@ static void VS_CC modifyFrameCreate(const VSMap *in, VSMap *out, void *userData,
         d->node[i] = vsapi->mapGetNode(in, "clips", i, 0);
 
     d->func = vsapi->mapGetFunction(in, "selector", 0, 0);
-    d->in = vsapi->createMap();
-    d->out = vsapi->createMap();
+
+    int err;
+    bool parallel = !!vsapi->mapGetInt(in, "parallel", 0, &err);
 
     std::vector<VSFilterDependency> deps;
     for (int i = 0; i < numnode; i++)
         deps.push_back({d->node[i], (d->vi.numFrames <= vsapi->getVideoInfo(d->node[i])->numFrames) ? rpStrictSpatial : rpFrameReuseLastOnly});
-    vsapi->createVideoFilterEx(out, "ModifyFrame", &d->vi, modifyFrameGetFrame, modifyFrameFree, fmParallelRequests, flags, deps.data(), numnode, d.get(), core);
+    vsapi->createVideoFilterEx(out, "ModifyFrame", &d->vi, modifyFrameGetFrame, modifyFrameFree, parallel ? fmParallel : fmParallelRequests, flags, deps.data(), numnode, d.get(), core);
     d.release();
 }
 
@@ -3165,8 +3165,8 @@ void stdlibInitialize(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
     vspapi->registerFunction("StackHorizontal", "clips:vnode[]:all;", "clip:vnode:all;", stackCreate, 0, plugin);
     vspapi->registerFunction("BlankClip", "clip:vnode:all:opt;width:int:opt;height:int:opt;format:int:opt;length:int:opt;fpsnum:int:opt;fpsden:int:opt;color:float[]:opt;keep:int:opt;varsize:int:opt;varformat:int:opt;gpu:int:opt;", "clip:vnode:all;", blankClipCreate, 0, plugin);
     vspapi->registerFunction("AssumeFPS", "clip:vnode:all;src:vnode:all:opt;fpsnum:int:opt;fpsden:int:opt;", "clip:vnode:all;", assumeFPSCreate, 0, plugin);
-    vspapi->registerFunction("FrameEval", "clip:vnode:all;eval:func;prop_src:vnode[]:all:opt;clip_src:vnode[]:all:opt;", "clip:vnode:all;", frameEvalCreate, 0, plugin);
-    vspapi->registerFunction("ModifyFrame", "clip:vnode:all;clips:vnode[]:all;selector:func;", "clip:vnode:all;", modifyFrameCreate, 0, plugin);
+    vspapi->registerFunction("FrameEval", "clip:vnode:all;eval:func;prop_src:vnode[]:all:opt;clip_src:vnode[]:all:opt;parallel:int:opt;", "clip:vnode:all;", frameEvalCreate, 0, plugin);
+    vspapi->registerFunction("ModifyFrame", "clip:vnode:all;clips:vnode[]:all;selector:func;parallel:int:opt;", "clip:vnode:all;", modifyFrameCreate, 0, plugin);
     vspapi->registerFunction("Transpose", "clip:vnode:all;", "clip:vnode:all;", transposeCreate, 0, plugin);
     vspapi->registerFunction("PEMVerifier", "clip:vnode;upper:float[]:opt;lower:float[]:opt;", "clip:vnode;", pemVerifierCreate, 0, plugin);
     vspapi->registerFunction("PlaneStats", "clipa:vnode:all;clipb:vnode:all:opt;plane:int:opt;prop:data:opt;", "clip:vnode:all;", planeStatsCreate, 0, plugin);

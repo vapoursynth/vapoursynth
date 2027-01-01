@@ -1,7 +1,7 @@
 FrameEval
 =========
 
-.. function:: FrameEval(vnode:all clip, func eval[, vnode[]:all prop_src, vnode[]:all clip_src])
+.. function:: FrameEval(vnode:all clip, func eval[, vnode[]:all prop_src, vnode[]:all clip_src, bint parallel=0])
    :module: std
 
    Allows an arbitrary function to be evaluated every frame. The function gets
@@ -19,6 +19,14 @@ FrameEval
    The *clip_src* argument only exists as a way to hint which clips are referenced in the
    *eval* function which can improve caching and graph generation. Its use is encouraged
    but not required.
+
+   Normally *eval* is called for one frame at a time, though in no particular order, so
+   it can safely change variables that later calls use. If *parallel* is set it is
+   called for several frames at the same time, from different threads, and has to be
+   written for that. This helps when *eval* is what limits the speed, since the frames
+   of the clips it returns are computed in parallel either way, and the most in
+   free-threaded Python. A regular one runs Python code on only one thread at a time,
+   except while it waits or a library such as NumPy releases the GIL.
 
    This function can be used to accomplish the same things as Animate,
    ScriptClip and all the other conditional filters in Avisynth. Note that to

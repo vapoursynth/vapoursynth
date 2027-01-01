@@ -21,6 +21,7 @@ with filter timing, tiled filters running together are timed as one unit under t
 gpu filters can now ask which vulkan device extensions are enabled (api 4.4, isvulkanextensionenabled and getvulkanextensions), core.vulkan_device_info lists them too and has the vendor id as well
 many more vulkan extensions are now enabled when the device offers them, mostly for matrix and machine learning kernels: cooperative matrix and vector (the khr, ext and nv versions), long vectors, replicated composites, bfloat16, float8, mixed float dot products, explicit workgroup memory layouts, subgroup uniform control flow and maximal reconvergence
 when a driver can't create a device with a vulkan extension it offers the extension is left out instead of having no gpu at all
+added the parallel argument to frameeval and modifyframe, with it the function is called for several frames at the same time instead of one at a time, 3.5x faster with free-threaded python and 10 threads when a slow function is what limits the speed
 vspipe no longer divides its frame requests between the tracks when writing a matroska file, which left threads without work when there was audio next to the video, --requests is now the number for every track
 building now needs vulkan headers 1.4.370 or later, meson fetches them when the installed ones are older, and glslang was updated to 16.7.0
 fixed boxblur blurring a one plane clip whatever planes said, it now leaves the plane alone when planes leaves it out, as it already did for clips with more planes and on the gpu

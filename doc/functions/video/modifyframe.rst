@@ -1,7 +1,7 @@
 ModifyFrame
 ===========
 
-.. function:: ModifyFrame(vnode:all clip, vnode[]:all clips, func selector)
+.. function:: ModifyFrame(vnode:all clip, vnode[]:all clips, func selector[, bint parallel=0])
    :module: std
 
    The *selector* function is called for every single frame and can modify the
@@ -18,6 +18,10 @@ ModifyFrame
 
    If you do not need to modify frame properties but only read them, you should
    probably be using *FrameEval* instead.
+
+   If *parallel* is set *selector* is called for several frames at the same time
+   instead of for one at a time. See *FrameEval* for when that helps and what it
+   asks of the function.
 
    How to set the property FrameNumber to the current frame number::
 

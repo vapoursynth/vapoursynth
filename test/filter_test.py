@@ -2,6 +2,8 @@ import gc
 import os
 import subprocess
 import sys
+import threading
+import time
 import unittest
 import weakref
 
@@ -289,6 +291,106 @@ class KernelRegressionTests(unittest.TestCase):
             self.assertNotEqual(released, "none", "idle staging was not released under pressure: " + result.stdout)
             self.assertLess(int(released), 0, result.stdout)
             self.assertGreaterEqual(int(recreated) - int(released), 2 * MiB, result.stdout)
+
+
+class FrameFunctionTests(unittest.TestCase):
+    """FrameEval and ModifyFrame call their function for one frame at a time, and with parallel for several at once."""
+
+    def setUp(self):
+        self.core = vs.core
+        self.addCleanup(setattr, self.core, "num_threads", self.core.num_threads)
+        self.core.num_threads = 4
+        self.clip = self.core.std.BlankClip(format=vs.GRAY8, width=16, height=16, length=40)
+
+    def _filters(self, function, **arguments):
+        # every way in which a filter calls a function with the frame number
+        def evaluate(n, f=None):
+            function(n)
+            return self.clip
+
+        def modify(n, f):
+            function(n)
+            return f
+
+        return {"FrameEval": self.clip.std.FrameEval(evaluate, **arguments),
+                "FrameEval with prop_src": self.clip.std.FrameEval(evaluate, prop_src=self.clip, **arguments),
+                "ModifyFrame": self.clip.std.ModifyFrame(self.clip, modify, **arguments)}
+
+    def _get_frames(self, clip, count):
+        # all requested before the first one is waited for
+        for future in [clip.get_frame_async(n) for n in range(count)]:
+            future.result(30).close()
+
+    def test_filter_modes(self):
+        serial = [vs.UNORDERED, vs.PARALLEL_REQUESTS, vs.PARALLEL_REQUESTS]
+        for arguments, modes in (({}, serial), ({"parallel": False}, serial), ({"parallel": True}, [vs.PARALLEL] * 3)):
+            self.assertEqual([clip.mode for clip in self._filters(int, **arguments).values()], modes, arguments)
+
+    def test_one_call_at_a_time_by_default(self):
+        busy = threading.Lock()
+
+        def function(n):
+            if not busy.acquire(blocking=False):
+                raise RuntimeError("called while another call was running")
+            time.sleep(0.002)
+            busy.release()
+
+        for name, clip in self._filters(function).items():
+            with self.subTest(name):
+                self._get_frames(clip, 12)
+
+    def test_parallel_calls_run_at_the_same_time(self):
+        # none of them returns before there are four
+        for name in self._filters(int):
+            with self.subTest(name):
+                together = threading.Barrier(4, timeout=20)
+                self._get_frames(self._filters(lambda n: together.wait(), parallel=True)[name], 8)
+
+    def test_parallel_calls_can_all_wait_for_frames(self):
+        # with every thread of the core waiting in a function there still have to be some for the frames
+        source = self.clip.std.BoxBlur()
+        self.core.num_threads = 2
+        for name, clip in self._filters(lambda n: source.get_frame(n).close(), parallel=True).items():
+            with self.subTest(name):
+                self._get_frames(clip, 12)
+
+    def test_parallel_calls_have_their_own_frames_and_results(self):
+        std = self.core.std
+        first, second = (std.ModifyFrame(self.clip, self.clip, lambda n, f, start=start: self._with_number(f, start + n))
+                         for start in (0, 1000))
+
+        def check(n, f):
+            # lets other calls in between what was passed and what is returned
+            time.sleep(0.0005)
+            if [frame.props["Number"] for frame in f] != [n, 1000 + n]:
+                raise RuntimeError(f"frame {n} got those of another call")
+            if n % 5 == 0:
+                raise ValueError(f"no frame {n} today")
+
+        def evaluate(n, f):
+            check(n, f)
+            return self.clip.std.SetFrameProps(Number=3 * n)
+
+        def modify(n, f):
+            check(n, f)
+            return self._with_number(f[0], 3 * n)
+
+        for name, clip in (("FrameEval", self.clip.std.FrameEval(evaluate, prop_src=[first, second], parallel=True)),
+                           ("ModifyFrame", self.clip.std.ModifyFrame([first, second], modify, parallel=True))):
+            with self.subTest(name):
+                for n, future in enumerate([clip.get_frame_async(n) for n in range(clip.num_frames)]):
+                    if n % 5 == 0:
+                        with self.assertRaisesRegex(vs.Error, f"no frame {n} today"):
+                            future.result(30)
+                    else:
+                        with future.result(30) as frame:
+                            self.assertEqual(frame.props["Number"], 3 * n)
+
+    @staticmethod
+    def _with_number(frame, number):
+        copy = frame.copy()
+        copy.props["Number"] = number
+        return copy
 
 
 @unittest.skipUnless(HAVE_GPU, "no usable Vulkan device")
