@@ -37,6 +37,12 @@ if math_errno_args.length() > 0
     add_project_arguments(math_errno_args, language: ['c', 'cpp'])
 endif
 
+# Lets GCC vectorize float selects (e.g. in MaskedMerge), as Clang does by default. Safe --
+# no VapourSynth code unmasks floating point exceptions or reads their flags.
+if cxx.get_argument_syntax() == 'gcc'
+    add_project_arguments('-fno-trapping-math', language: ['c', 'cpp'])
+endif
+
 # Disable C++20 char8_t project-wide. The code predates char8_t and treats
 # std::filesystem u8string()/u8path() as std::string throughout; keeping char8_t off
 # preserves that behaviour under C++20 without any source changes.

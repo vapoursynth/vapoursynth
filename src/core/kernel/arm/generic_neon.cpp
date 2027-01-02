@@ -188,6 +188,36 @@ struct Backend_NEON {
 #define BACKEND Backend_NEON
 #include "../generic_impl.h"
 
+namespace {
+
+// The shared DeflateInflateByte unpacks every input against zero, which loses to
+// GCC's autovectorised C. Widening adds and a rounding narrow take half the
+// vector instructions.
+template <bool Inflate>
+struct DeflateInflateByteNEON : DeflateInflateByte<Backend_NEON, Inflate> {
+    typedef uint8x16_t vec_type;
+    using DeflateInflateByte<Backend_NEON, Inflate>::DeflateInflateByte;
+
+    FORCE_INLINE vec_type op(vec_type a00, vec_type a01, vec_type a02, vec_type a10, vec_type a11, vec_type a12, vec_type a20, vec_type a21, vec_type a22)
+    {
+        uint16x8_t lo = vaddl_u8(vget_low_u8(a00), vget_low_u8(a01));
+        uint16x8_t hi = vaddl_u8(vget_high_u8(a00), vget_high_u8(a01));
+        lo = vaddw_u8(lo, vget_low_u8(a02)); hi = vaddw_u8(hi, vget_high_u8(a02));
+        lo = vaddw_u8(lo, vget_low_u8(a10)); hi = vaddw_u8(hi, vget_high_u8(a10));
+        lo = vaddw_u8(lo, vget_low_u8(a12)); hi = vaddw_u8(hi, vget_high_u8(a12));
+        lo = vaddw_u8(lo, vget_low_u8(a20)); hi = vaddw_u8(hi, vget_high_u8(a20));
+        lo = vaddw_u8(lo, vget_low_u8(a21)); hi = vaddw_u8(hi, vget_high_u8(a21));
+        lo = vaddw_u8(lo, vget_low_u8(a22)); hi = vaddw_u8(hi, vget_high_u8(a22));
+
+        vec_type tmp = vcombine_u8(vrshrn_n_u16(lo, 3), vrshrn_n_u16(hi, 3));
+        tmp = Inflate ? vmaxq_u8(tmp, a11) : vminq_u8(tmp, a11);
+        vec_type limit = Inflate ? vqaddq_u8(a11, this->threshold) : vqsubq_u8(a11, this->threshold);
+        return Inflate ? vminq_u8(tmp, limit) : vmaxq_u8(tmp, limit);
+    }
+};
+
+} // namespace
+
 // The convolution entry points are deliberately NOT emitted: the hand-written
 // kernels in convolution_neon.cpp already cover 3x3 conv and beat what this
 // port generates (madd16 is a 3-op emulation on NEON).
@@ -221,6 +251,6 @@ void vs_generic_3x3_sobel_byte_neon(const void *src, ptrdiff_t ss, void *dst, pt
 void vs_generic_3x3_sobel_word_neon(const void *src, ptrdiff_t ss, void *dst, ptrdiff_t ds, const struct vs_generic_params *p, unsigned w, unsigned h)
 { filter_plane_3x3<PrewittSobelWord<Backend_NEON, true>>(src, ss, dst, ds, *p, w, h); }
 void vs_generic_3x3_deflate_byte_neon(const void *src, ptrdiff_t ss, void *dst, ptrdiff_t ds, const struct vs_generic_params *p, unsigned w, unsigned h)
-{ filter_plane_3x3<DeflateInflateByte<Backend_NEON, false>>(src, ss, dst, ds, *p, w, h); }
+{ filter_plane_3x3<DeflateInflateByteNEON<false>>(src, ss, dst, ds, *p, w, h); }
 void vs_generic_3x3_inflate_byte_neon(const void *src, ptrdiff_t ss, void *dst, ptrdiff_t ds, const struct vs_generic_params *p, unsigned w, unsigned h)
-{ filter_plane_3x3<DeflateInflateByte<Backend_NEON, true>>(src, ss, dst, ds, *p, w, h); }
+{ filter_plane_3x3<DeflateInflateByteNEON<true>>(src, ss, dst, ds, *p, w, h); }
