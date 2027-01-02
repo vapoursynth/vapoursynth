@@ -590,6 +590,14 @@ class ExponentMap {
     std::vector<int> origSequence;
     float coeff;
 
+    // Whether a power can be merged into the exponents of its base. A root only applies to a product
+    // as a whole: sqrt(a * b) is not sqrt(a) * sqrt(b) when both are negative, and sqrt(a * a) is abs(a).
+    static bool isExpandablePow(const ExpressionTreeNode &value)
+    {
+        return value.op == ExprOpType::POW && isConstant(*value.right) &&
+            (isInteger(value.right->op.imm.f) || !isOpCode(*value.left, { ExprOpType::MUL, ExprOpType::DIV, ExprOpType::POW }));
+    }
+
     bool expandOrigSequence(ValueIndex &index)
     {
         bool changed = false;
@@ -597,7 +605,7 @@ class ExponentMap {
         for (size_t i = 0; i < origSequence.size(); ++i) {
             const ExpressionTreeNode *value = index.at(origSequence[i]);
 
-            if (value->op == ExprOpType::POW && isConstant(*value->right)) {
+            if (isExpandablePow(*value)) {
                 origSequence[i] = value->left->valueNum;
                 changed = true;
             } else if (value->op == ExprOpType::MUL || value->op == ExprOpType::DIV) {
@@ -618,7 +626,7 @@ class ExponentMap {
             const ExpressionTreeNode *value = index.at(it->first);
             bool erase = false;
 
-            if (value->op == ExprOpType::POW && isConstant(*value->right)) {
+            if (isExpandablePow(*value)) {
                 index[value->left->valueNum] = value->left;
 
                 map[value->left->valueNum] += it->second * value->right->op.imm.f;
@@ -862,7 +870,8 @@ public:
                 head = addNode;
             }
         } else {
-            head = tree.makeNode({ ExprOpType::CONSTANT, 0.0f });
+            // Only the constants are left.
+            head = tree.makeNode({ ExprOpType::CONSTANT, scalarTerm });
         }
 
         return head;

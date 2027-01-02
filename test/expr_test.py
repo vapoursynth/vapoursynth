@@ -365,6 +365,60 @@ class CoreTestSequence(unittest.TestCase):
         clip = self.core.std.Expr((clip1, clip2, clip3), "x dup0 10 dup2 y swap3 3 * + + swap / +")
         self.assertEqual(get_pixel_value(clip), 35)
 
+    def test_expr_cancelled_terms(self):
+        """A sum whose clips all cancel out is the sum of its constants."""
+        clip = self.core.std.BlankClip(format=vs.GRAY8, color=20)
+        self.assertEqual(get_pixel_value(self.core.std.Expr(clip, "x x - 3 +")), 3)
+        clips = [self.core.std.BlankClip(format=vs.GRAYS, color=c) for c in (20, 7)]
+        for expr, expected in (
+            ("x x - 3 +", 3),
+            ("3 x x - -", 3),
+            ("x x - 3 -", -3),
+            ("x 3 + x -", 3),
+            ("x y - y x - + 3 +", 3),
+            ("x x - 3 + 2 *", 6),
+            ("x x - 3 + y *", 21),
+            ("x x - y +", 7),
+            ("x x -", 0),
+        ):
+            with self.subTest(expr=expr):
+                self.assertEqual(get_pixel_value(self.core.std.Expr(clips, expr)), expected)
+
+    def test_expr_product_of_powers(self):
+        """Powers of the same value are multiplied by adding their exponents."""
+        clips = [self.core.std.BlankClip(format=vs.GRAYS, color=c) for c in (4, 9)]
+        for expr, expected in (
+            ("x sqrt dup *", 4),
+            ("x sqrt x *", 8),
+            ("x 2 pow x *", 64),
+            ("x 2 pow x 3 pow *", 1024),
+            ("x 1.5 pow x 0.5 pow *", 16),
+            ("x y + sqrt dup *", 13),
+            ("x y * sqrt x y * sqrt *", 36),
+            ("x sqrt y sqrt *", 6),
+        ):
+            with self.subTest(expr=expr):
+                value = get_pixel_value(self.core.std.Expr(clips, expr))
+                self.assertAlmostEqual(value, expected, delta=expected * 1e-4)
+
+    def test_expr_root_of_product(self):
+        """The root of a product is not the product of the roots when factors are negative."""
+        clips = [self.core.std.BlankClip(format=vs.GRAYS, color=c) for c in (2, 6, 3)]
+        for expr, expected in (
+            ("z x y - dup * sqrt +", 7),
+            ("z x y - 2 pow sqrt +", 7),
+            ("x y - dup * sqrt dup +", 8),
+            ("z x y - -1 * sqrt +", 5),
+            ("z x y - z y - * sqrt +", 3 + math.sqrt(12)),
+            ("z x y - z y - / sqrt +", 3 + math.sqrt(4 / 3)),
+            ("x y - dup * sqrt z /", 4 / 3),
+            ("2 x y - dup * sqrt *", 8),
+            ("z x y * sqrt +", 3 + math.sqrt(12)),
+            ("x sqrt x sqrt *", 2),
+        ):
+            with self.subTest(expr=expr):
+                self.assertAlmostEqual(get_pixel_value(self.core.std.Expr(clips, expr)), expected, places=4)
+
     def helper_sincos(self, op="sin", f=lambda x: math.sin(x)):
         clip = self.core.std.BlankClip(format=vs.GRAYS, color=10, width=1025, height=1024, length=2)
 

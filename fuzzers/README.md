@@ -11,6 +11,7 @@ it reaches are ones nobody designed a test for -- which is how `api_fuzz` found 
 | `py_fuzz.py` | the Python binding around GPU frames: frames across threads, close/with misuse, abandoned generators and futures, GC from anywhere, cache and thread churn; since the third round also mixed-residency graphs, upload/download ping-pong, the residency mismatches that must be refused, GPU frame copies, the VRAM limit moved under load, 1080p float frames, ModifyFrame and FrameEval callbacks and the device list | process survives; no stall; no teardown leak warning; GPU allocation plateaus |
 | `py_inject.py` | the Python binding again, but systematically instead of at random: every public call is made once per point inside it, and there another thread destroys the environment or uses the same objects, a destructor or the garbage collector runs, or Ctrl+C comes; also with other environments being current; needs no GPU, `--gpu` runs the calls that do | process survives; no hang; only errors that make sense; everything works and can be destroyed afterwards; what is made goes with the environment it was made from; nothing is left behind |
 | `tiled_fuzz.cpp` | the filters that run together (API 4.4), made as a plugin makes them: random graphs through `createTiledVideoFilter`, `createFrameMapVideoFilter` and `createPlaneMapVideoFilter`, with parts of clips cut out, moved and pasted back as scripts do; needs no GPU | the same frames as a copy of the graph that makes whole frames; the callbacks get the frames, rows, buffers and frame states `VapourSynth4.h` promises them (what it says about properties and clips of varying format or size isn't checked); frame states and filters all given back; invalid descriptions refused; planning never takes a second |
+| `expr_fuzz.cpp` | the compiler behind `std.Expr`, for the CPU and the GPU, by itself: random expressions compiled with and without optimizing, both computed for a few values of the clips; no core, no threads and no GPU | the same result from both; the optimizer never gives up on an expression that can be computed |
 
 Build the C and C++ ones with the probes -- `linux_tests/build_probes.sh <prefix>` puts them in
 `linux_tests/bin/` -- and run all of them plain, under ASan and under ThreadSanitizer; the
@@ -24,8 +25,8 @@ put the validation layer with synchronization validation under them. Its message
 not to the core log the C fuzzer reports by level, and the settings file also has the layer write
 them to `/tmp/vk_validation.log`, which should stay empty. The layer keeps one descriptor per
 instance open until exit; the fuzzer's descriptor count excludes those and names the rest.
-`linux_tests/run_all.sh` runs them all, and `check_lock_order.sh` runs the C and C++ ones under the
-lock-order instrumentation.
+`linux_tests/run_all.sh` runs them all, and `check_lock_order.sh` runs `api_fuzz` and `tiled_fuzz`
+under the lock-order instrumentation.
 
 `py_inject.py` is the one to run after any change to `src/cython/vapoursynth.pyx`, with a normal and a
 free-threaded Python. It works with any build, but only an instrumented one has the points inside the
@@ -36,6 +37,10 @@ or two.
 
 `tiled_fuzz` is the one to run after any change to `src/core/vstiled.cpp`. It works with the smallest
 bands of rows by default, as rings that are too small hardly ever show with larger ones.
+
+`expr_fuzz` is the one to run after any change to `src/core/expr/expr.cpp`. A rule that is wrong shows
+within seconds, and what it prints can be given to `std.Expr` as it is. It doesn't need the library:
+`c++ -std=c++20 -O2 -I../include expr_fuzz.cpp -o expr_fuzz`.
 
 One measurement worth knowing before reading `py_fuzz.py`'s output: `vulkan_device_info["allocated"]`
 is what the allocator retains, not live frames. It ratchets up in 128 MB blocks as new peaks are

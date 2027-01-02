@@ -24,6 +24,8 @@ when a driver can't create a device with a vulkan extension it offers the extens
 added the parallel argument to frameeval and modifyframe, with it the function is called for several frames at the same time instead of one at a time, 3.5x faster with free-threaded python and 10 threads when a slow function is what limits the speed
 vspipe no longer divides its frame requests between the tracks when writing a matroska file, which left threads without work when there was audio next to the video, --requests is now the number for every track
 building now needs vulkan headers 1.4.370 or later, meson fetches them when the installed ones are older, and glslang was updated to 16.7.0
+fixed expr giving 0 when a sum has only a constant left because everything else in it cancels out, such as x x - 3 +, and giving 1 for the product of two powers of the same value, such as x sqrt dup * or x 2 pow x *
+fixed expr giving wrong results or nan when more is calculated with the square root of a product that has negative factors, such as z x y - dup * sqrt +
 fixed boxblur blurring a one plane clip whatever planes said, it now leaves the plane alone when planes leaves it out, as it already did for clips with more planes and on the gpu
 fixed ccfenableframerefdebug listing frames that were still being allocated as empty lines
 fixed another case of all threads waiting for the gpu, when a cached gpu resident frame was returned and released before the gpu was done with it

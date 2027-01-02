@@ -70,7 +70,8 @@ run "gpu resize gpu (differential against the reference)" \
 run "gpu resize audit (declines and error paths)" \
     sh -c "cd '$SRCROOT/test' && '$PY' gpuresize_test.py audit"
 
-# api_fuzz and tiled_fuzz run 30 s with a time-based seed; a failure prints the seed that reproduces it.
+# api_fuzz, tiled_fuzz and expr_fuzz run 30 s with a time-based seed; a failure prints the seed that
+# reproduces it.
 # The Python-side fuzzer: 30 s, time-based seed, printed on failure to reproduce.
 run "python fuzzer (expect: ALL PASS, no teardown leak warning)" \
     sh -c "cd '$SRCROOT/fuzzers' && '$PY' py_fuzz.py 30"
@@ -80,7 +81,7 @@ run "python fuzzer (expect: ALL PASS, no teardown leak warning)" \
 run "python calls interrupted everywhere (expect: 0 wrong for each kind)" \
     sh -c "cd '$SRCROOT/fuzzers' && '$PY' py_inject.py"
 
-for p in lo_coverage queueorder_probe timelinewait_probe gpu_stress freecore_probe api_fuzz tiled_fuzz; do
+for p in lo_coverage queueorder_probe timelinewait_probe gpu_stress freecore_probe api_fuzz tiled_fuzz expr_fuzz; do
     if [ -x "$BIN/$p" ]; then
         run "probe: $p" "$BIN/$p"
     else

@@ -18,7 +18,7 @@ directory to the Linux machine along with the source tree and work from here.
 | `timelinewait_probe.c` | the two wait helpers, including the out-of-range fatals |
 | `freecore_probe.cpp` | the GPU accounting warning at core teardown, per transfer mode |
 | `tsan.supp` | driver suppressions for **L3** |
-| `../fuzzers/` | the randomized stress: `api_fuzz.c` (C API, built here into `bin/`; L22), `py_fuzz.py` (Python binding; L23) and `tiled_fuzz.cpp` (the filters that run together, built here too) |
+| `../fuzzers/` | the randomized stress: `api_fuzz.c` (C API, built here into `bin/`; L22), `py_fuzz.py` (Python binding; L23), `tiled_fuzz.cpp` (the filters that run together, built here too) and `expr_fuzz.cpp` (the compiler behind `std.Expr`, built here too) |
 | `vk_layer_settings.txt` | validation layer configuration, section 5 |
 
 ## Quick start
